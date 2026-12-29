@@ -1,13 +1,16 @@
 //! hukum-cli: try every Hukum command from a terminal.
 
-use std::io::{BufRead, Write};
+mod terminal;
+
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use hukum_core::commands::{self, Command};
 use hukum_core::types::{Control, Error, Outcome, Result, Snapshot};
-use hukum_core::{Agent, stop};
+use hukum_core::{Agent, log, stop};
+
+use terminal::TerminalPrompt;
 
 /// You say it. Your PC does it.
 #[derive(Parser)]
@@ -52,14 +55,16 @@ struct Wait {
 }
 
 fn main() -> ExitCode {
-    match start(Cli::parse()) {
+    let cli = Cli::parse();
+    log::start();
+    match start(cli) {
         Ok(code) => code,
         Err(error) => {
             println!("{error}");
             ExitCode::from(match error {
                 Error::Failed(_) => 1,
                 Error::Refused(_) => 3,
-                Error::Paused(_) => 4,
+                Error::Paused(_) | Error::TakenOver => 4,
                 Error::Stopped => 5,
             })
         }
@@ -74,7 +79,7 @@ fn start(cli: Cli) -> Result<ExitCode> {
         Action::Type { text, wait } => (Some(Command::Type(text)), wait),
         Action::Run { command, wait } => (Some(commands::parse(&command)?), wait),
     };
-    let mut agent = Agent::new()?;
+    let mut agent = Agent::with_prompt(Box::new(TerminalPrompt))?;
     let _task = stop::begin_task()?;
     countdown(wait.delay)?;
 
@@ -160,19 +165,14 @@ fn print_snapshot(snapshot: &Snapshot) {
 
 /// Numbers belong to this one snapshot, so ask in the same run.
 fn pick(agent: &mut Agent, snapshot: &Snapshot) -> Result<ExitCode> {
-    print!("Number to click (Enter to cancel): ");
-    let _ = std::io::stdout().flush();
-    // Read on another thread, so Esc also works while waiting here.
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut line = String::new();
-        let _ = std::io::stdin().lock().read_line(&mut line);
-        let _ = tx.send(line);
-    });
+    let answer = terminal::ask_line("Number to click (Enter to cancel): ");
     let line = loop {
         stop::check()?;
-        if let Ok(line) = rx.recv_timeout(Duration::from_millis(20)) {
-            break line;
+        // Esc must also work while waiting here.
+        match answer.recv_timeout(Duration::from_millis(20)) {
+            Ok(line) => break line,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(_) => break String::new(),
         }
     };
     let text = line.trim().trim_start_matches("click ").trim();

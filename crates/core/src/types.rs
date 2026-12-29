@@ -15,6 +15,9 @@ pub enum Error {
     /// The user pressed Esc.
     #[error("Stopped. You pressed Esc.")]
     Stopped,
+    /// The user clicked or typed outside Hukum.
+    #[error("Paused: you used the mouse or keyboard, so I stopped. Run the command again.")]
+    TakenOver,
     /// A safety rule said no.
     #[error("Refused: {0}")]
     Refused(String),
@@ -35,6 +38,52 @@ impl Error {
     }
     pub fn failed(message: impl Into<String>) -> Self {
         Self::Failed(message.into())
+    }
+}
+
+/// Where a task is (PRD section 13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskState {
+    Idle,
+    Planning,
+    WaitingApproval,
+    Acting,
+    Verifying,
+    Paused,
+    Done,
+    Failed,
+    Stopped,
+}
+
+impl TaskState {
+    pub const ALL: [Self; 9] = [
+        Self::Idle,
+        Self::Planning,
+        Self::WaitingApproval,
+        Self::Acting,
+        Self::Verifying,
+        Self::Paused,
+        Self::Done,
+        Self::Failed,
+        Self::Stopped,
+    ];
+
+    /// Every allowed change. Note what is missing: nothing goes from Paused
+    /// straight to Acting, because resuming needs a new look at the screen.
+    pub fn can_become(self, next: Self) -> bool {
+        use TaskState::*;
+        match self {
+            Idle => next == Planning,
+            Planning => matches!(
+                next,
+                WaitingApproval | Acting | Paused | Done | Failed | Stopped
+            ),
+            WaitingApproval => matches!(next, Planning | Paused | Failed | Stopped),
+            Acting => matches!(next, Verifying | Paused | Failed | Stopped),
+            Verifying => matches!(next, Planning | Paused | Done | Failed | Stopped),
+            Paused => matches!(next, Planning | Failed | Stopped | Idle),
+            Done | Failed | Stopped => next == Idle,
+        }
     }
 }
 
@@ -285,6 +334,46 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_these_state_changes_are_allowed() {
+        use TaskState::*;
+        let allowed = [
+            (Idle, Planning),
+            (Planning, WaitingApproval),
+            (Planning, Acting),
+            (Planning, Paused),
+            (Planning, Done),
+            (Planning, Failed),
+            (Planning, Stopped),
+            (WaitingApproval, Planning),
+            (WaitingApproval, Paused),
+            (WaitingApproval, Failed),
+            (WaitingApproval, Stopped),
+            (Acting, Verifying),
+            (Acting, Paused),
+            (Acting, Failed),
+            (Acting, Stopped),
+            (Verifying, Planning),
+            (Verifying, Paused),
+            (Verifying, Done),
+            (Verifying, Failed),
+            (Verifying, Stopped),
+            (Paused, Planning),
+            (Paused, Failed),
+            (Paused, Stopped),
+            (Paused, Idle),
+            (Done, Idle),
+            (Failed, Idle),
+            (Stopped, Idle),
+        ];
+        for from in TaskState::ALL {
+            for to in TaskState::ALL {
+                let want = allowed.contains(&(from, to));
+                assert_eq!(from.can_become(to), want, "{from:?} -> {to:?}");
+            }
+        }
+    }
 
     #[test]
     fn control_id_names_its_snapshot() {

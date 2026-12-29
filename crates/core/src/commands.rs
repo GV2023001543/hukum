@@ -21,6 +21,26 @@ pub enum Command {
     ShowNumbers,
 }
 
+impl Command {
+    /// A fixed word for logs. It never contains what the user wrote.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::OpenApp(_) => "open app",
+            Self::OpenFolder(_) => "open folder",
+            Self::OpenSettings(_) => "open settings",
+            Self::OpenUrl(_) => "open web address",
+            Self::Click(_) | Self::ClickNumber(_) => "click",
+            Self::Type(_) => "type",
+            Self::Press(_) => "press",
+            Self::Scroll(_) => "scroll",
+            Self::Volume(_) => "volume",
+            Self::Window(_) => "window",
+            Self::Search(_) => "search",
+            Self::ShowNumbers => "show numbers",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Folder {
     Downloads,

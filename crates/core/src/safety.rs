@@ -1,14 +1,73 @@
-//! Risk rules (PRD section 14), decided only here. M1 has no approval
-//! prompt yet, so it refuses High-risk actions. M2 adds the prompt.
+//! Risk rules (PRD section 14), decided only here. The interface shows a
+//! question; it never decides what is safe.
 
 use crate::commands::{KeyCombo, KeyRule};
-use crate::types::{Control, Error, Focus, Result, WindowInfo};
+use crate::types::{Ability, Control, Error, Focus, Result, WindowInfo};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Risk {
-    Normal,
+    Low,
+    Medium,
+    /// Always asks. Unclear actions are High too.
     High,
     Blocked,
+}
+
+/// The decision for one action. Blocked actions are errors instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Verdict {
+    pub risk: Risk,
+    /// Why, in words for the approval question.
+    pub reason: &'static str,
+}
+
+impl Verdict {
+    pub const LOW: Self = Self {
+        risk: Risk::Low,
+        reason: "",
+    };
+    pub const MEDIUM: Self = Self {
+        risk: Risk::Medium,
+        reason: "",
+    };
+
+    const fn high(reason: &'static str) -> Self {
+        Self {
+            risk: Risk::High,
+            reason,
+        }
+    }
+
+    /// `from_command`: the user's own command clearly asked for this action.
+    pub fn needs_approval(&self, from_command: bool) -> bool {
+        match self.risk {
+            Risk::Low => false,
+            Risk::Medium => !from_command,
+            Risk::High | Risk::Blocked => true,
+        }
+    }
+
+    /// Permission without a question. `None` means the user must be asked.
+    pub fn clear(self, from_command: bool) -> Option<Cleared> {
+        (!self.needs_approval(from_command)).then_some(Cleared(self.risk))
+    }
+
+    /// Permission from the user's own answer.
+    pub(crate) fn approved_by_user(self) -> Option<Cleared> {
+        (self.risk != Risk::Blocked).then_some(Cleared(self.risk))
+    }
+}
+
+/// Proof that the rules or the user allowed ONE action. It cannot be copied
+/// or made outside this file, and acting uses it up.
+#[derive(Debug)]
+#[must_use]
+pub struct Cleared(Risk);
+
+impl Cleared {
+    pub fn risk(&self) -> Risk {
+        self.0
+    }
 }
 
 /// Programs that can run commands. Used for windows and for opening apps.
@@ -148,6 +207,80 @@ const PASSWORD_WORDS: &[&str] = &[
     "cvc",
 ];
 
+/// Buttons that only move around, show something or change the view.
+/// The whole name must match, so "Back up" is not "Back".
+const SAFE_BUTTONS: &[&str] = &[
+    "back",
+    "forward",
+    "refresh",
+    "reload",
+    "home",
+    "next",
+    "previous",
+    "menu",
+    "open navigation",
+    "close navigation",
+    "new tab",
+    "add new tab",
+    "tab search",
+    "settings",
+    "help",
+    "about",
+    "minimize",
+    "maximize",
+    "search",
+    "find",
+    "find next",
+    "find previous",
+    "cancel",
+    "view",
+    "sort",
+    "filter",
+    "details",
+    "preview",
+    "large icons",
+    "small icons",
+    "list",
+    "more",
+    "more options",
+    "see more",
+    "show more",
+    "show less",
+    "expand",
+    "collapse",
+    "zoom in",
+    "zoom out",
+    "full screen",
+    "copy",
+    "select all",
+    "undo",
+    "redo",
+    "bold",
+    "italic",
+    "underline",
+    "play",
+    "pause",
+    "mute",
+    "unmute",
+];
+
+/// Changes something, but only what the user just asked for.
+const MEDIUM_BUTTONS: &[&str] = &[
+    "save",
+    "save as",
+    "new",
+    "new folder",
+    "new window",
+    "rename",
+    "cut",
+    "paste",
+    "close",
+    "close tab",
+    "close window",
+    "exit",
+    "print",
+];
+
 /// Lower case, curly quotes made plain, punctuation turned into spaces.
 fn words(text: &str) -> String {
     let mut out = String::from(" ");
@@ -230,41 +363,106 @@ pub fn check_window(window: &WindowInfo) -> Result<()> {
     Ok(())
 }
 
-pub fn click_risk(window: &WindowInfo, control: &Control) -> Risk {
-    let shell_window = window.exe == "explorer.exe" || is_launcher(window);
-    if control.is_password
-        || has_any(&control.name, BLOCKED_CLICKS)
-        || (shell_window && names_a_shell(&control.name))
-    {
-        return Risk::Blocked;
-    }
-    let security_app =
-        window.exe == "sechealthui.exe" || has_any(&window.title, &["windows security"]);
-    if has_any(&control.name, HIGH_CLICKS) || security_app {
-        return Risk::High;
-    }
-    Risk::Normal
+/// A row in File Explorer or a file dialog. Clicking only ever selects it.
+pub fn is_file_row(window: &WindowInfo, control: &Control) -> bool {
+    (window.exe == "explorer.exe" || window.class_name == "#32770")
+        && matches!(control.kind.as_str(), "ListItem" | "DataItem")
 }
 
-pub fn check_click(window: &WindowInfo, control: &Control) -> Result<()> {
+/// "Bold (Ctrl+B)" and "Save as..." without the extras.
+fn button_name(name: &str) -> String {
+    let name = name.split(" (").next().unwrap_or(name);
+    words(name).trim().to_string()
+}
+
+pub fn click_risk(window: &WindowInfo, control: &Control) -> Verdict {
+    const BLOCKED: Verdict = Verdict {
+        risk: Risk::Blocked,
+        reason: "",
+    };
+    let shell_window = window.exe == "explorer.exe" || is_launcher(window);
+    if control.is_password {
+        return BLOCKED;
+    }
+    // A file called "Delete me" is still only selected.
+    if is_file_row(window, control) && !is_launcher(window) {
+        return Verdict::LOW;
+    }
+    if has_any(&control.name, BLOCKED_CLICKS) || (shell_window && names_a_shell(&control.name)) {
+        return BLOCKED;
+    }
+    if has_any(&control.name, HIGH_CLICKS) {
+        return Verdict::high("It may send, delete, install or change something important.");
+    }
+    if window.exe == "sechealthui.exe" || has_any(&window.title, &["windows security"]) {
+        return Verdict::high("It may change your security settings.");
+    }
+
+    let kind = control.kind.as_str();
+    let name = button_name(&control.name);
+    let opens_a_list = control.can(Ability::Expand)
+        && (kind == "MenuItem" || kind == "ComboBox" || kind == "Button")
+        && (control.state.contains("expandSome(0)") || control.state.contains("expandSome(1)"));
+    let calculator = window.exe == "applicationframehost.exe" && window.title == "Calculator";
+    let explorer_navigation = window.exe == "explorer.exe"
+        && (control.class_name.starts_with("FileExplorerExtensions.")
+            || control.class_name == "UIColumnHeader"
+            || matches!(control.automation_id.as_str(), "upButton" | "refreshButton"));
+    if matches!(
+        kind,
+        "TabItem"
+            | "ListItem"
+            | "TreeItem"
+            | "DataItem"
+            | "Edit"
+            | "Document"
+            | "ComboBox"
+            | "Hyperlink"
+    ) || opens_a_list
+        || calculator
+        || explorer_navigation
+        || SAFE_BUTTONS.contains(&name.as_str())
+        || matches!(control.automation_id.as_str(), "Minimize" | "Maximize")
+    {
+        return Verdict::LOW;
+    }
+    if matches!(kind, "CheckBox" | "RadioButton")
+        || control.can(Ability::Toggle)
+        || MEDIUM_BUTTONS.contains(&name.as_str())
+        || control.automation_id == "Close"
+    {
+        return Verdict::MEDIUM;
+    }
+    Verdict::high("I do not know what this does.")
+}
+
+/// Blocked clicks are errors. High-risk ones come back for approval.
+pub fn check_click(window: &WindowInfo, control: &Control) -> Result<Verdict> {
     check_window(window)?;
-    match click_risk(window, control) {
-        Risk::Normal => Ok(()),
-        Risk::High => Err(Error::refused(format!(
-            "\"{}\" looks like a high-risk action. It needs your approval, which arrives in M2. \
-             Please click it yourself.",
-            control.name
-        ))),
-        Risk::Blocked => Err(Error::refused(format!(
+    let verdict = click_risk(window, control);
+    if verdict.risk == Risk::Blocked {
+        return Err(Error::refused(format!(
             "Hukum never clicks \"{}\". Passwords, payments, captchas, administrator actions and \
              terminals are blocked. Please do it yourself.",
             control.name
-        ))),
+        )));
     }
+    Ok(verdict)
 }
 
 /// May text go into the control that has the keyboard?
-pub fn check_text_target(window: &WindowInfo, focus: &Focus) -> Result<()> {
+pub fn check_text_target(window: &WindowInfo, focus: &Focus) -> Result<Verdict> {
+    check_key_target(window, focus)?;
+    if !focus.is_text() {
+        return Err(Error::failed(
+            "no text box is selected. Click inside the text box first, then try again.",
+        ));
+    }
+    Ok(Verdict::MEDIUM)
+}
+
+/// Places where neither text nor Enter may ever go, even with approval.
+fn check_key_target(window: &WindowInfo, focus: &Focus) -> Result<()> {
     check_window(window)?;
     let control = &focus.control;
     let labels = format!("{} {}", control.name, control.automation_id);
@@ -298,43 +496,42 @@ pub fn check_text_target(window: &WindowInfo, focus: &Focus) -> Result<()> {
              Use: open downloads.",
         ));
     }
-    if !focus.is_text() {
-        return Err(Error::failed(
-            "no text box is selected. Click inside the text box first, then try again.",
-        ));
-    }
     Ok(())
 }
 
-pub fn check_keys(window: &WindowInfo, focus: Option<&Focus>, combo: &KeyCombo) -> Result<()> {
+pub fn check_keys(window: &WindowInfo, focus: Option<&Focus>, combo: &KeyCombo) -> Result<Verdict> {
     check_window(window)?;
-    let unknown = || {
+    if combo.rule == KeyRule::Anywhere {
+        return Ok(if combo.label == "ctrl+s" {
+            Verdict::MEDIUM
+        } else {
+            Verdict::LOW
+        });
+    }
+    let focus = focus.ok_or_else(|| {
         Error::refused(format!(
             "I cannot see which control would receive \"{}\". Click the right place first.",
             combo.label
         ))
-    };
+    })?;
+    check_key_target(window, focus)?;
+    if focus.is_text() && combo.rule != KeyRule::LineBreak {
+        return Ok(Verdict::LOW);
+    }
     match combo.rule {
-        KeyRule::Anywhere => Ok(()),
-        KeyRule::TextOnly => check_text_target(window, focus.ok_or_else(unknown)?),
-        KeyRule::LineBreak => {
-            let focus = focus.ok_or_else(unknown)?;
-            if focus.multiline {
-                return check_text_target(window, focus);
-            }
-            Err(Error::refused(
-                "Enter here could open, send or submit something. That needs your approval, which \
-                 arrives in M2. Please press Enter yourself.",
-            ))
-        }
-        KeyRule::Activates => {
-            let focus = focus.ok_or_else(unknown)?;
-            if focus.is_text() {
-                check_text_target(window, focus)
-            } else {
-                check_click(window, &focus.control)
-            }
-        }
+        KeyRule::Anywhere => Ok(Verdict::LOW),
+        KeyRule::TextOnly => Ok(Verdict::high(
+            "Outside a text box this can change or delete files.",
+        )),
+        KeyRule::Activates => check_click(window, &focus.control),
+        KeyRule::LineBreak if focus.multiline => Ok(Verdict::LOW),
+        KeyRule::LineBreak if is_file_row(window, &focus.control) => Err(Error::refused(
+            "Enter would open this file, and that can start a program. Please open it yourself.",
+        )),
+        // Chrome and Edge: this opens a page or a search.
+        KeyRule::LineBreak if focus.control.class_name == "OmniboxViewViews" => Ok(Verdict::LOW),
+        KeyRule::LineBreak if !focus.is_text() => check_click(window, &focus.control),
+        KeyRule::LineBreak => Ok(Verdict::high("Enter here may send or submit something.")),
     }
 }
 
@@ -380,8 +577,11 @@ mod tests {
             multiline: kind == "Document",
         }
     }
-    fn refused(result: Result<()>) -> bool {
+    fn refused<T>(result: Result<T>) -> bool {
         matches!(result, Err(Error::Refused(_)))
+    }
+    fn risk(result: Result<Verdict>) -> Risk {
+        result.map_or(Risk::Blocked, |v| v.risk)
     }
 
     #[test]
@@ -409,32 +609,71 @@ mod tests {
     }
 
     #[test]
-    fn high_risk_names_are_refused() {
-        for name in [
-            "Send",
+    fn high_risk_names_always_need_approval() {
+        for name in HIGH_CLICKS.iter().copied().chain([
             "&Delete",
             "Delete (Ctrl+D)",
-            "Post",
             "Submit form",
-            "Uninstall",
-            "Sign out",
-            "Shut down",
-            "Replace all",
-            "Yes",
-            "Don't save",
             "Don\u{2019}t save",
-            "REMOVE…",
+            "REMOVE\u{2026}",
+        ]) {
+            for kind in ["Button", "MenuItem", "Hyperlink", "ListItem", "CheckBox"] {
+                let verdict = check_click(&notepad(), &control(0, kind, name)).unwrap();
+                assert_eq!(verdict.risk, Risk::High, "{kind} {name}");
+                assert!(verdict.clear(true).is_none(), "{kind} {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_buttons_are_high_risk() {
+        for name in [
+            "Alpha",
+            "Back up",
+            "Go",
+            "Restore",
+            "Enable",
+            "Newsletter",
+            "",
         ] {
-            assert_eq!(
-                click_risk(&notepad(), &control(0, "Button", name)),
-                Risk::High,
-                "{name}"
-            );
+            let verdict = click_risk(&notepad(), &control(0, "Button", name));
+            assert_eq!(verdict.risk, Risk::High, "{name}");
+        }
+        assert_eq!(
+            click_risk(&notepad(), &control(0, "Text", "Go")).risk,
+            Risk::High
+        );
+    }
+
+    #[test]
+    fn safe_lists_never_contain_a_risky_word() {
+        for name in SAFE_BUTTONS.iter().chain(MEDIUM_BUTTONS) {
             assert!(
-                refused(check_click(&notepad(), &control(0, "Button", name))),
+                !has_any(name, HIGH_CLICKS) && !has_any(name, BLOCKED_CLICKS),
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn medium_risk_asks_unless_the_user_named_it() {
+        assert!(Verdict::MEDIUM.clear(true).is_some());
+        assert!(Verdict::MEDIUM.clear(false).is_none());
+        assert!(Verdict::LOW.clear(false).is_some());
+    }
+
+    #[test]
+    fn a_blocked_action_cannot_be_approved() {
+        let blocked = click_risk(&notepad(), &control(0, "Button", "Buy now"));
+        assert!(blocked.clear(true).is_none() && blocked.approved_by_user().is_none());
+    }
+
+    #[test]
+    fn files_are_only_selected_so_their_names_do_not_matter() {
+        assert_eq!(
+            click_risk(&explorer(), &control(0, "ListItem", "Delete me.txt")).risk,
+            Risk::Low
+        );
     }
 
     #[test]
@@ -447,7 +686,7 @@ mod tests {
             "Run as administrator",
         ] {
             assert_eq!(
-                click_risk(&notepad(), &control(0, "Button", name)),
+                click_risk(&notepad(), &control(0, "Button", name)).risk,
                 Risk::Blocked,
                 "{name}"
             );
@@ -455,21 +694,34 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_names_are_allowed() {
-        for name in [
-            "Save",
-            "File",
-            "Seven",
-            "Sender name",
-            "Postcode",
-            "New tab",
-            "Display",
+    fn ordinary_controls_run_without_a_question() {
+        let mut menu = control(0, "MenuItem", "File");
+        menu.abilities.push(Ability::Expand);
+        menu.state = "expandSome(0)".into();
+        for c in [
+            menu,
+            control(0, "Button", "Save"),
+            control(0, "Button", "Bold (Ctrl+B)"),
+            control(0, "Button", "New tab"),
+            control(0, "ListItem", "Display"),
+            control(0, "Edit", "Sender name"),
+            control(0, "CheckBox", "Word wrap"),
         ] {
             assert!(
-                check_click(&notepad(), &control(0, "Button", name)).is_ok(),
-                "{name}"
+                check_click(&notepad(), &c).unwrap().clear(true).is_some(),
+                "{}",
+                c.name
             );
         }
+        let calculator = window(
+            "applicationframehost.exe",
+            "ApplicationFrameWindow",
+            "Calculator",
+        );
+        assert_eq!(
+            click_risk(&calculator, &control(0, "Button", "Seven")).risk,
+            Risk::Low
+        );
     }
 
     #[test]
@@ -557,19 +809,48 @@ mod tests {
         let doc = focus("Document", "Text editor");
         let edit = focus("Edit", "Search");
         let file = focus("ListItem", "report.docx");
-        assert!(check_keys(&notepad(), Some(&doc), &key("enter")).is_ok());
-        assert!(refused(check_keys(&notepad(), Some(&edit), &key("enter"))));
-        assert!(check_keys(&notepad(), Some(&edit), &key("delete")).is_ok());
-        assert!(check_keys(&explorer(), Some(&file), &key("delete")).is_err());
-        assert!(check_keys(&explorer(), Some(&file), &key("ctrl+z")).is_err());
-        assert!(refused(check_keys(&explorer(), Some(&file), &key("enter"))));
-        assert!(refused(check_keys(
-            &notepad(),
-            Some(&focus("Button", "Send")),
-            &key("space")
-        )));
-        assert!(refused(check_keys(&notepad(), None, &key("space"))));
-        assert!(check_keys(&notepad(), None, &key("down")).is_ok());
+        let mut omnibox = focus("Edit", "Address and search bar");
+        omnibox.control.class_name = "OmniboxViewViews".into();
+        let mut secret = focus("Edit", "x");
+        secret.control.is_password = true;
+        for (window, focus, keys, want) in [
+            (notepad(), Some(&doc), "enter", Risk::Low),
+            (notepad(), Some(&edit), "enter", Risk::High),
+            (notepad(), Some(&omnibox), "enter", Risk::Low),
+            (notepad(), Some(&edit), "delete", Risk::Low),
+            (notepad(), Some(&secret), "enter", Risk::Blocked),
+            (explorer(), Some(&file), "delete", Risk::High),
+            (explorer(), Some(&file), "ctrl+z", Risk::High),
+            (explorer(), Some(&file), "enter", Risk::Blocked),
+            (
+                notepad(),
+                Some(&focus("Button", "Send")),
+                "enter",
+                Risk::High,
+            ),
+            (
+                notepad(),
+                Some(&focus("Button", "Send")),
+                "space",
+                Risk::High,
+            ),
+            (
+                notepad(),
+                Some(&focus("Button", "Buy now")),
+                "enter",
+                Risk::Blocked,
+            ),
+            (notepad(), None, "space", Risk::Blocked),
+            (notepad(), None, "down", Risk::Low),
+            (notepad(), None, "ctrl+s", Risk::Medium),
+        ] {
+            let name = focus.map(|f| f.control.name.clone());
+            assert_eq!(
+                risk(check_keys(&window, focus, &key(keys))),
+                want,
+                "{keys} on {name:?}"
+            );
+        }
     }
 
     #[test]

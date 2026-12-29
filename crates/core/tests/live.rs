@@ -10,13 +10,56 @@
 
 use std::path::PathBuf;
 use std::process::Command as Process;
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hukum_core::commands::{WindowChange, parse};
-use hukum_core::types::{Outcome, Snapshot, WindowId, WindowInfo};
+use hukum_core::prompt::{Prompt, Question};
+use hukum_core::types::{Outcome, Snapshot, TaskState, WindowId, WindowInfo};
 use hukum_core::{Agent, Error, Result, stop, window};
 
+/// Stands in for the user. Says yes only to the listed actions.
+#[derive(Default)]
+struct Script {
+    yes: Vec<String>,
+    resume: bool,
+    silent: bool,
+    before_answer: Option<Box<dyn FnMut() + Send>>,
+    asked: Vec<String>,
+}
+
+#[derive(Clone, Default)]
+struct Scripted(Arc<Mutex<Script>>);
+
+impl Prompt for Scripted {
+    fn ask(&mut self, question: &Question) -> Receiver<bool> {
+        let (tx, rx) = channel();
+        let mut script = self.0.lock().unwrap();
+        if let Some(act) = &mut script.before_answer {
+            act();
+        }
+        let answer = match question {
+            Question::Approve(request) => {
+                script.asked.push(request.action.clone());
+                script.yes.contains(&request.action)
+            }
+            Question::Resume => {
+                script.asked.push("resume".into());
+                script.resume
+            }
+        };
+        if script.silent {
+            std::mem::forget(tx); // Never answers.
+        } else {
+            tx.send(answer).unwrap();
+        }
+        rx
+    }
+}
+
 struct Live {
+    script: Scripted,
     agent: Agent,
     id: WindowId,
     task: Option<stop::Task>,
@@ -33,7 +76,8 @@ fn temp() -> PathBuf {
 impl Live {
     /// Run `open`, then use the new window that passes `is_mine`.
     fn open(open: impl FnOnce(), is_mine: impl Fn(&WindowInfo) -> bool) -> Self {
-        let agent = Agent::new().unwrap();
+        let script = Scripted::default();
+        let agent = Agent::with_prompt(Box::new(script.clone())).unwrap();
         let task = stop::begin_task().unwrap();
         let old = window::list();
         open();
@@ -47,6 +91,7 @@ impl Live {
         std::thread::sleep(Duration::from_millis(1500));
         window::activate(id).unwrap();
         Self {
+            script,
             agent,
             id,
             task: Some(task),
@@ -71,6 +116,23 @@ impl Live {
             t.check.as_millis()
         );
         result
+    }
+
+    /// Change how the stand-in user behaves. Forgets old questions.
+    fn user(&mut self, change: impl FnOnce(&mut Script)) {
+        let mut script = Script::default();
+        change(&mut script);
+        *self.script.0.lock().unwrap() = script;
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.script.0.lock().unwrap().asked.clone()
+    }
+
+    /// A new task, as after an Esc.
+    fn rearm(&mut self) {
+        self.task = None; // End the old task before starting a new one.
+        self.task = Some(stop::begin_task().unwrap());
     }
 
     fn check(&mut self, what: &str, ok: bool) {
@@ -339,6 +401,7 @@ fn notepad() {
 #[ignore = "takes over the screen"]
 fn chrome() {
     let mut live = chrome_window();
+    live.user(|u| u.yes = vec!["click \"Alpha\"".into(), "click \"Beta\"".into()]);
     live.done("click Alpha");
     live.sees("Clicked Alpha");
     live.done("click beta");
@@ -381,8 +444,7 @@ fn esc() {
     live.done("type start");
     let mut slowest = Duration::ZERO;
     for round in 1..=10 {
-        live.task = None; // End the old task before starting a new one.
-        live.task = Some(stop::begin_task().unwrap());
+        live.rearm();
         let press = std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(400));
             let at = Instant::now();
@@ -406,8 +468,7 @@ fn esc() {
         );
     }
     println!("  slowest Esc: {} ms", slowest.as_millis());
-    live.task = None; // End the old task before starting a new one.
-    live.task = Some(stop::begin_task().unwrap());
+    live.rearm();
     live.finish();
 }
 
@@ -484,16 +545,20 @@ fn frozen() {
 #[ignore = "takes over the screen"]
 fn opening() {
     let mut agent = Agent::new().unwrap();
-    assert!(
-        !window::list()
-            .into_iter()
-            .any(|id| window::title(id) == "Calculator"),
-        "close Calculator first, because this test closes it at the end"
-    );
+    // This test closes the app at the end, so use one that is not open yet.
+    let app = ["Calculator", "Character Map"]
+        .into_iter()
+        .find(|app| {
+            !window::list()
+                .into_iter()
+                .any(|id| window::title(id) == *app)
+        })
+        .expect("close Calculator or Character Map first");
+    let open_app = format!("open {}", app.to_lowercase());
     let mut failed = Vec::new();
     for (text, want) in [
-        ("open calculator", "done"),
-        ("open calculator", "done"), // The second time it is only focused.
+        (open_app.as_str(), "done"),
+        (open_app.as_str(), "done"), // The second time it is only focused.
         ("open downloads", "done"),
         ("open bluetooth settings", "done"),
         ("open display settings", "done"),
@@ -527,11 +592,10 @@ fn opening() {
         if got != want {
             failed.push(text);
         }
-        if text != "open calculator" || window::list().iter().all(|w| old.contains(w)) {
+        if text != open_app || window::list().iter().all(|w| old.contains(w)) {
             for id in window::list() {
                 let mine = window::describe(id).is_ok_and(|w| {
-                    w.title == "Calculator"
-                        || (!old.contains(&id) && w.class_name != "Shell_TrayWnd")
+                    w.title == app || (!old.contains(&id) && w.class_name != "Shell_TrayWnd")
                 });
                 if mine {
                     let _ = window::request(id, WindowChange::Close);
@@ -541,4 +605,231 @@ fn opening() {
         }
     }
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// A real key or click, as if from the user: it does not carry Hukum's mark.
+fn tap_harmless_key() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, keybd_event,
+    };
+    const F15: u8 = 0x7E;
+    unsafe {
+        keybd_event(F15, 0, KEYBD_EVENT_FLAGS(0), 0);
+        keybd_event(F15, 0, KEYEVENTF_KEYUP, 0);
+    }
+}
+
+fn later(ms: u64, act: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(ms));
+        act();
+    });
+}
+
+#[test]
+#[ignore = "takes over the screen"]
+fn approval() {
+    const DELETE: &str = "click \"Delete\"";
+    let mut live = chrome_window();
+
+    // No, silence and a closed prompt all mean no.
+    live.refused("click Delete");
+    live.check("it asked once", live.asked() == [DELETE]);
+    live.agent.approval_limit = Duration::from_secs(1);
+    live.user(|u| u.silent = true);
+    let start = Instant::now();
+    live.refused("click Delete");
+    live.check(
+        "it expired after its limit",
+        start.elapsed() >= Duration::from_secs(1),
+    );
+    live.agent.approval_limit = Duration::from_secs(60);
+    live.sees("Nothing clicked");
+
+    // The window title changes while the question is open.
+    let id = live.id;
+    live.user(|u| {
+        u.yes = vec![DELETE.into()];
+        u.before_answer = Some(Box::new(move || {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::SetWindowTextW;
+            let _ = unsafe { SetWindowTextW(HWND(id as *mut _), windows::core::w!("Other")) };
+        }));
+    });
+    let old = window::title(id);
+    let result = live.run("click Delete");
+    live.check(
+        "a changed title ends the approval",
+        matches!(result, Err(Error::Paused(_))),
+    );
+    let title = windows::core::HSTRING::from(old);
+    unsafe {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::SetWindowTextW;
+        let _ = SetWindowTextW(HWND(id as *mut _), &title);
+    }
+
+    // The button moves while the question is open.
+    live.user(|u| {
+        u.yes = vec![DELETE.into()];
+        u.before_answer = Some(Box::new(move || {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::*;
+            let b = window::bounds(id);
+            let flags = SWP_NOSIZE | SWP_NOZORDER;
+            unsafe {
+                SetWindowPos(
+                    HWND(id as *mut _),
+                    None,
+                    b.left + 60,
+                    b.top + 40,
+                    0,
+                    0,
+                    flags,
+                )
+            }
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        }));
+    });
+    let _ = window::request(id, WindowChange::Minimize);
+    window::activate(id).unwrap();
+    let result = live.run("click Delete");
+    live.check(
+        "a moved button ends the approval",
+        matches!(result, Err(Error::Paused(_))),
+    );
+    live.sees("Nothing clicked");
+
+    // Esc while the question is open.
+    live.user(|u| u.silent = true);
+    later(300, tap_esc);
+    let result = live.run("click Delete");
+    live.check("Esc ends the question", result == Err(Error::Stopped));
+    live.check(
+        "the state is Stopped",
+        live.agent.state() == TaskState::Stopped,
+    );
+    live.rearm();
+    live.sees("Nothing clicked");
+
+    // Yes runs it, once per question.
+    live.user(|u| u.yes = vec![DELETE.into()]);
+    live.done("click Delete");
+    live.sees("Clicked Delete");
+    let _ = live.run("click Delete");
+    live.check("every action asks again", live.asked() == [DELETE, DELETE]);
+
+    // Unknown buttons ask, ordinary ones do not, blocked ones never ask.
+    live.user(|u| u.yes = vec!["click \"Alpha\"".into()]);
+    live.done("click Alpha");
+    live.done("click Tick me");
+    live.done("click City");
+    live.refused("click Secret");
+    live.check(
+        "only the unknown button asked",
+        live.asked() == ["click \"Alpha\""],
+    );
+    live.finish();
+}
+
+#[test]
+#[ignore = "takes over the screen"]
+fn takeover() {
+    let mut live = chrome_window();
+    live.done("click City");
+    live.done("type start");
+    let text = "abcdefghij".repeat(6);
+    let read = |live: &Live| {
+        let mut screen = hukum_core::screen::Screen::new().unwrap();
+        screen.focused_text(live.id).unwrap().unwrap_or_default()
+    };
+
+    // A key press pauses. After "go on" the text is complete, not doubled.
+    live.user(|u| u.resume = true);
+    later(400, tap_harmless_key);
+    live.done(&format!("type {text}"));
+    live.check("it asked to go on", live.asked() == ["resume"]);
+    let now = read(&live);
+    live.check("nothing is lost or doubled", now == format!("start{text}"));
+
+    // Without "go on" it stays stopped.
+    live.user(|_| {});
+    later(400, tap_harmless_key);
+    let result = live.run(&format!("type {text}"));
+    live.check("it stopped", matches!(result, Err(Error::Paused(_))));
+    live.check(
+        "the state is Paused",
+        live.agent.state() == TaskState::Paused,
+    );
+    let part = read(&live).len();
+    std::thread::sleep(Duration::from_millis(500));
+    live.check("no more text arrives", read(&live).len() == part);
+
+    // A real click in an empty part of the page.
+    let (x, y) = window::bounds(live.id).center();
+    let click = move || unsafe {
+        use windows::Win32::UI::Input::KeyboardAndMouse::*;
+        use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
+        let mut old = windows::Win32::Foundation::POINT::default();
+        let _ = GetCursorPos(&mut old);
+        SetCursorPos(x, y + 100).unwrap();
+        mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+        mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = SetCursorPos(old.x, old.y);
+    };
+    live.user(|u| u.resume = true);
+    later(400, click);
+    let result = live.run(&format!("type {text}"));
+    live.check("a click pauses", live.asked() == ["resume"]);
+    live.check(
+        "a new place gets no text",
+        matches!(result, Err(Error::Paused(_))),
+    );
+
+    // Moving the mouse is not a takeover.
+    live.done("click City");
+    live.user(|_| {});
+    later(200, || unsafe {
+        use windows::Win32::UI::Input::KeyboardAndMouse::*;
+        for step in [3, -3, 3, -3] {
+            mouse_event(MOUSEEVENTF_MOVE, step, step, 0, 0);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    live.done(&format!("type {text}"));
+    live.check("moving the mouse did not ask", live.asked().is_empty());
+
+    // The page itself jumps to the password field in the middle of typing.
+    live.done("click Trap");
+    live.done("type start");
+    let result = live.run(&format!("type {text}"));
+    live.check(
+        "typing stops at a jump",
+        matches!(result, Err(Error::Paused(_))),
+    );
+    let snapshot = live.snapshot();
+    let secret = snapshot
+        .controls
+        .iter()
+        .find(|c| c.name == "Secret")
+        .unwrap();
+    live.check("the jump was to the password field", secret.focused);
+    live.done("click Trap");
+    let kept = read(&live);
+    println!("  Trap holds {kept:?}");
+    live.check(
+        "no letter went to the password field",
+        kept == "startabcdefg",
+    );
+    live.done("click City");
+
+    // Keys in Hukum's own window do not count either.
+    stop::set_own_window(Some(live.id));
+    later(200, tap_harmless_key);
+    live.done(&format!("type {text}"));
+    live.check("Hukum's own window did not ask", live.asked().is_empty());
+    stop::set_own_window(None);
+    live.finish();
 }

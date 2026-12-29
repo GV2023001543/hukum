@@ -13,6 +13,7 @@
 <a href="#there">Jump link</a>
 <p><label>City <input id="city"></label>
 <label>Secret <input id="secret" type="password"></label></p>
+<p><label>Trap <input id="trap" oninput="if (this.value.length === 12) document.getElementById('secret').focus()"></label></p>
 <div style="height:3000px"></div>
 <p id="there">The end</p>
 <script>

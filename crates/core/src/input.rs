@@ -125,8 +125,13 @@ pub fn press(keys: &[u16]) -> Result<()> {
 }
 
 /// Type one character at a time. `still_safe` runs before every character.
-pub fn type_text(text: &str, mut still_safe: impl FnMut() -> Result<()>) -> Result<()> {
-    for c in text.replace("\r\n", "\n").chars() {
+/// `typed` counts finished characters, so typing can go on after a pause.
+pub fn type_text(
+    text: &[char],
+    typed: &mut usize,
+    mut still_safe: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    while let Some(&c) = text.get(*typed) {
         stop::check()?;
         still_safe()?;
         if c == '\n' || c == '\r' {
@@ -139,6 +144,7 @@ pub fn type_text(text: &str, mut still_safe: impl FnMut() -> Result<()>) -> Resu
             std::thread::sleep(KEY_GAP);
             send(&batch(KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))?;
         }
+        *typed += 1;
         std::thread::sleep(KEY_GAP);
     }
     Ok(())

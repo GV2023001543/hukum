@@ -7,6 +7,7 @@ use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+use windows::Win32::System::Console::GetConsoleWindow;
 use windows::Win32::System::Threading::{
     OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
@@ -16,9 +17,9 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GA_ROOT, GW_OWNER, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    EnumWindows, GA_ROOT, GA_ROOTOWNER, GW_OWNER, GetAncestor, GetClassNameW, GetForegroundWindow,
+    GetWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_TOP, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
     SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SetForegroundWindow, SetWindowPos, ShowWindowAsync, WM_CLOSE, WindowFromPoint,
 };
@@ -212,10 +213,30 @@ pub fn in_front(target: WindowId) -> bool {
     foreground().is_some_and(|front| belongs_to(front, target))
 }
 
+pub fn at_point(x: i32, y: i32) -> Option<WindowId> {
+    let found = unsafe { WindowFromPoint(POINT { x, y }) };
+    (!found.is_invalid()).then_some(found.0 as WindowId)
+}
+
 /// Is this window, and not something covering it, at this point?
 pub fn is_at_point(target: WindowId, x: i32, y: i32) -> bool {
-    let found = unsafe { WindowFromPoint(POINT { x, y }) };
-    !found.is_invalid() && belongs_to(found.0 as WindowId, target)
+    at_point(x, y).is_some_and(|found| belongs_to(found, target))
+}
+
+/// The terminal window this program runs in, if it has a visible one.
+pub fn terminal() -> Option<WindowId> {
+    let console = unsafe { GetConsoleWindow() };
+    if console.is_invalid() {
+        return None;
+    }
+    // Windows Terminal keeps a hidden console window that it owns.
+    let owner = unsafe { GetAncestor(console, GA_ROOTOWNER) };
+    Some(owner.0 as WindowId).filter(|&id| is_open(id))
+}
+
+/// Does this window belong to the Hukum process?
+pub fn is_ours(id: WindowId) -> bool {
+    process_id(id) == std::process::id()
 }
 
 /// The Start menu identity of the app that owns this window, if it has one.

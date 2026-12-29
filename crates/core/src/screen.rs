@@ -21,6 +21,7 @@ use windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation, IUIAutoma
 use windows::core::Interface;
 
 use crate::commands::Direction;
+use crate::safety;
 use crate::stop;
 use crate::types::{
     Ability, Bounds, Control, ControlId, Error, Focus, Result, Snapshot, WindowId, WindowInfo,
@@ -122,8 +123,7 @@ impl Screen {
         let control = control.clone();
         // Invoking a file in File Explorer would open it, and that could run
         // a program. So files are only selected, like one mouse click.
-        let select_only = (window.exe == "explorer.exe" || window.class_name == "#32770")
-            && matches!(control.kind.as_str(), "ListItem" | "DataItem");
+        let select_only = safety::is_file_row(window, &control);
         self.run(ACT_LIMIT, move |worker| worker.click(&control, select_only))?
             // Some apps only answer once the dialog they opened is closed.
             // The later check decides whether it worked.
