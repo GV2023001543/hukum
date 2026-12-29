@@ -6,12 +6,20 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64.workspace = true
+jpeg-encoder.workspace = true
+keyring.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 strsim.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
 uiautomation.workspace = true
+windows-capture.workspace = true
 windows = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",

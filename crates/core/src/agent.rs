@@ -1,6 +1,8 @@
 //! Runs one built-in command: read, match, check safety, act, verify.
 //! It asks before High-risk actions and pauses when the user takes over.
-//! M3 turns this into the full agent loop.
+//! Goals with several steps are in goal.rs and use the same parts.
+
+mod goal;
 
 use std::time::{Duration, Instant};
 
@@ -13,14 +15,16 @@ use crate::limits::Budget;
 use crate::log;
 use crate::prompt::{APPROVAL_LIMIT, NobodyToAsk, Prompt, Question, Request};
 use crate::router::{self, Match};
-use crate::safety::{self, Cleared, Verdict};
+use crate::safety::{self, Cleared, Risk, Verdict};
 use crate::screen::{Clicked, Screen, Scrolled};
 use crate::stop;
 use crate::types::{
     Ability, Control, Error, Focus, Outcome, Result, Snapshot, TaskState, WindowId, WindowInfo,
+    plain,
 };
 use crate::verify;
 use crate::window;
+use std::sync::mpsc::Receiver;
 
 /// Wait up to this long for the expected change.
 const SETTLE_LIMIT: Duration = Duration::from_secs(3);
@@ -28,6 +32,16 @@ const SETTLE_LIMIT: Duration = Duration::from_secs(3);
 const LOOK_AGAIN_LIMIT: Duration = Duration::from_millis(700);
 /// Starting an app is slower than clicking.
 const OPEN_LIMIT: Duration = Duration::from_secs(10);
+
+const BROWSERS: &[&str] = &[
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+];
+const TAKEOVER: &str = "you used the mouse or keyboard in another window.";
 
 /// How long the last command took.
 #[derive(Debug, Clone, Copy, Default)]
@@ -47,6 +61,13 @@ pub struct Agent {
     acted: bool,
     pub timing: Timing,
     prompt: Box<dyn Prompt>,
+    /// The user's own words during a goal. `None` for a built-in command,
+    /// which names its one action itself.
+    orders: Option<String>,
+    /// The user said no, or did not answer.
+    declined: bool,
+    /// Nothing on the screen had the name in the last click command.
+    name_unknown: bool,
     state: TaskState,
     budget: Budget,
     /// How long an approval question stays open. Tests make it shorter.
@@ -72,6 +93,9 @@ impl Agent {
             acted: false,
             timing: Timing::default(),
             prompt,
+            orders: None,
+            declined: false,
+            name_unknown: false,
             state: TaskState::Idle,
             budget: Budget::start(Instant::now()),
             approval_limit: APPROVAL_LIMIT,
@@ -115,7 +139,7 @@ impl Agent {
     }
 
     /// Run one task from start to end: limits, states, takeover and timing.
-    fn task<T>(&mut self, work: impl Fn(&mut Self) -> Result<T>) -> Result<T> {
+    fn task<T>(&mut self, mut work: impl FnMut(&mut Self) -> Result<T>) -> Result<T> {
         if self.state != TaskState::Idle {
             self.set_state(TaskState::Idle)?;
         }
@@ -204,30 +228,27 @@ impl Agent {
         target: &WindowInfo,
         verdict: Verdict,
         action: String,
+        subject: &str,
     ) -> Result<(Cleared, bool)> {
-        // Built-in commands name their action, so Medium risk may run.
-        if let Some(cleared) = verdict.clear(true) {
+        if let Some(cleared) = verdict.clear(self.was_ordered(subject)) {
             return Ok((cleared, false));
         }
-        let question = Question::Approve(Request {
+        let request = Request {
             app: target.exe.clone(),
-            window: target.title.clone(),
-            action,
-            reason: verdict.reason,
-        });
-        self.set_state(TaskState::WaitingApproval)?;
+            window: plain(&target.title),
+            action: plain(&action),
+            reason: match verdict.risk {
+                Risk::Medium => "You did not say this in your command. The AI chose it.",
+                _ => verdict.reason,
+            },
+        };
         let dialogs = window::owned_by(target.id).len();
         let unchanged = || {
             window::exists(target.id)
                 && window::title(target.id) == target.title
                 && window::owned_by(target.id).len() == dialogs
         };
-        let allowed = self.ask(&question, self.approval_limit, unchanged)?;
-        let cleared = verdict
-            .approved_by_user()
-            .filter(|_| allowed)
-            .ok_or_else(|| Error::refused("you did not allow it, so nothing was done."))?;
-        self.set_state(TaskState::Planning)?;
+        let cleared = self.approve(verdict, request, unchanged)?;
         window::activate(target.id)?;
         if !unchanged() {
             return Err(expired());
@@ -235,13 +256,63 @@ impl Agent {
         Ok((cleared, true))
     }
 
-    /// Show a question and wait. Waiting does not use up the task's time.
+    /// Ask, and give permission only for a clear yes.
+    fn approve(
+        &mut self,
+        verdict: Verdict,
+        request: Request,
+        still_valid: impl Fn() -> bool,
+    ) -> Result<Cleared> {
+        self.set_state(TaskState::WaitingApproval)?;
+        let question = Question::Approve(request);
+        let allowed = self.ask(&question, self.approval_limit, still_valid);
+        self.declined = matches!(allowed, Ok(false) | Err(Error::Refused(_)));
+        let cleared = verdict
+            .approved_by_user()
+            .filter(|_| allowed == Ok(true))
+            .ok_or_else(|| match allowed {
+                Err(error) => error,
+                Ok(_) => Error::refused("you did not allow it, so nothing was done."),
+            })?;
+        self.set_state(TaskState::Planning)?;
+        Ok(cleared)
+    }
+
+    fn orders_text(&self) -> String {
+        self.orders.clone().unwrap_or_default()
+    }
+
+    /// Did the user's own words ask for this? The AI cannot change them.
+    fn was_ordered(&self, subject: &str) -> bool {
+        self.orders
+            .as_ref()
+            .is_none_or(|orders| router::mentions(orders, subject))
+    }
+
     fn ask(
         &mut self,
         question: &Question,
         limit: Duration,
         still_valid: impl Fn() -> bool,
     ) -> Result<bool> {
+        let answer = self.wait_for_answer(|p| p.ask(question), limit, still_valid);
+        log::answer(match &answer {
+            Ok(Some(true)) => "yes",
+            Ok(_) => "no",
+            Err(Error::Stopped) => "stopped",
+            Err(_) => "expired",
+        });
+        Ok(answer?.unwrap_or(false))
+    }
+
+    /// Show a question and wait. Waiting does not use up the task's time.
+    /// `None` means nobody can answer.
+    fn wait_for_answer<T>(
+        &mut self,
+        show: impl FnOnce(&mut dyn Prompt) -> Receiver<T>,
+        limit: Duration,
+        still_valid: impl Fn() -> bool,
+    ) -> Result<Option<T>> {
         self.budget.wait_for_user(Instant::now());
         // The user is meant to click and type now.
         stop::watch_user(false);
@@ -250,7 +321,7 @@ impl Agent {
             // If this fails the question is still visible in its window.
             let _ = window::activate(own);
         }
-        let answers = self.prompt.ask(question);
+        let answers = show(self.prompt.as_mut());
         let end = Instant::now() + limit;
         let result = loop {
             if let Err(stopped) = stop::check_esc() {
@@ -266,18 +337,12 @@ impl Agent {
             }
             use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
             match answers.recv_timeout(Duration::from_millis(20)) {
-                Ok(answer) => break Ok(answer),
-                Err(Disconnected) => break Ok(false),
+                Ok(answer) => break Ok(Some(answer)),
+                Err(Disconnected) => break Ok(None),
                 Err(Timeout) => {}
             }
         };
         self.prompt.close(result.is_err());
-        log::answer(match &result {
-            Ok(true) => "yes",
-            Ok(false) => "no",
-            Err(Error::Stopped) => "stopped",
-            Err(_) => "expired",
-        });
         self.budget.go_on(Instant::now());
         stop::watch_user(true);
         result
@@ -287,7 +352,7 @@ impl Agent {
     fn pause(&mut self) -> Result<()> {
         input::release_held();
         self.set_state(TaskState::Paused)?;
-        if self.ask(&Question::Resume, RESUME_LIMIT, || true)? {
+        if self.ask(&Question::Resume(TAKEOVER.into()), RESUME_LIMIT, || true)? {
             return self.set_state(TaskState::Planning);
         }
         Err(Error::TakenOver)
@@ -309,9 +374,7 @@ impl Agent {
                 self.begin_low_risk()?;
                 apps::launch_url(url)?;
                 self.mark_sent()?;
-                Ok(Outcome::Unconfirmed(format!(
-                    "I asked your browser to open {url}."
-                )))
+                self.await_browser(url)
             }
             Command::Search(words) => self.search(words),
             Command::Volume(change) => self.volume(*change),
@@ -332,7 +395,7 @@ impl Agent {
             }
             Command::Scroll(direction) => {
                 let target = self.target(target)?;
-                self.scroll(&target, *direction)
+                self.scroll(&target, *direction, None)
             }
             Command::Window(change) => {
                 let target = self.target(target)?;
@@ -409,17 +472,21 @@ impl Agent {
                     .map(|i| snapshot.controls[i].clone())
                     .collect(),
             }),
-            Match::None => Err(Error::failed(format!(
-                "I cannot see \"{name}\" in \"{}\". Use \"show numbers\" to see what is there.",
-                target.title
-            ))),
+            Match::None => {
+                self.name_unknown = true;
+                Err(Error::failed(format!(
+                    "I cannot see \"{name}\" in \"{}\". Use \"show numbers\" to see what is there.",
+                    target.title
+                )))
+            }
         }
     }
 
     fn click_control(&mut self, mut before: Snapshot, mut control: Control) -> Result<Outcome> {
         let verdict = safety::check_click(&before.window, &control)?;
         let action = format!("click \"{}\"", control.name.trim());
-        let (cleared, asked) = self.permission(&before.window.clone(), verdict, action)?;
+        let (cleared, asked) =
+            self.permission(&before.window.clone(), verdict, action, &control.name)?;
         if asked {
             // The approval is for exactly what the user saw.
             let fresh = self.screen.read(before.window.id)?;
@@ -526,7 +593,12 @@ impl Agent {
         })?;
         let verdict = safety::check_text_target(target, &focus)?;
         safety::check_text(text, focus.multiline)?;
-        let (cleared, _) = self.permission(target, verdict, "type text".into())?;
+        let (cleared, _) = self.permission(
+            target,
+            verdict,
+            format!("type \"{}\"", text.replace('\n', " [new line] ")),
+            text,
+        )?;
         let before = self.screen.focused_text(target.id)?;
         self.confirm_target(target)?;
         self.begin_action(cleared)?;
@@ -615,7 +687,12 @@ impl Agent {
             Some(f) => format!("press {} on \"{}\"", combo.label, f.control.name.trim()),
             None => format!("press {}", combo.label),
         };
-        let (cleared, _) = self.permission(target, verdict, action)?;
+        let subject = if combo.label == "ctrl+s" {
+            "save"
+        } else {
+            &combo.label
+        };
+        let (cleared, _) = self.permission(target, verdict, action, subject)?;
         let before = self.screen.read(target.id)?;
         // Time has passed, so make sure the keyboard is in the same place
         // and the text is still the text the user saw.
@@ -656,7 +733,12 @@ impl Agent {
 
     // ----- Scrolling and windows -----
 
-    fn scroll(&mut self, target: &WindowInfo, direction: Direction) -> Result<Outcome> {
+    fn scroll(
+        &mut self,
+        target: &WindowInfo,
+        direction: Direction,
+        over: Option<&Control>,
+    ) -> Result<Outcome> {
         let word = if direction == Direction::Up {
             "up"
         } else {
@@ -665,7 +747,7 @@ impl Agent {
         let before = self.screen.read(target.id)?;
         self.confirm_target(target)?;
         self.begin_low_risk()?;
-        match self.screen.scroll(&before, direction)? {
+        match self.screen.scroll(&before, direction, over)? {
             Scrolled::Moved => {
                 self.mark_sent()?;
                 return Ok(Outcome::Done(format!("Scrolled {word}.")));
@@ -820,6 +902,26 @@ impl Agent {
             None => Outcome::Unconfirmed(format!(
                 "I asked Windows to open {what}, but I cannot see it yet."
             )),
+        })
+    }
+
+    /// The new page is seen as a browser in front with a new title.
+    fn await_browser(&mut self, url: &str) -> Result<Outcome> {
+        let old: Vec<(WindowId, String)> = window::list()
+            .into_iter()
+            .map(|id| (id, window::title(id)))
+            .collect();
+        let opened = stop::wait_for(OPEN_LIMIT, || {
+            Ok(window::foreground()
+                .and_then(|id| window::describe(id).ok())
+                .filter(|w| {
+                    BROWSERS.contains(&w.exe.as_str()) && !old.contains(&(w.id, w.title.clone()))
+                })
+                .map(|_| ()))
+        })?;
+        Ok(match opened {
+            Some(()) => Outcome::Done("Your browser opened a page.".into()),
+            None => Outcome::Unconfirmed(format!("I asked your browser to open {url}.")),
         })
     }
 

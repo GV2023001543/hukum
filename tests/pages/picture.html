@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Hukum picture page</title>
+<style>body { margin: 0; background: #fff; } canvas { display: block; }</style>
+<canvas id="c"></canvas>
+<script>
+  // Nothing here has a name, so only a picture shows the red square.
+  const c = document.getElementById('c');
+  const draw = () => {
+    c.width = innerWidth; c.height = innerHeight;
+    const g = c.getContext('2d');
+    g.fillStyle = '#d00';
+    g.fillRect(innerWidth * 0.7, innerHeight * 0.6, 40, 40);
+  };
+  draw(); addEventListener('resize', draw);
+  c.onclick = (e) => {
+    const x = e.offsetX - innerWidth * 0.7, y = e.offsetY - innerHeight * 0.6;
+    document.title = x >= 0 && x < 40 && y >= 0 && y < 40 ? 'Hit' : 'Miss';
+  };
+</script>
+</html>

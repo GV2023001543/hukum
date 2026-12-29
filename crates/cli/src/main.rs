@@ -6,9 +6,14 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use hukum_core::brain::{Brain, holo::Holo};
 use hukum_core::commands::{self, Command};
+use hukum_core::keys::{self, Key};
+use hukum_core::privacy::{CONSENT, Choices};
 use hukum_core::types::{Control, Error, Outcome, Result, Snapshot};
 use hukum_core::{Agent, log, stop};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use terminal::TerminalPrompt;
 
@@ -39,12 +44,30 @@ enum Action {
         #[command(flatten)]
         wait: Wait,
     },
-    /// Run any built-in command, such as "open downloads"
+    /// Turn Private Mode on or off. While it is on, nothing goes to the cloud
+    Private { change: Switch },
+    /// The H Company API key, kept in Windows Credential Manager
+    Key { change: KeyChange },
+    /// Run any command or goal, such as "open downloads"
     Run {
         command: String,
         #[command(flatten)]
         wait: Wait,
     },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Switch {
+    On,
+    Off,
+    Status,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum KeyChange {
+    Set,
+    Test,
+    Delete,
 }
 
 #[derive(clap::Args)]
@@ -74,10 +97,12 @@ fn main() -> ExitCode {
 fn start(cli: Cli) -> Result<ExitCode> {
     // Find mistakes in the command before the countdown.
     let (command, wait) = match cli.action {
+        Action::Private { change } => return private(change),
+        Action::Key { change } => return key(change),
+        Action::Run { command, wait } => return run(&command, wait),
         Action::List { wait } => (None, wait),
         Action::Click { name, wait } => (Some(commands::parse(&format!("click {name}"))?), wait),
         Action::Type { text, wait } => (Some(Command::Type(text)), wait),
-        Action::Run { command, wait } => (Some(commands::parse(&command)?), wait),
     };
     let mut agent = Agent::with_prompt(Box::new(TerminalPrompt))?;
     let _task = stop::begin_task()?;
@@ -89,11 +114,105 @@ fn start(cli: Cli) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     };
     let outcome = agent.run(&command, None)?;
+    Ok(report(&agent, &outcome))
+}
+
+fn run(text: &str, wait: Wait) -> Result<ExitCode> {
+    // Find mistakes in the command before the countdown.
+    hukum_core::router::route(text)?;
+    let mut holo = match keys::load()? {
+        Some(key) => Some(Holo::new(Arc::new(choices().1.gate()), key)?),
+        None => None,
+    };
+    let mut agent = Agent::with_prompt(Box::new(TerminalPrompt))?;
+    let _task = stop::begin_task()?;
+    countdown(wait.delay)?;
+    let brain = holo.as_mut().map(|h| h as &mut dyn Brain);
+    let outcome = agent.handle(text, None, brain)?;
     if let Outcome::Numbers(snapshot) = &outcome {
         print_snapshot(snapshot);
         return pick(&mut agent, snapshot);
     }
     Ok(report(&agent, &outcome))
+}
+
+fn choices() -> (Option<PathBuf>, Choices) {
+    let path = Choices::default_path();
+    let choices = path.as_deref().map(Choices::load).unwrap_or_default();
+    (path, choices)
+}
+
+fn private(change: Switch) -> Result<ExitCode> {
+    let (path, mut choices) = choices();
+    let path = path.ok_or_else(|| Error::failed("Windows did not say where to save settings."))?;
+    match change {
+        Switch::Status => {}
+        Switch::On => {
+            choices.private_mode = true;
+            choices.save(&path)?;
+        }
+        Switch::Off => {
+            if !choices.cloud_consent {
+                println!("{CONSENT}\n");
+                if !terminal::confirm("Allow this? Type yes and press Enter: ") {
+                    println!("Nothing was changed. Private Mode stays on.");
+                    return Ok(ExitCode::from(3));
+                }
+                choices.cloud_consent = true;
+            }
+            choices.private_mode = false;
+            choices.save(&path)?;
+        }
+    }
+    println!(
+        "Private Mode is {}.",
+        if choices.private_mode {
+            "on. Hukum sends nothing to the cloud"
+        } else {
+            "off. Tasks with several steps use H Company's cloud AI"
+        }
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn key(change: KeyChange) -> Result<ExitCode> {
+    match change {
+        KeyChange::Set => {
+            if !terminal::can_answer() {
+                return Ok(ExitCode::from(3));
+            }
+            let text =
+                rpassword::prompt_password("Paste the key and press Enter (it stays hidden): ")
+                    .map_err(|_| {
+                        Error::failed("the key could not be read. Use a normal terminal.")
+                    })?;
+            keys::save(&Key::new(&text)?)?;
+            println!("Saved in Windows Credential Manager. Check it with: hukum-cli key test");
+        }
+        KeyChange::Test => {
+            let key = keys::load()?.ok_or_else(|| {
+                Error::failed("no key is saved. Save one with: hukum-cli key set")
+            })?;
+            let holo = Holo::new(Arc::new(choices().1.gate()), key)?;
+            let _task = stop::begin_task()?;
+            holo.test_key(&mut |status| {
+                hukum_core::prompt::Prompt::tell(&mut TerminalPrompt, &status);
+            })?;
+            println!("Done. The key works.");
+        }
+        KeyChange::Delete => {
+            let found = keys::delete()?;
+            println!(
+                "{}",
+                if found {
+                    "The key was deleted."
+                } else {
+                    "No key was saved."
+                }
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn countdown(seconds: u64) -> Result<()> {

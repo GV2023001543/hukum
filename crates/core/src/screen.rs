@@ -2,14 +2,14 @@
 //! thread. Only plain data leaves that thread. If an app freezes the thread,
 //! it is abandoned and a new one starts, so Hukum never freezes with it.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use uiautomation::patterns::{
     UIExpandCollapsePattern, UIInvokePattern, UIScrollPattern, UISelectionItemPattern,
-    UITextPattern, UITogglePattern, UIValuePattern,
+    UISelectionPattern, UITextPattern, UITogglePattern, UIValuePattern,
 };
 use uiautomation::types::{ExpandCollapseState, ScrollAmount, TreeScope, UIProperty};
 use uiautomation::{UIAutomation, UIElement};
@@ -162,13 +162,36 @@ impl Screen {
         })
     }
 
-    pub fn scroll(&mut self, snapshot: &Snapshot, direction: Direction) -> Result<Scrolled> {
+    /// What text boxes and lists show now. Password fields are left out.
+    pub fn values(&mut self, ids: Vec<ControlId>) -> Result<HashMap<ControlId, String>> {
+        Ok(self
+            .run(READ_LIMIT, move |worker| worker.values(&ids))?
+            .unwrap_or_default())
+    }
+
+    /// `over` limits it to that control or what is around it, if possible.
+    pub fn scroll(
+        &mut self,
+        snapshot: &Snapshot,
+        direction: Direction,
+        over: Option<&Control>,
+    ) -> Result<Scrolled> {
         let mut areas: Vec<&Control> = snapshot
             .controls
             .iter()
             .filter(|c| c.visible && c.can(Ability::Scroll))
             .collect();
         areas.sort_by_key(|c| std::cmp::Reverse(c.bounds.area()));
+        if let Some(over) = over {
+            let (x, y) = over.bounds.center();
+            let around = |c: &Control| {
+                let b = &c.bounds;
+                (b.left..b.right).contains(&x) && (b.top..b.bottom).contains(&y)
+            };
+            // The smallest area around the control first.
+            areas.retain(|c| around(c));
+            areas.reverse();
+        }
         let ids: Vec<ControlId> = areas.iter().map(|c| c.id).collect();
         let result = self.run(ACT_LIMIT, move |worker| worker.scroll(&ids, direction))?;
         // No answer in time: it may still happen, so do not repeat it.
@@ -553,6 +576,31 @@ impl Worker {
             .get_document_range()?
             .get_text(MAX_TEXT)?;
         Ok(Some(text))
+    }
+
+    fn values(&self, ids: &[ControlId]) -> HashMap<ControlId, String> {
+        let read = |element: &UIElement| -> Option<String> {
+            // If Windows cannot say, treat it as a password field.
+            if element.is_password().unwrap_or(true) {
+                return None;
+            }
+            let text = element
+                .get_pattern::<UIValuePattern>()
+                .and_then(|p| p.get_value())
+                .ok()
+                .filter(|t| !t.is_empty());
+            text.or_else(|| {
+                let chosen = element
+                    .get_pattern::<UISelectionPattern>()
+                    .and_then(|p| p.get_selection())
+                    .ok()?;
+                chosen.first()?.get_name().ok()
+            })
+        };
+        ids.iter()
+            .filter(|id| id.snapshot == self.snapshot)
+            .filter_map(|id| Some((*id, read(self.elements.get(id.index)?)?)))
+            .collect()
     }
 
     fn set_empty_text(&self, target: WindowId, text: &str) -> Result<bool> {

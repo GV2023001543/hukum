@@ -1,0 +1,677 @@
+//! The agent loop for tasks with several steps (PRD section 13). The model
+//! suggests one action. Everything it wants goes through the same checks,
+//! questions and limits as a command from the user.
+
+use std::time::{Duration, Instant};
+
+use super::{Agent, RESUME_LIMIT};
+use crate::apps;
+use crate::brain::{self, Brain, Step, View};
+use crate::capture::{self, Shot};
+use crate::commands::Command;
+use crate::input;
+use crate::log;
+use crate::prompt::{Question, Request, Status};
+use crate::router::{self, Route};
+use crate::safety::{self, Verdict};
+use crate::stop;
+use crate::types::{
+    Control, ControlId, Error, Outcome, Result, Snapshot, TaskState, WindowId, WindowInfo, plain,
+};
+use crate::verify::{self, Seen};
+use crate::window;
+
+const HISTORY: usize = 5;
+/// Actions in a row that did not work.
+const MAX_FAILURES: u32 = 3;
+/// With fewer controls than this, a picture is sent too.
+const FEW_CONTROLS: usize = 5;
+const MAX_KEYBOARD_TEXT: usize = 500;
+
+struct Home {
+    info: WindowInfo,
+    app_id: Option<String>,
+}
+
+struct Goal {
+    text: String,
+    answers: Vec<String>,
+    history: Vec<String>,
+    /// The main window of the task. Its dialogs belong to it.
+    home: Option<Home>,
+    /// The last action, and whether it was seen to work.
+    last: Option<(String, bool)>,
+    failures: u32,
+    correction: Option<String>,
+    /// "done" was already questioned once.
+    doubted: bool,
+}
+
+impl Goal {
+    fn note(&mut self, line: String) {
+        self.history.push(line);
+        if self.history.len() > HISTORY {
+            self.history.remove(0);
+        }
+    }
+}
+
+/// What the model was shown.
+struct Look {
+    target: Option<WindowInfo>,
+    snapshot: Option<Snapshot>,
+    offered: Vec<ControlId>,
+    view: View,
+}
+
+impl Agent {
+    /// Choose the simplest way to do what the user wrote (PRD section 7).
+    pub fn handle(
+        &mut self,
+        text: &str,
+        target: Option<WindowId>,
+        brain: Option<&mut dyn Brain>,
+    ) -> Result<Outcome> {
+        let target = target.or_else(window::foreground);
+        if let Route::Rust(command) = router::route(text)? {
+            let is_goal = match &command {
+                Command::OpenApp(name) if router::has_several_steps(name) => matches!(
+                    apps::choose(name, &apps::list()?),
+                    Err(Error::Failed(_) | Error::Paused(_))
+                ),
+                _ => false,
+            };
+            if !is_goal {
+                self.name_unknown = false;
+                let result = self.run(&command, target);
+                return match brain {
+                    // Nothing has this name, so nothing was clicked.
+                    Some(brain) if self.name_unknown && brain.ready().is_ok() => {
+                        self.run_goal(text, target, brain)
+                    }
+                    _ => result,
+                };
+            }
+        }
+        let brain = brain.ok_or_else(|| {
+            Error::failed(
+                "this needs the cloud AI, which is not set up. Save your key with \
+                 \"hukum-cli key set\", or use one simple command, such as: open notepad.",
+            )
+        })?;
+        self.run_goal(text, target, brain)
+    }
+
+    /// Work on a goal until it is done, refused, stopped or out of limits.
+    pub fn run_goal(
+        &mut self,
+        text: &str,
+        target: Option<WindowId>,
+        brain: &mut dyn Brain,
+    ) -> Result<Outcome> {
+        brain.ready()?;
+        log::command("goal");
+        let own = self.prompt.window();
+        let home = target
+            .or_else(window::foreground)
+            .filter(|id| Some(*id) != own)
+            .and_then(usable);
+        let mut goal = Goal {
+            text: text.trim().to_string(),
+            answers: Vec::new(),
+            history: Vec::new(),
+            home,
+            last: None,
+            failures: 0,
+            correction: None,
+            doubted: false,
+        };
+        self.orders = Some(goal.text.clone());
+        let result = self.task(|agent| agent.work_on(&mut goal, brain));
+        self.orders = None;
+        if let Ok(outcome) = &result {
+            log::outcome(outcome);
+        }
+        result
+    }
+
+    fn work_on(&mut self, goal: &mut Goal, brain: &mut dyn Brain) -> Result<Outcome> {
+        loop {
+            let why = match self.one_step(goal, brain) {
+                Ok(Some(outcome)) => return Ok(outcome),
+                Ok(None) => continue,
+                Err(Error::TakenOver) => {
+                    "you used the mouse or keyboard. The last action may already be done.".into()
+                }
+                Err(Error::Paused(why)) => why,
+                Err(error) => return Err(error),
+            };
+            goal.note(format!("Paused, then the user said go on. {why}"));
+            self.pause_goal(goal, why)?;
+        }
+    }
+
+    fn pause_goal(&mut self, goal: &mut Goal, why: String) -> Result<()> {
+        input::release_held();
+        self.set_state(TaskState::Paused)?;
+        let question = Question::Resume(why.clone());
+        if !self.ask(&question, RESUME_LIMIT, || true)? {
+            return Err(Error::Paused(why));
+        }
+        self.set_state(TaskState::Planning)?;
+        self.go_home(goal);
+        Ok(())
+    }
+
+    /// Back to the task's window after the user used Hukum's own window.
+    fn go_home(&self, goal: &mut Goal) {
+        if goal
+            .home
+            .as_ref()
+            .is_some_and(|h| !window::is_open(h.info.id))
+        {
+            goal.home = None;
+        }
+        if let Some(home) = &goal.home {
+            let _ = window::activate(home.info.id);
+        }
+    }
+
+    /// Look, ask the model, check, act, check again.
+    fn one_step(&mut self, goal: &mut Goal, brain: &mut dyn Brain) -> Result<Option<Outcome>> {
+        stop::check()?;
+        self.budget.check_time(Instant::now())?;
+        self.plan_again()?;
+        let look = self.look(goal)?;
+        let prompt = &mut self.prompt;
+        let reply = brain.next(&look.view, &mut |status| prompt.tell(&status))?;
+        stop::check()?;
+        let step = match brain::check_reply(&reply, &look.view, &look.offered) {
+            Ok(step) => step,
+            Err(_) if goal.correction.is_some() => {
+                return Err(Error::failed(
+                    "the AI gave two answers in a row that I cannot use, so I stopped. \
+                     Try again, or say it in a different way.",
+                ));
+            }
+            Err(error) => {
+                goal.correction = Some(match error {
+                    Error::Failed(why) | Error::Refused(why) => why,
+                    _ => "it was not usable.".into(),
+                });
+                return Ok(None);
+            }
+        };
+        goal.correction = None;
+        match step {
+            Step::Done(text) => return self.finish(goal, &look, &text),
+            Step::AskUser(question) => {
+                self.ask_user(goal, &question)?;
+                return Ok(None);
+            }
+            _ => {}
+        }
+
+        let what = describe(&step, look.snapshot.as_ref());
+        let may_repeat = matches!(step, Step::Wait | Step::Scroll { .. } | Step::Open(_));
+        if !may_repeat && goal.last == Some((what.clone(), false)) {
+            goal.note(format!(
+                "{what}: not done again, because the first time may have worked. \
+                 Look at the screen, then choose something else."
+            ));
+            goal.failures += 1;
+            if goal.failures >= MAX_FAILURES {
+                return Err(Error::failed(
+                    "the AI kept repeating the same action, so I stopped. Please check the \
+                     window.",
+                ));
+            }
+            return Ok(None);
+        }
+
+        self.prompt.tell(&Status::Step(what.clone()));
+        self.declined = false;
+        let actions = self.budget.actions();
+        let result = self.perform(goal, &step, &look);
+        let acted = self.budget.actions() > actions;
+        match result {
+            Ok(outcome) => {
+                let (confirmed, text) = match outcome {
+                    Outcome::Done(text) => (true, text),
+                    Outcome::Unconfirmed(text) => (false, text),
+                    _ => (false, "It was not clear, so nothing was done.".into()),
+                };
+                if confirmed {
+                    goal.failures = 0;
+                }
+                goal.note(format!("{what}: {text}"));
+                goal.last = Some((what, confirmed));
+                Ok(None)
+            }
+            Err(error) => {
+                if acted {
+                    goal.last = Some((what.clone(), false));
+                }
+                let (Error::Failed(why) | Error::Refused(why)) = &error else {
+                    return Err(error);
+                };
+                goal.failures += 1;
+                if self.declined
+                    || goal.failures >= MAX_FAILURES
+                    || self.budget.is_used_up(Instant::now())
+                {
+                    return Err(error);
+                }
+                goal.note(format!("{what}: did not work: {why}"));
+                Ok(None)
+            }
+        }
+    }
+
+    /// From any finished action back to planning.
+    fn plan_again(&mut self) -> Result<()> {
+        if self.state == TaskState::Acting {
+            self.set_state(TaskState::Verifying)?;
+        }
+        self.set_state(TaskState::Planning)
+    }
+
+    // ----- Looking -----
+
+    /// Which window to work in now (PRD section 10, target window changes).
+    fn follow(&mut self, goal: &mut Goal) -> Result<Option<WindowInfo>> {
+        let Some(home) = &goal.home else {
+            return Ok(None);
+        };
+        let id = home.info.id;
+        let found = stop::wait_for(Duration::from_millis(1500), || {
+            let Some(front) = window::foreground() else {
+                return Ok(None);
+            };
+            if front == id {
+                return Ok(Some((front, false)));
+            }
+            let Ok(info) = window::describe(front) else {
+                return Ok(None);
+            };
+            if window::belongs_to(front, id) {
+                // Menus are read with their window. Dialogs, such as Save
+                // As, have their own rules.
+                let dialog = info.class_name == "#32770";
+                return Ok(Some((if dialog { front } else { id }, false)));
+            }
+            // A new window of the same app, opened by our action.
+            let same_app = info.pid == home.info.pid
+                && info.class_name == home.info.class_name
+                && window::app_id(front) == home.app_id
+                && !safety::is_launcher(&info);
+            Ok(same_app.then_some((front, true)))
+        })?;
+        let Some((target, is_new)) = found else {
+            return Err(Error::paused(if window::is_open(id) {
+                "another window came to the front."
+            } else {
+                "the window I was working in closed."
+            }));
+        };
+        let info = window::describe(target)?;
+        safety::check_window(&info)?;
+        if is_new {
+            goal.home = usable(target);
+        }
+        Ok(Some(info))
+    }
+
+    fn look(&mut self, goal: &mut Goal) -> Result<Look> {
+        let target = self.follow(goal)?;
+        let mut look = Look {
+            snapshot: None,
+            offered: Vec::new(),
+            view: View {
+                goal: goal.text.clone(),
+                answers: goal.answers.clone(),
+                history: goal.history.clone(),
+                correction: goal.correction.clone(),
+                ..View::default()
+            },
+            target,
+        };
+        let Some(target) = &look.target else {
+            return Ok(look);
+        };
+        let snapshot = self.screen.read(target.id)?;
+        let chosen = brain::choose(&snapshot.controls, &goal.text);
+        look.offered = chosen.iter().map(|c| c.id).collect();
+        let with_value: Vec<ControlId> = chosen
+            .iter()
+            .filter(|c| matches!(c.kind.as_str(), "Edit" | "ComboBox"))
+            .map(|c| c.id)
+            .collect();
+        let values = self.screen.values(with_value)?;
+        look.view.controls = chosen
+            .iter()
+            .map(|c| brain::seen(c, values.get(&c.id).map(String::as_str)))
+            .collect();
+        look.view.app = target.exe.clone();
+        look.view.title = plain(&target.title);
+        look.view.keyboard = self.keyboard(target.id)?;
+        if useful_in_content(&snapshot) < FEW_CONTROLS {
+            look.view.shot = match capture::window(target.id) {
+                Ok(shot) => Some(shot),
+                Err(error @ (Error::Stopped | Error::TakenOver)) => return Err(error),
+                // Without a picture the model can still use the controls.
+                Err(_) => None,
+            };
+        }
+        look.snapshot = Some(snapshot);
+        Ok(look)
+    }
+
+    fn keyboard(&mut self, id: WindowId) -> Result<Option<String>> {
+        let Some(focus) = self.screen.focus(id)? else {
+            return Ok(None);
+        };
+        if focus.control.is_password {
+            return Ok(Some("a password field, where you cannot type".into()));
+        }
+        let place = format!("{} \"{}\"", focus.control.kind, plain(&focus.control.name));
+        let text = if focus.is_text() {
+            self.screen.focused_text(id)?
+        } else {
+            None
+        };
+        Ok(Some(match text {
+            Some(text) => {
+                let start: String = text.chars().take(MAX_KEYBOARD_TEXT).collect();
+                format!("{place} with the text: {start}")
+            }
+            None => place,
+        }))
+    }
+
+    // ----- Acting -----
+
+    fn perform(&mut self, goal: &mut Goal, step: &Step, look: &Look) -> Result<Outcome> {
+        match step {
+            Step::Open(command) => return self.open_for(goal, command),
+            Step::Wait => {
+                self.begin_low_risk()?;
+                self.mark_sent()?;
+                stop::sleep(Duration::from_secs(1))?;
+                return Ok(Outcome::Done("Waited one second.".into()));
+            }
+            _ => {}
+        }
+        let (Some(target), Some(snapshot)) = (&look.target, &look.snapshot) else {
+            return Err(Error::failed(
+                "no window is selected yet. Use open with an app name first.",
+            ));
+        };
+        self.confirm_target(target)?;
+        let control = |id: &ControlId| -> Result<&Control> {
+            snapshot
+                .controls
+                .get(id.index)
+                .filter(|c| c.id == *id)
+                .ok_or_else(changed)
+        };
+        match step {
+            Step::Click(id) => self.click_seen(target, control(id)?),
+            Step::ClickAt(x, y) => {
+                let shot = look.view.shot.as_ref().ok_or_else(changed)?;
+                self.click_place(target, shot, *x, *y)
+            }
+            Step::Type { text, into } => {
+                if let Some(id) = into {
+                    let control = control(id)?;
+                    if !self.has_keyboard(target, control)? {
+                        let result = self.click_seen(target, control)?;
+                        if !matches!(result, Outcome::Done(_)) {
+                            return Ok(result);
+                        }
+                        self.plan_again()?;
+                    }
+                }
+                self.type_text(target, text)
+            }
+            Step::Press(keys) => self.press(target, keys),
+            Step::Scroll { direction, over } => {
+                let over = over.as_ref().map(control).transpose()?;
+                self.scroll(target, *direction, over)
+            }
+            _ => Err(changed()),
+        }
+    }
+
+    /// The model needed time to answer, so find the control again first.
+    fn click_seen(&mut self, target: &WindowInfo, seen: &Control) -> Result<Outcome> {
+        let fresh = self.screen.read(target.id)?;
+        let control = verify::find_again(seen, &fresh)
+            .filter(|c| c.bounds.is_near(&seen.bounds, 4) && c.state == seen.state)
+            .cloned()
+            .ok_or_else(changed)?;
+        self.click_control(fresh, control)
+    }
+
+    fn has_keyboard(&mut self, target: &WindowInfo, control: &Control) -> Result<bool> {
+        Ok(self.screen.focus(target.id)?.is_some_and(|f| {
+            f.control.kind == control.kind
+                && f.control.automation_id == control.automation_id
+                && f.control.name == control.name
+                && f.control.bounds.is_near(&control.bounds, 4)
+        }))
+    }
+
+    /// Click a place in the picture. Whatever UI Automation knows about that
+    /// place decides the risk. If it knows nothing, the user is asked.
+    fn click_place(&mut self, target: &WindowInfo, shot: &Shot, x: u16, y: u16) -> Result<Outcome> {
+        let (left, top) = shot.to_screen(x, y);
+        let same_place = |id| window::visible_bounds(id).is_near(&shot.region, 0);
+        let before = self.screen.read(target.id)?;
+        if !same_place(target.id) {
+            return Err(changed());
+        }
+        let under = at_place(&before, left, top);
+        let verdict = safety::check_place(target, &under)?;
+        let name = under.iter().rev().find(|c| !c.name.trim().is_empty());
+        let subject = name.map(|c| c.name.clone()).unwrap_or_default();
+        let action = match name {
+            Some(c) => format!("click at {x}, {y} on \"{}\"", c.name.trim()),
+            None => format!("click at {x}, {y} (0 to 1000) in the window"),
+        };
+        let (cleared, asked) = self.permission(target, verdict, action, &subject)?;
+        let before = if asked {
+            let fresh = self.screen.read(target.id)?;
+            let names = |list: &[&Control]| -> Vec<(String, crate::types::Bounds)> {
+                list.iter().map(|c| (c.name.clone(), c.bounds)).collect()
+            };
+            if names(&at_place(&fresh, left, top)) != names(&under) {
+                return Err(super::expired());
+            }
+            fresh
+        } else {
+            before.clone()
+        };
+        self.confirm_target(target)?;
+        if !same_place(target.id) || !window::is_at_point(target.id, left, top) {
+            return Err(changed());
+        }
+        self.begin_action(cleared)?;
+        input::click_at(left, top)?;
+        self.mark_sent()?;
+        let changed =
+            self.wait_for_change(&before, |after| verify::screen_changed(&before, after))?;
+        Ok(if changed {
+            Outcome::Done("It was clicked and the window responded.".into())
+        } else {
+            Outcome::Unconfirmed("It was clicked, but I saw no change.".into())
+        })
+    }
+
+    fn open_for(&mut self, goal: &mut Goal, command: &Command) -> Result<Outcome> {
+        match command {
+            Command::OpenUrl(url) if !router::names_site(&self.orders_text(), url) => {
+                // A web page could talk the model into sending data away.
+                let request = Request {
+                    app: "your web browser".into(),
+                    window: "a web page".into(),
+                    action: format!("open {}", plain(url)),
+                    reason: Verdict::UNASKED_SITE.reason,
+                };
+                let _ = self.approve(Verdict::UNASKED_SITE, request, || true)?;
+            }
+            Command::OpenApp(name) => {
+                // The model can choose again. No need to bother the user.
+                if let Err(Error::Paused(why)) = apps::choose(name, &apps::list()?) {
+                    return Err(Error::Failed(why));
+                }
+            }
+            _ => {}
+        }
+        let result = self.dispatch(command, None);
+        if let Some(home) = window::foreground()
+            .filter(|id| Some(*id) != self.prompt.window())
+            .and_then(usable)
+        {
+            goal.home = Some(home);
+        }
+        result
+    }
+
+    // ----- Talking to the user -----
+
+    fn ask_user(&mut self, goal: &mut Goal, question: &str) -> Result<()> {
+        self.budget.spend_action(Instant::now())?;
+        self.set_state(TaskState::Paused)?;
+        let answer = self
+            .wait_for_answer(|p| p.ask_text(question), RESUME_LIMIT, || true)?
+            .map(|a| plain(a.trim()))
+            .filter(|a| !a.is_empty())
+            .ok_or_else(|| Error::failed("the question got no answer, so I stopped."))?;
+        self.set_state(TaskState::Planning)?;
+        goal.note(format!(
+            "ask_user \"{question}\": the user answered \"{answer}\""
+        ));
+        if let Some(orders) = &mut self.orders {
+            *orders += &format!("\n{answer}");
+        }
+        goal.answers.push(answer);
+        self.go_home(goal);
+        Ok(())
+    }
+
+    /// "done" is only a claim (PRD section 12).
+    fn finish(&mut self, goal: &mut Goal, look: &Look, text: &str) -> Result<Option<Outcome>> {
+        let says = if text.is_empty() {
+            String::new()
+        } else {
+            format!(" The AI says: {text}")
+        };
+        let mut screen = vec![look.view.title.clone()];
+        screen.extend(look.view.keyboard.clone());
+        for control in look.snapshot.iter().flat_map(|s| &s.controls) {
+            if control.visible {
+                screen.push(control.name.clone());
+            }
+        }
+        screen.extend(look.view.controls.iter().filter_map(|c| c.value.clone()));
+        if let (Some(target), true) = (&look.target, look.view.keyboard.is_some()) {
+            screen.extend(self.screen.focused_text(target.id)?);
+        }
+        let last_worked = goal.last.as_ref().is_none_or(|(_, confirmed)| *confirmed);
+        Ok(match verify::goal_seen(&goal.text, &screen) {
+            Seen::All if last_worked => Some(Outcome::Done(format!(
+                "Finished, and I can see the result.{says}"
+            ))),
+            Seen::Missing(word) if !goal.doubted => {
+                goal.doubted = true;
+                goal.note(format!(
+                    "done: not accepted, because \"{word}\" is not on the screen. Go on, or use \
+                     done again if the goal is really complete."
+                ));
+                None
+            }
+            Seen::Missing(word) => Some(Outcome::Unconfirmed(format!(
+                "The AI says it is finished, but I cannot see \"{word}\". Please check.{says}"
+            ))),
+            _ => Some(Outcome::Unconfirmed(format!(
+                "Finished, please check.{says}"
+            ))),
+        })
+    }
+}
+
+fn changed() -> Error {
+    Error::failed("the screen changed, so nothing was done. Look again.")
+}
+
+/// A window the task may start in. Not a terminal, the desktop or Hukum.
+fn usable(id: WindowId) -> Option<Home> {
+    let info = window::describe(id).ok()?;
+    (safety::check_window(&info).is_ok() && !safety::is_launcher(&info)).then(|| Home {
+        app_id: window::app_id(id),
+        info,
+    })
+}
+
+/// In a browser only the page counts. Its toolbar always has many buttons.
+fn useful_in_content(snapshot: &Snapshot) -> usize {
+    let controls = &snapshot.controls;
+    let is_page = |c: &Control| c.kind == "Document" && c.framework == "Chrome";
+    let in_page = |c: &Control| {
+        let mut above = c.parent;
+        while let Some(i) = above {
+            if is_page(&controls[i]) {
+                return true;
+            }
+            above = controls[i].parent;
+        }
+        false
+    };
+    let browser = controls.iter().any(|c| c.visible && is_page(c));
+    controls
+        .iter()
+        .filter(|c| c.is_useful() && (!browser || in_page(c)))
+        .count()
+}
+
+/// Visible controls at this pixel, outermost first.
+fn at_place(snapshot: &Snapshot, x: i32, y: i32) -> Vec<&Control> {
+    let mut found: Vec<&Control> = snapshot
+        .controls
+        .iter()
+        .filter(|c| {
+            let b = &c.bounds;
+            c.visible && (b.left..b.right).contains(&x) && (b.top..b.bottom).contains(&y)
+        })
+        .collect();
+    found.sort_by_key(|c| std::cmp::Reverse(c.bounds.area()));
+    found
+}
+
+/// For the user, the history and noticing repeats.
+fn describe(step: &Step, snapshot: Option<&Snapshot>) -> String {
+    let name = |id: &ControlId| {
+        snapshot
+            .and_then(|s| s.controls.get(id.index))
+            .map(|c| format!("\"{}\"", plain(c.name.trim())))
+            .unwrap_or_default()
+    };
+    match step {
+        Step::Click(id) => format!("click {}", name(id)),
+        Step::ClickAt(x, y) => format!("click at {x}, {y}"),
+        Step::Type { text, .. } => format!("type \"{}\"", plain(text)),
+        Step::Press(keys) => format!("press {}", keys.label),
+        Step::Scroll { direction, .. } => format!("scroll {direction:?}").to_lowercase(),
+        Step::Open(command) => match command {
+            Command::OpenApp(name) => format!("open {}", plain(name)),
+            Command::OpenUrl(url) => format!("open {}", plain(url)),
+            Command::OpenFolder(folder) => format!("open {folder:?}").to_lowercase(),
+            Command::OpenSettings(page) => format!("open {} settings", page.label()),
+            _ => "open".into(),
+        },
+        Step::Wait => "wait".into(),
+        Step::AskUser(_) => "ask_user".into(),
+        Step::Done(_) => "done".into(),
+    }
+}

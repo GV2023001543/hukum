@@ -51,6 +51,14 @@ impl Budget {
         ))
     }
 
+    pub fn actions(&self) -> u32 {
+        self.actions
+    }
+
+    pub fn is_used_up(&self, now: Instant) -> bool {
+        self.actions >= MAX_ACTIONS || self.used(now) >= MAX_TIME
+    }
+
     /// Call right before every action.
     pub fn spend_action(&mut self, now: Instant) -> Result<()> {
         self.check_time(now)?;

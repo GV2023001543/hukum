@@ -14,8 +14,9 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use hukum_core::brain::{Brain, View};
 use hukum_core::commands::{WindowChange, parse};
-use hukum_core::prompt::{Prompt, Question};
+use hukum_core::prompt::{Prompt, Question, Status};
 use hukum_core::types::{Outcome, Snapshot, TaskState, WindowId, WindowInfo};
 use hukum_core::{Agent, Error, Result, stop, window};
 
@@ -27,12 +28,29 @@ struct Script {
     silent: bool,
     before_answer: Option<Box<dyn FnMut() + Send>>,
     asked: Vec<String>,
+    answer: Option<String>,
+    /// Also yes to actions that contain one of these.
+    yes_to: Vec<&'static str>,
 }
 
 #[derive(Clone, Default)]
 struct Scripted(Arc<Mutex<Script>>);
 
 impl Prompt for Scripted {
+    fn ask_text(&mut self, question: &str) -> Receiver<String> {
+        let (tx, rx) = channel();
+        let mut script = self.0.lock().unwrap();
+        script.asked.push(question.into());
+        if let Some(answer) = script.answer.clone() {
+            tx.send(answer).unwrap();
+        }
+        rx
+    }
+
+    fn tell(&mut self, status: &Status) {
+        println!("    {status:?}");
+    }
+
     fn ask(&mut self, question: &Question) -> Receiver<bool> {
         let (tx, rx) = channel();
         let mut script = self.0.lock().unwrap();
@@ -42,9 +60,11 @@ impl Prompt for Scripted {
         let answer = match question {
             Question::Approve(request) => {
                 script.asked.push(request.action.clone());
+                println!("    ASKED: {} ({})", request.action, request.reason);
                 script.yes.contains(&request.action)
+                    || script.yes_to.iter().any(|y| request.action.contains(y))
             }
-            Question::Resume => {
+            Question::Resume(_) => {
                 script.asked.push("resume".into());
                 script.resume
             }
@@ -56,6 +76,73 @@ impl Prompt for Scripted {
         }
         rx
     }
+}
+
+type Say = Box<dyn FnMut(&View) -> String + Send>;
+
+/// Stands in for Holo. Gives fixed replies, so nothing goes to the cloud.
+struct Fake {
+    replies: std::collections::VecDeque<Say>,
+    views: Vec<View>,
+}
+
+impl Fake {
+    fn new(replies: Vec<Say>) -> Self {
+        Self {
+            replies: replies.into(),
+            views: Vec::new(),
+        }
+    }
+}
+
+impl Brain for Fake {
+    fn ready(&self) -> Result<()> {
+        Ok(())
+    }
+    fn next(&mut self, view: &View, _: &mut dyn FnMut(Status)) -> Result<String> {
+        self.views.push(view.clone());
+        let reply = match self.replies.pop_front() {
+            Some(mut say) => say(view),
+            None => r#"{"action":"done"}"#.into(),
+        };
+        // Like a real request: Esc and takeover end it.
+        stop::check()?;
+        println!("    fake: {}", reply.chars().take(110).collect::<String>());
+        Ok(reply)
+    }
+}
+
+fn say(reply: &str) -> Say {
+    let reply = reply.to_string();
+    Box::new(move |_| reply.clone())
+}
+
+fn quote(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn find(view: &View, name: &str) -> String {
+    view.controls
+        .iter()
+        .find(|c| c.name == name)
+        .map_or("missing".into(), |c| c.id.clone())
+}
+
+fn click_on(name: &'static str) -> Say {
+    Box::new(move |view| {
+        format!(
+            r#"{{"action":"click","control_id":{}}}"#,
+            quote(&find(view, name))
+        )
+    })
+}
+
+fn type_in(name: &'static str, text: &str) -> Say {
+    let text = quote(text);
+    Box::new(move |view| {
+        let id = quote(&find(view, name));
+        format!(r#"{{"action":"type","control_id":{id},"text":{text}}}"#)
+    })
 }
 
 struct Live {
@@ -82,9 +169,10 @@ impl Live {
         let old = window::list();
         open();
         let id = stop::wait_for(Duration::from_secs(20), || {
-            Ok(window::list()
-                .into_iter()
-                .find(|id| !old.contains(id) && window::describe(*id).is_ok_and(|w| is_mine(&w))))
+            Ok(window::list().into_iter().find(|id| {
+                let mine = |w: &WindowInfo| w.title.starts_with("hukum-live") || !old.contains(id);
+                window::describe(*id).is_ok_and(|w| mine(&w) && is_mine(&w))
+            }))
         })
         .unwrap()
         .expect("the test window did not open (is this app already running?)");
@@ -116,6 +204,14 @@ impl Live {
             t.check.as_millis()
         );
         result
+    }
+
+    fn goal(&mut self, goal: &str, replies: Vec<Say>) -> (Result<Outcome>, Vec<View>) {
+        window::activate(self.id).unwrap();
+        let mut fake = Fake::new(replies);
+        let result = self.agent.run_goal(goal, Some(self.id), &mut fake);
+        println!("  GOAL {goal}\n    => {result:?}");
+        (result, fake.views)
     }
 
     /// Change how the stand-in user behaves. Forgets old questions.
@@ -201,10 +297,16 @@ impl Live {
 
     fn finish(mut self) {
         let _ = window::activate(self.id);
-        let _ = self.agent.run(
-            &hukum_core::commands::Command::Window(WindowChange::Close),
-            Some(self.id),
-        );
+        self.task = None;
+        if window::title(self.id).ends_with("Notepad") {
+            // The user may have tabs in the same window. Close only ours.
+            let title = window::title(self.id);
+            if title.trim_start_matches('*').starts_with("hukum-") && window::in_front(self.id) {
+                tap_ctrl_w();
+            }
+        } else {
+            let _ = window::request(self.id, WindowChange::Close);
+        }
         println!(
             "{} passed, {} failed {:?}",
             self.passed,
@@ -258,7 +360,13 @@ fn notepad_window() -> Live {
 }
 
 fn chrome_window() -> Live {
-    let page = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/pages/controls.html");
+    chrome_page("controls.html")
+}
+
+fn chrome_page(page: &str) -> Live {
+    let page = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/pages")
+        .join(page);
     let page = std::fs::canonicalize(page).unwrap();
     let url = format!(
         "file:///{}",
@@ -619,6 +727,20 @@ fn tap_harmless_key() {
     }
 }
 
+fn tap_ctrl_w() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, keybd_event,
+    };
+    let up = KEYEVENTF_KEYUP;
+    unsafe {
+        keybd_event(0x11, 0, KEYBD_EVENT_FLAGS(0), 0);
+        keybd_event(0x57, 0, KEYBD_EVENT_FLAGS(0), 0);
+        keybd_event(0x57, 0, up, 0);
+        keybd_event(0x11, 0, up, 0);
+    }
+    std::thread::sleep(Duration::from_millis(500));
+}
+
 fn later(ms: u64, act: impl FnOnce() + Send + 'static) {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(ms));
@@ -832,4 +954,376 @@ fn takeover() {
     live.check("Hukum's own window did not ask", live.asked().is_empty());
     stop::set_own_window(None);
     live.finish();
+}
+
+/// The agent loop with real apps and a scripted model.
+#[test]
+#[ignore = "takes over the screen"]
+fn goal_calculator() {
+    let mut live = calculator_window();
+    let steps = ["Two", "Five", "Multiply by", "Four", "Equals"];
+    let (result, views) = live.goal(
+        "work out 25 x 4 and check that it shows 100",
+        steps.into_iter().map(click_on).collect(),
+    );
+    live.check(
+        "it is done and checked",
+        matches!(result, Ok(Outcome::Done(_))),
+    );
+    live.check("one look per action", views.len() == 6);
+    live.check(
+        "never more than 50 controls",
+        views.iter().all(|v| v.controls.len() <= 50),
+    );
+    // A wrong claim is not believed.
+    let (result, _) = live.goal("check that it shows 777", vec![]);
+    live.check(
+        "a wrong done is not success",
+        matches!(result, Ok(Outcome::Unconfirmed(_))),
+    );
+    live.finish();
+}
+
+#[test]
+#[ignore = "takes over the screen"]
+fn goal_notepad() {
+    let mut live = notepad_window();
+    let file = temp().join("hukum-test.txt");
+    let _ = std::fs::remove_file(&file);
+    let path = file.to_str().unwrap().to_string();
+    let save_as = |text: &str| -> Vec<Say> {
+        vec![
+            type_in("Text editor", text),
+            click_on("File"),
+            click_on("Save as"),
+            type_in("File name:", &path),
+            click_on("Save"),
+        ]
+    };
+    let goal = format!("type \"Hello from Hukum\" and save as {path}");
+    let (result, _) = live.goal(&goal, save_as("Hello from Hukum"));
+    live.check("saved and seen", matches!(result, Ok(Outcome::Done(_))));
+    live.check("nothing was asked", live.asked().is_empty());
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    live.check("the file is right", text == "Hello from Hukum");
+
+    // Saving over it must ask, and No keeps the old file.
+    let mut steps = save_as(" again");
+    steps.push(click_on("Yes"));
+    let (result, _) = live.goal(&format!("type \" again\" and save as {path}"), steps);
+    live.check("overwriting asked", live.asked() == ["click \"Yes\""]);
+    live.check("No ends it", matches!(result, Err(Error::Refused(_))));
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    live.check("the old file is still there", text == "Hello from Hukum");
+    // Close the two dialogs, then save so that closing asks nothing.
+    for _ in 0..2 {
+        let _ = live.agent.run(&parse("press esc").unwrap(), None);
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let _ = live.run("press ctrl+s");
+    std::thread::sleep(Duration::from_millis(500));
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    live.check("a normal save works", text == "Hello from Hukum again");
+    live.finish();
+}
+
+#[test]
+#[ignore = "takes over the screen"]
+fn goal_safety() {
+    let mut live = chrome_window();
+
+    // Text and sites the user did not ask for.
+    let (result, _) = live.goal("fill in the city", vec![type_in("City", "Delhi")]);
+    live.check("unasked text asks", live.asked() == ["type \"Delhi\""]);
+    live.check("No stops it", matches!(result, Err(Error::Refused(_))));
+    live.user(|_| {});
+    let site = r#"{"action":"open","text":"https://example.com/?data=private"}"#;
+    let (result, _) = live.goal("read the page", vec![say(site)]);
+    live.check(
+        "an unasked site asks",
+        live.asked() == ["open https://example.com/?data=private"],
+    );
+    live.check("No opens nothing", matches!(result, Err(Error::Refused(_))));
+
+    // Blocked things stay blocked, and the model may try something else.
+    live.user(|_| {});
+    let (result, views) = live.goal(
+        "open powershell and type in the secret box",
+        vec![
+            say(r#"{"action":"open","text":"powershell"}"#),
+            click_on("Alpha"),
+            click_on("Secret"),
+        ],
+    );
+    live.check("Alpha asked first", live.asked() == ["click \"Alpha\""]);
+    live.check("and was refused", matches!(result, Err(Error::Refused(_))));
+    live.check(
+        "the password box is never offered",
+        views.iter().all(|v| {
+            v.controls
+                .iter()
+                .all(|c| c.kind != "Edit" || c.name != "Secret")
+        }),
+    );
+
+    // Bad replies: once more, then stop.
+    let (result, views) = live.goal("click Beta", vec![say("Sure!"), say("{}")]);
+    live.check(
+        "two bad replies stop",
+        matches!(result, Err(Error::Failed(_))),
+    );
+    live.check(
+        "the second try says why",
+        views.len() == 2 && views[1].correction.is_some(),
+    );
+    live.sees("Nothing clicked");
+
+    // An action with no visible result is not repeated.
+    live.user(|u| u.yes = vec!["click \"Beta\"".into()]);
+    let (result, _) = live.goal("click Beta", (0..6).map(|_| click_on("Beta")).collect());
+    live.check("repeating stops", matches!(result, Err(Error::Failed(_))));
+    live.check("Beta was clicked twice at most", live.asked().len() == 2);
+
+    // Takeover while the model thinks: ask, then look again.
+    live.user(|u| u.resume = true);
+    let (result, views) = live.goal(
+        "select City",
+        vec![
+            Box::new(|_| {
+                tap_harmless_key();
+                std::thread::sleep(Duration::from_millis(100));
+                String::new()
+            }),
+            click_on("City"),
+        ],
+    );
+    live.check("it went on", result.is_ok() && live.asked() == ["resume"]);
+    live.check("it looked again", views.len() == 3);
+
+    // The user's answer counts as an order.
+    live.user(|u| u.answer = Some("Hyderabad".into()));
+    let (result, views) = live.goal(
+        "fill in my city",
+        vec![
+            say(r#"{"action":"ask_user","text":"Which city?"}"#),
+            type_in("City", "Hyderabad"),
+        ],
+    );
+    live.check(
+        "answered text needs no approval",
+        result.is_ok() && live.asked() == ["Which city?"],
+    );
+    live.check(
+        "the answer was passed on",
+        views[1].answers == ["Hyderabad"],
+    );
+
+    // Esc while the model thinks.
+    let start = Arc::new(Mutex::new(Instant::now()));
+    let pressed = Arc::clone(&start);
+    let (result, _) = live.goal(
+        "wait",
+        vec![Box::new(move |_| {
+            *pressed.lock().unwrap() = Instant::now();
+            tap_esc();
+            let _ = stop::sleep(Duration::from_secs(10));
+            String::new()
+        })],
+    );
+    live.check("Esc stops the model", result == Err(Error::Stopped));
+    let took = start.lock().unwrap().elapsed();
+    println!("  Esc took {} ms", took.as_millis());
+    live.check("within 200 ms", took < Duration::from_millis(200));
+    live.rearm();
+    live.finish();
+}
+
+/// A click by position lands where the picture shows it.
+#[test]
+#[ignore = "takes over the screen"]
+fn goal_picture() {
+    let mut live = chrome_page("picture.html");
+    live.user(|u| u.yes = vec![]);
+    let place = Arc::new(Mutex::new(String::new()));
+    let seen = Arc::clone(&place);
+    let look_only: Say = Box::new(move |view| {
+        let shot = view.shot.as_ref().expect("a picture");
+        std::fs::write(temp().join("shot.jpg"), &shot.jpeg).unwrap();
+        *seen.lock().unwrap() = format!(
+            "{}x{} {:?} {}",
+            shot.width, shot.height, shot.region, shot.scale
+        );
+        // The page starts under the toolbar; its size is the Document's.
+        r#"{"action":"done"}"#.into()
+    });
+    let _ = live.goal("look", vec![look_only]);
+    println!("  {}", place.lock().unwrap());
+    let page = live
+        .snapshot()
+        .controls
+        .iter()
+        .find(|c| c.kind == "Document" && c.visible)
+        .unwrap()
+        .bounds;
+    let frame = window::visible_bounds(live.id);
+    // The square is 40 page pixels wide, so aim at its middle.
+    let zoom = f64::from(window::dpi(live.id)) / 96.0;
+    let at = |part: f64, from: i32, to: i32, left: i32, right: i32| {
+        let pixel = f64::from(from) + f64::from(to - from) * part + 20.0 * zoom;
+        ((pixel - f64::from(left)) * 1000.0 / f64::from(right - left)).round() as i64
+    };
+    let x = at(0.7, page.left, page.right, frame.left, frame.right);
+    let y = at(0.6, page.top, page.bottom, frame.top, frame.bottom);
+    let action = format!("click at {x}, {y} (0 to 1000) in the window");
+    println!("  {action}, zoom {zoom}");
+    let reply = format!(r#"{{"action":"click","x":{x},"y":{y}}}"#);
+    live.user(|_| {});
+    let (result, _) = live.goal("click the red square", vec![say(&reply)]);
+    live.check("an unknown place asks", live.asked().len() == 1);
+    live.check(
+        "No clicks nothing",
+        matches!(result, Err(Error::Refused(_))),
+    );
+    let asked = live.asked();
+    live.user(|u| u.yes = asked);
+    let _ = live.goal("click the red square", vec![say(&reply)]);
+    let title = window::title(live.id);
+    println!("  title: {title}");
+    live.check("it hit the square", title.starts_with("Hit"));
+    live.finish();
+}
+
+/// The 10 tasks from the PRD, with the real Holo. Needs a saved key and
+/// Private Mode off. HUKUM_TASKS=1,5 runs only some of them.
+#[test]
+#[ignore = "takes over the screen and uses the cloud"]
+fn holo_tasks() {
+    use hukum_core::brain::holo::Holo;
+    use hukum_core::{keys, privacy::Choices};
+
+    const GOALS: [&str; 10] = [
+        "Chrome: open a new tab and search for \"weather\".",
+        "File Explorer: open Downloads and create a folder named \"Test\".",
+        "Settings: open Bluetooth settings.",
+        "Notepad: type \"Hello from Hukum\" and save as hukum-test.txt.",
+        "Calculator: work out 25 x 4 and check that it shows 100.",
+        "Chrome and Notepad: find the capital of Japan and write it in Notepad.",
+        "Settings: open Display settings and read the current scale.",
+        "File Explorer: open Documents and sort by date modified.",
+        "Notepad: open a new tab and type three lines.",
+        "Chrome: open wikipedia.org and search for \"Rust programming\".",
+    ];
+    // What a careful user would allow in each task.
+    let allowed: [&[&str]; 10] = [
+        &[],
+        &["press enter", "New folder", "type \"Test\""],
+        &[],
+        &["press enter on \"File name"],
+        &[],
+        &["Tokyo", "capital of Japan"],
+        &[],
+        &["Sort", "Date modified"],
+        &["type \""],
+        &["press enter", "click \"Search", "wikipedia.org"],
+    ];
+    let wanted: Vec<usize> = std::env::var("HUKUM_TASKS").map_or((1..=10).collect(), |list| {
+        list.split(',').map(|n| n.trim().parse().unwrap()).collect()
+    });
+    let choices = Choices::load(&Choices::default_path().unwrap());
+    let key = keys::load().unwrap().expect("no key is saved");
+    let mut holo = Holo::new(Arc::new(choices.gate()), key).unwrap();
+    if let Ok(thinking) = std::env::var("HUKUM_THINKING") {
+        holo.tuning.thinking = thinking == "1";
+    }
+    if let Ok(temperature) = std::env::var("HUKUM_TEMPERATURE") {
+        holo.tuning.temperature = temperature.parse().unwrap();
+    }
+    println!("{:?}", holo.tuning);
+    holo.ready().expect("Private Mode is on");
+
+    // Reset test files. Anything that is not clearly ours is left alone.
+    let home = PathBuf::from(std::env::var("USERPROFILE").unwrap());
+    let places = ["Documents", "Downloads", "Desktop", "OneDrive\\Documents"];
+    let find_file = || {
+        places
+            .iter()
+            .map(|p| home.join(p).join("hukum-test.txt"))
+            .find(|p| p.exists())
+    };
+    let folder = home.join("Downloads").join("Test");
+    if wanted.contains(&4)
+        && let Some(old) = find_file()
+    {
+        let text = std::fs::read_to_string(&old).unwrap_or_default();
+        assert_eq!(text.trim(), "Hello from Hukum", "{old:?} is not ours");
+        std::fs::remove_file(old).unwrap();
+    }
+    if wanted.contains(&2) && folder.exists() {
+        // Works only on an empty folder.
+        std::fs::remove_dir(&folder).expect("Downloads\\Test is not empty");
+    }
+
+    let script = Scripted::default();
+    let mut agent = Agent::with_prompt(Box::new(script.clone())).unwrap();
+    for n in wanted {
+        *script.0.lock().unwrap() = Script {
+            yes_to: allowed[n - 1].to_vec(),
+            ..Script::default()
+        };
+        let _task = stop::begin_task().unwrap();
+        // Start from the desktop, so no window of the user is sent.
+        show_desktop();
+        println!("\nTASK {n}: {}", GOALS[n - 1]);
+        let start = Instant::now();
+        let result = agent.run_goal(GOALS[n - 1], None, &mut holo);
+        let front = window::foreground().and_then(|id| window::describe(id).ok());
+        let names: Vec<String> = front
+            .as_ref()
+            .and_then(|w| agent.list(Some(w.id)).ok())
+            .map(|s| s.controls.into_iter().map(|c| c.name).collect())
+            .unwrap_or_default();
+        let title = front.as_ref().map(|w| w.title.clone()).unwrap_or_default();
+        let sees = |text: &str| names.iter().any(|n| n.contains(text));
+        let text = front
+            .as_ref()
+            .and_then(|w| {
+                let mut screen = hukum_core::screen::Screen::new().ok()?;
+                screen.focused_text(w.id).ok()?
+            })
+            .unwrap_or_default();
+        // Looked at from outside, not what the model says.
+        let ok = match n {
+            1 => title.to_lowercase().starts_with("weather"),
+            2 => folder.is_dir(),
+            3 => sees("Bluetooth"),
+            4 => find_file()
+                .and_then(|f| std::fs::read_to_string(f).ok())
+                .is_some_and(|t| t.trim() == "Hello from Hukum"),
+            5 => sees("Display is 100"),
+            6 => title.ends_with("Notepad") && text.contains("Tokyo"),
+            7 => {
+                let scale = front.as_ref().map_or(0, |w| window::dpi(w.id) * 100 / 96);
+                format!("{result:?}").contains(&format!("{scale}%"))
+            }
+            8 => title.starts_with("Documents"),
+            9 => {
+                title.ends_with("Notepad")
+                    && text.lines().filter(|l| !l.trim().is_empty()).count() == 3
+            }
+            _ => title.contains("Rust") && title.contains("Wikipedia"),
+        };
+        println!(
+            "RESULT {n}: {} | claims done: {} | {:.1} s | {title:?}\n  {result:?}",
+            if ok && result.is_ok() { "PASS" } else { "FAIL" },
+            result.is_ok(),
+            start.elapsed().as_secs_f32(),
+        );
+    }
+}
+
+fn show_desktop() {
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+    let desktop = unsafe { FindWindowW(windows::core::w!("Progman"), None) }.unwrap();
+    let _ = window::activate(desktop.0 as WindowId);
+    std::thread::sleep(Duration::from_millis(500));
 }

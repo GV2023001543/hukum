@@ -9,6 +9,18 @@ pub type WindowId = isize;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Text from apps, web pages or the AI, made safe to show in a terminal or a
+/// question: no line breaks, colour codes or right-to-left tricks.
+pub fn plain(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect()
+}
+
 /// Every message is shown to the user, so each one says what to do next.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {

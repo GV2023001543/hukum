@@ -2,6 +2,7 @@
 //! M1 looks for the expected change, or failing that, any change. M3 makes
 //! this stricter.
 
+use crate::router::normalize;
 use crate::types::{Control, Snapshot};
 
 /// The same control in a newer snapshot.
@@ -45,6 +46,58 @@ pub fn text_was_added(before: &str, after: &str, typed: &str) -> bool {
     let (before, after, typed) = (plain(before), plain(after), plain(typed));
     after.matches(&typed).count() > before.matches(&typed).count()
         || (before != after && after.contains(&typed))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Seen {
+    All,
+    /// The first thing that is not on the screen.
+    Missing(String),
+    /// The goal names nothing that Rust can look for.
+    NothingToCheck,
+}
+
+/// Things in the goal that should be on the screen at the end: quoted text,
+/// file names, web addresses, and the number after "shows".
+fn expected(goal: &str) -> Vec<String> {
+    let goal = goal.replace(['\u{201C}', '\u{201D}'], "\"");
+    let mut parts = goal.split('"');
+    let mut plain = parts.next().unwrap_or_default().to_string();
+    let mut found = Vec::new();
+    while let Some(quoted) = parts.next() {
+        let Some(after) = parts.next() else { break };
+        found.push(quoted.trim().to_string());
+        plain += &format!(" {after}");
+    }
+    let mut before = "";
+    for word in plain.split_whitespace() {
+        // Windows show the name of a file, not its folder.
+        let word = word.rsplit('\\').next().unwrap_or(word);
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+        let named = word.rsplit_once('.').is_some_and(|(name, ending)| {
+            !name.is_empty() && ending.len() >= 2 && ending.chars().all(|c| c.is_ascii_alphabetic())
+        });
+        let number = matches!(before, "shows" | "show") && word.parse::<f64>().is_ok();
+        if named || number {
+            found.push(word.to_string());
+        }
+        before = word;
+    }
+    found.retain(|f| !f.is_empty());
+    found
+}
+
+/// Compare the goal with everything visible at the end.
+pub fn goal_seen(goal: &str, screen: &[String]) -> Seen {
+    let expected = expected(goal);
+    if expected.is_empty() {
+        return Seen::NothingToCheck;
+    }
+    let screen: Vec<String> = screen.iter().map(|s| normalize(s)).collect();
+    expected
+        .into_iter()
+        .find(|e| !screen.iter().any(|s| s.contains(&normalize(e))))
+        .map_or(Seen::All, Seen::Missing)
 }
 
 #[cfg(test)]
@@ -99,6 +152,32 @@ mod tests {
             5
         );
         assert!(find_again(&control(4, "Button", "Less"), &after).is_none());
+    }
+
+    #[test]
+    fn the_goal_says_what_to_look_for() {
+        let seen = |goal: &str, screen: &[&str]| {
+            goal_seen(
+                goal,
+                &screen.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        let save = "type \"Hello from Hukum\" and save as hukum-test.txt.";
+        assert_eq!(
+            seen(save, &["hukum-test.txt - Notepad", "hello from hukum"]),
+            Seen::All
+        );
+        assert_eq!(
+            seen(save, &["Untitled - Notepad", "Hello from Hukum"]),
+            Seen::Missing("hukum-test.txt".into())
+        );
+        let sum = "work out 25 x 4 and check that it shows 100";
+        assert_eq!(seen(sum, &["Display is 100"]), Seen::All);
+        assert_eq!(seen(sum, &["Display is 25"]), Seen::Missing("100".into()));
+        assert_eq!(seen("open the biggest file", &["x"]), Seen::NothingToCheck);
+        assert_eq!(seen("say \"hi", &["x"]), Seen::NothingToCheck);
+        let path = "save as C:\\Users\\me\\a.txt";
+        assert_eq!(seen(path, &["a.txt - Notepad"]), Seen::All);
     }
 
     #[test]

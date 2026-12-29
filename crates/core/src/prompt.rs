@@ -14,8 +14,8 @@ pub const APPROVAL_LIMIT: Duration = Duration::from_secs(60);
 pub enum Question {
     /// Allow this one action?
     Approve(Request),
-    /// The user took over. Go on?
-    Resume,
+    /// The task paused for this reason. Go on?
+    Resume(String),
 }
 
 /// Everything the user needs to decide.
@@ -28,10 +28,29 @@ pub struct Request {
     pub reason: &'static str,
 }
 
+/// News during a task. No answer is needed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    /// Data is leaving this computer now.
+    Sending,
+    /// The AI service is busy. Trying again after this long.
+    Waiting(Duration),
+    /// The next action.
+    Step(String),
+}
+
 pub trait Prompt: Send {
     /// Show the question and return at once. Send `true` only if the user
     /// clearly said yes. Dropping the sender means no.
     fn ask(&mut self, question: &Question) -> Receiver<bool>;
+
+    /// A question from the AI that needs a short text. Dropping the sender
+    /// means no answer.
+    fn ask_text(&mut self, _question: &str) -> Receiver<String> {
+        std::sync::mpsc::channel().1
+    }
+
+    fn tell(&mut self, _status: &Status) {}
 
     /// The question is over: answered, expired or stopped.
     fn close(&mut self, _expired: bool) {}

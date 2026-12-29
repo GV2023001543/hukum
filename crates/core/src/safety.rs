@@ -31,6 +31,10 @@ impl Verdict {
         reason: "",
     };
 
+    /// A page the user did not name. Its address could carry private text.
+    pub const UNASKED_SITE: Self =
+        Self::high("You did not name this web page in your command. The AI chose it.");
+
     const fn high(reason: &'static str) -> Self {
         Self {
             risk: Risk::High,
@@ -324,7 +328,7 @@ fn is_run_dialog(window: &WindowInfo) -> bool {
 }
 
 /// Start menu, search, taskbar and desktop: one click there can open any app.
-fn is_launcher(window: &WindowInfo) -> bool {
+pub fn is_launcher(window: &WindowInfo) -> bool {
     matches!(
         window.exe.as_str(),
         "searchhost.exe"
@@ -448,6 +452,32 @@ pub fn check_click(window: &WindowInfo, control: &Control) -> Result<Verdict> {
         )));
     }
     Ok(verdict)
+}
+
+/// A click at a place in a picture. `under` is every control there. One bad
+/// control is enough: a harmless name on top may hide a "Pay" button.
+pub fn check_place(window: &WindowInfo, under: &[&Control]) -> Result<Verdict> {
+    check_window(window)?;
+    let mut known = false;
+    let mut worst = Verdict::LOW;
+    for control in under {
+        let verdict = check_click(window, control)?;
+        let layout = !control.is_clickable();
+        // Plain text and layout groups count only if their name is a warning.
+        if layout && !has_any(&control.name, HIGH_CLICKS) {
+            continue;
+        }
+        known |= !layout;
+        if verdict.risk > worst.risk {
+            worst = verdict;
+        }
+    }
+    // Files must only be selected, and a mouse click does just that.
+    Ok(if known {
+        worst
+    } else {
+        Verdict::high("I cannot tell what is at this place in the window.")
+    })
 }
 
 /// May text go into the control that has the keyboard?
@@ -606,6 +636,30 @@ mod tests {
         })));
         assert!(check_window(&notepad()).is_ok());
         assert!(check_window(&explorer()).is_ok());
+    }
+
+    #[test]
+    fn a_place_is_as_risky_as_the_worst_control_there() {
+        let page = window("chrome.exe", "Chrome_WidgetWin_1", "Shop");
+        let place = |names: &[(&str, &str)]| {
+            let list: Vec<Control> = names.iter().map(|(k, n)| control(0, k, n)).collect();
+            risk(check_place(&page, &list.iter().collect::<Vec<_>>()))
+        };
+        assert_eq!(place(&[]), Risk::High);
+        assert_eq!(place(&[("Pane", ""), ("Text", "Hello")]), Risk::High);
+        assert_eq!(place(&[("Pane", ""), ("Hyperlink", "News")]), Risk::Low);
+        assert_eq!(place(&[("Button", "Send"), ("Text", "Next")]), Risk::High);
+        assert_eq!(
+            place(&[("Hyperlink", "News"), ("Text", "Delete")]),
+            Risk::High
+        );
+        assert_eq!(
+            place(&[("Text", "Pay now"), ("Hyperlink", "x")]),
+            Risk::Blocked
+        );
+        let mut secret = control(0, "Edit", "");
+        secret.is_password = true;
+        assert!(refused(check_place(&page, &[&secret])));
     }
 
     #[test]

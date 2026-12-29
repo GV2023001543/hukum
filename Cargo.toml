@@ -17,6 +17,15 @@ thiserror = "2.0.27"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "registry", "std"] }
 url = "2.5.9"
+tokio = { version = "1.55.1", default-features = false, features = ["macros", "rt", "net", "time"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["native-tls-no-alpn"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+base64 = "0.23.1"
+keyring = "4.2.0"
+windows-capture = "2.0.1"
+jpeg-encoder = "0.7.1"
+rpassword = "8.0.0"
 clap = { version = "4.6.10", features = ["derive"] }
 
 [profile.release]

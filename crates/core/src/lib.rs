@@ -6,8 +6,11 @@ compile_error!("Hukum only supports Windows 11 x64.");
 
 pub mod agent;
 pub mod apps;
+pub mod brain;
+pub mod capture;
 pub mod commands;
 pub mod input;
+pub mod keys;
 pub mod limits;
 pub mod log;
 pub mod privacy;

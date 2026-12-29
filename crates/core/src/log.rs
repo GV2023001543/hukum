@@ -66,6 +66,10 @@ pub fn action(risk: Risk) {
     tracing::info!(target: TARGET, ?risk, "action allowed");
 }
 
+pub fn network(what: &'static str) {
+    tracing::info!(target: TARGET, what, "AI service");
+}
+
 pub fn answer(what: &'static str) {
     tracing::info!(target: TARGET, what, "question");
 }

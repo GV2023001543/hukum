@@ -6,9 +6,25 @@
 
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
 use crate::types::{Error, Result};
+
+/// Shown before cloud AI is turned on for the first time.
+pub const CONSENT: &str = "\
+To do tasks with several steps, Hukum sends this to H Company's cloud AI:
+  - your command and your answers to its questions
+  - the name and title of the window it works in
+  - up to 50 names from that window, and the text in its text boxes
+  - the last 5 actions and their results
+  - sometimes a picture of that window
+This can include private text that is visible in the window.
+Password fields are never read or sent. Other windows are never sent.
+Hukum does not save any of this. H Company says it does not store it either.
+Websites and apps that you open yourself still use the internet.";
 
 /// The only cloud address Hukum may ever contact.
 const CLOUD_HOST: &str = "api.hcompany.ai";
@@ -34,6 +50,55 @@ impl Permit {
     /// True if data leaves this computer. The app must then show its icon.
     pub fn is_cloud(&self) -> bool {
         self.cloud
+    }
+}
+
+/// The two choices that are kept between runs. A missing or damaged file
+/// means private.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Choices {
+    pub private_mode: bool,
+    pub cloud_consent: bool,
+}
+
+impl Default for Choices {
+    fn default() -> Self {
+        Self {
+            private_mode: true,
+            cloud_consent: false,
+        }
+    }
+}
+
+impl Choices {
+    /// `%LOCALAPPDATA%\Hukum\settings.json`
+    pub fn default_path() -> Option<PathBuf> {
+        let base = std::env::var_os("LOCALAPPDATA")?;
+        Some(Path::new(&base).join("Hukum").join("settings.json"))
+    }
+
+    pub fn load(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let write = || -> std::io::Result<()> {
+            if let Some(folder) = path.parent() {
+                std::fs::create_dir_all(folder)?;
+            }
+            std::fs::write(path, serde_json::to_string(self)?)
+        };
+        write().map_err(|_| Error::failed("the setting could not be saved. Try again."))
+    }
+
+    pub fn gate(&self) -> Gate {
+        let gate = Gate::default();
+        gate.set_private_mode(self.private_mode);
+        gate.set_cloud_consent(self.cloud_consent);
+        gate
     }
 }
 
@@ -75,7 +140,9 @@ impl Gate {
             return blocked("the local AI address is not a web address.");
         }
         if self.private_mode() {
-            return blocked("Private Mode is on, so cloud AI is off.");
+            return blocked(
+                "this needs the cloud AI, but Private Mode is on. To allow it: hukum-cli private off.",
+            );
         }
         if !self.cloud_consent.load(SeqCst) {
             return blocked("you have not agreed to use cloud AI yet.");
@@ -136,6 +203,25 @@ mod tests {
         let permit = gate.permit(LOCAL).unwrap();
         assert!(!permit.is_cloud());
         assert_eq!(permit.into_url().as_str(), LOCAL);
+    }
+
+    #[test]
+    fn a_damaged_settings_file_means_private() {
+        let folder = std::env::temp_dir().join(format!("hukum-choices-{}", std::process::id()));
+        let path = folder.join("settings.json");
+        assert_eq!(Choices::load(&path), Choices::default());
+        let open = Choices {
+            private_mode: false,
+            cloud_consent: true,
+        };
+        open.save(&path).unwrap();
+        assert_eq!(Choices::load(&path), open);
+        assert!(Choices::load(&path).gate().permit(CLOUD).is_ok());
+        for damaged in ["", "{", "{\"private_mode\":false}", "{\"private_mode\":0}"] {
+            std::fs::write(&path, damaged).unwrap();
+            assert!(Choices::load(&path).gate().permit(CLOUD).is_err());
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

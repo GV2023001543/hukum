@@ -3,7 +3,10 @@
 use std::time::Duration;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
@@ -13,7 +16,7 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -89,6 +92,37 @@ pub fn bounds(id: WindowId) -> Bounds {
         right: r.right,
         bottom: r.bottom,
     }
+}
+
+/// Without the invisible border that Windows adds around a window.
+pub fn visible_bounds(id: WindowId) -> Bounds {
+    let mut r = windows::Win32::Foundation::RECT::default();
+    let size = size_of_val(&r) as u32;
+    let result = unsafe {
+        DwmGetWindowAttribute(
+            hwnd(id),
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut r).cast(),
+            size,
+        )
+    };
+    if result.is_err() {
+        return bounds(id);
+    }
+    Bounds {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
+}
+
+pub fn monitor(id: WindowId) -> isize {
+    unsafe { MonitorFromWindow(hwnd(id), MONITOR_DEFAULTTONEAREST) }.0 as isize
+}
+
+pub fn dpi(id: WindowId) -> u32 {
+    unsafe { GetDpiForWindow(hwnd(id)) }
 }
 
 fn process_id(id: WindowId) -> u32 {

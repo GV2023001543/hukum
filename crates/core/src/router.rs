@@ -1,7 +1,7 @@
-//! Name matching (PRD section 7). Choosing between Rust, Qwen and Holo is
-//! added here in M3 and M4.
+//! Routing and name matching (PRD section 7). Qwen is added here in M4.
 
-use crate::types::Control;
+use crate::commands::{self, Command};
+use crate::types::{Control, Error, Result};
 
 /// Starting values from the PRD. Tune them with tests.
 pub const MIN_SCORE: f64 = 0.85;
@@ -82,6 +82,71 @@ fn one_or_many(mut found: Vec<usize>) -> Match {
     Match::Many(found)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    /// An exact built-in command.
+    Rust(Command),
+    /// Several steps, or something only a model can understand.
+    Model,
+}
+
+/// Built-in commands always win. Refused ones never reach a model.
+pub fn route(text: &str) -> Result<Route> {
+    match commands::parse(text) {
+        Ok(command) => Ok(Route::Rust(command)),
+        // One word, or a command without its object, is not a goal.
+        Err(Error::Failed(_)) if text.split_whitespace().count() > 1 => Ok(Route::Model),
+        Err(error) => Err(error),
+    }
+}
+
+/// "chrome and search for weather" is more than an app name.
+pub fn has_several_steps(name: &str) -> bool {
+    let name = format!(" {} ", normalize(name));
+    name.contains([',', ';', ':']) || name.contains(" and ") || name.contains(" then ")
+}
+
+/// Only letters and digits, as whole words.
+fn spoken(text: &str) -> String {
+    let text: String = text
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect();
+    format!(
+        " {} ",
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    )
+}
+
+/// Do the user's own words contain this?
+pub fn mentions(orders: &str, subject: &str) -> bool {
+    let subject = spoken(subject);
+    !subject.trim().is_empty() && spoken(orders).contains(&subject)
+}
+
+/// Did the user name this site, and is it just its front page? A longer
+/// address could carry text away.
+pub fn names_site(orders: &str, url: &str) -> bool {
+    let Ok(url) = url::Url::parse(url) else {
+        return false;
+    };
+    let front_page = matches!(url.path(), "" | "/")
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.port().is_none();
+    let host = url.host_str().unwrap_or_default();
+    front_page
+        && orders.to_lowercase().split_whitespace().any(|word| {
+            let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+            let word = word
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .trim_start_matches("www.");
+            word.contains('.') && (host == word || host == format!("www.{word}"))
+        })
+}
+
 /// Match a name against the controls of one snapshot. Returned numbers are
 /// positions in `controls`.
 pub fn match_control(query: &str, controls: &[Control]) -> Match {
@@ -135,6 +200,60 @@ fn same_control(found: &[usize], controls: &[Control]) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::types::testing::control;
+
+    #[test]
+    fn simple_commands_stay_local_and_goals_go_to_a_model() {
+        for text in [
+            "open notepad",
+            "click Save",
+            "search cats and dogs",
+            "type a, then b",
+        ] {
+            assert!(matches!(route(text), Ok(Route::Rust(_))), "{text}");
+        }
+        for text in [
+            "work out 25 x 4 in the calculator",
+            "Chrome: open a new tab and search for \"weather\"",
+            "show me the biggest file",
+        ] {
+            assert_eq!(route(text), Ok(Route::Model), "{text}");
+        }
+        for text in ["", "open", "click", "dance", "press win+r"] {
+            assert!(route(text).is_err(), "{text}");
+        }
+        assert!(has_several_steps("chrome and search for weather"));
+        assert!(!has_several_steps("Android Studio"));
+    }
+
+    #[test]
+    fn only_the_users_words_count_as_an_order() {
+        let orders = "Notepad: type \"Hello from Hukum\" and save as hukum-test.txt.";
+        for subject in ["hello from hukum", "Save", "Save as", "hukum-test.txt"] {
+            assert!(mentions(orders, subject), "{subject}");
+        }
+        for subject in ["Hello", "sav", "save all", "from me", "", "!!", "evil"] {
+            let expected = subject == "Hello";
+            assert_eq!(mentions(orders, subject), expected, "{subject}");
+        }
+    }
+
+    #[test]
+    fn a_site_must_be_named_by_the_user() {
+        let orders = "Chrome: open wikipedia.org and search for \"Rust\".";
+        for url in ["https://wikipedia.org", "https://www.wikipedia.org/"] {
+            assert!(names_site(orders, url), "{url}");
+        }
+        for url in [
+            "https://evil.com",
+            "https://wikipedia.org.evil.com/",
+            "https://evil.com/wikipedia.org",
+            "https://wikipedia.org/?q=secret",
+            "https://secret.wikipedia.org/",
+            "https://wikipedia.org/secret",
+        ] {
+            assert!(!names_site(orders, url), "{url}");
+        }
+    }
 
     #[test]
     fn exact_match_ignores_case_spaces_and_ampersand() {

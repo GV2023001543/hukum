@@ -4,8 +4,8 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
 
-use hukum_core::prompt::{Prompt, Question};
-use hukum_core::types::WindowId;
+use hukum_core::prompt::{Prompt, Question, Status};
+use hukum_core::types::{WindowId, plain};
 use hukum_core::window;
 use windows::Win32::System::Console::{FlushConsoleInputBuffer, GetStdHandle, STD_INPUT_HANDLE};
 
@@ -44,6 +44,26 @@ fn is_yes(line: &str) -> bool {
     line.trim().eq_ignore_ascii_case("yes")
 }
 
+/// A script must not be able to answer.
+pub fn can_answer() -> bool {
+    if !std::io::stdin().is_terminal() {
+        println!("Nobody can answer here, so this counts as No. Use a normal terminal.");
+        return false;
+    }
+    // Throw away keys pressed before the question was visible.
+    unsafe {
+        if let Ok(input) = GetStdHandle(STD_INPUT_HANDLE) {
+            let _ = FlushConsoleInputBuffer(input);
+        }
+    }
+    true
+}
+
+/// A yes or no question outside a task.
+pub fn confirm(question: &str) -> bool {
+    can_answer() && ask_line(question).recv().is_ok_and(|line| is_yes(&line))
+}
+
 pub struct TerminalPrompt;
 
 impl Prompt for TerminalPrompt {
@@ -57,24 +77,14 @@ impl Prompt for TerminalPrompt {
                 println!("  Action: {}", request.action);
                 println!("  Why:    {}", request.reason);
             }
-            Question::Resume => {
-                println!("Paused: you used the mouse or keyboard in another window.");
-            }
+            Question::Resume(why) => println!("Paused: {}", plain(why)),
         }
-        // A script must not be able to answer.
-        if !std::io::stdin().is_terminal() {
-            println!("Nobody can answer here, so this counts as No. Use a normal terminal.");
+        if !can_answer() {
             return rx;
-        }
-        // Throw away keys pressed before the question was visible.
-        unsafe {
-            if let Ok(input) = GetStdHandle(STD_INPUT_HANDLE) {
-                let _ = FlushConsoleInputBuffer(input);
-            }
         }
         let line = ask_line(match question {
             Question::Approve(_) => "Allow once? Type yes and press Enter. Just Enter means No: ",
-            Question::Resume => "Go on? Type yes and press Enter. Just Enter means No: ",
+            Question::Resume(_) => "Go on? Type yes and press Enter. Just Enter means No: ",
         });
         std::thread::spawn(move || {
             if let Ok(line) = line.recv() {
@@ -82,6 +92,29 @@ impl Prompt for TerminalPrompt {
             }
         });
         rx
+    }
+
+    fn ask_text(&mut self, question: &str) -> Receiver<String> {
+        println!();
+        println!("The AI asks: {}", plain(question));
+        println!("Never type a password here.");
+        if !can_answer() {
+            return mpsc::channel().1;
+        }
+        ask_line("Your answer (just Enter stops the task): ")
+    }
+
+    fn tell(&mut self, status: &Status) {
+        match status {
+            Status::Sending => println!("[cloud] Sending to H Company..."),
+            Status::Waiting(time) => {
+                println!(
+                    "[cloud] Waiting {} s, the service is busy.",
+                    time.as_secs().max(1)
+                );
+            }
+            Status::Step(what) => println!("  -> {}", plain(what)),
+        }
     }
 
     fn close(&mut self, expired: bool) {
