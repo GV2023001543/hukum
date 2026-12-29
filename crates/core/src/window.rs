@@ -1,0 +1,300 @@
+//! Finding, describing and changing top-level windows.
+
+use std::time::Duration;
+
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+use windows::Win32::System::Threading::{
+    OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GA_ROOT, GW_OWNER, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetForegroundWindow, SetWindowPos, ShowWindowAsync, WM_CLOSE, WindowFromPoint,
+};
+use windows::core::{BOOL, PWSTR};
+
+use crate::commands::WindowChange;
+use crate::input;
+use crate::stop;
+use crate::types::{Bounds, Error, Result, WindowId, WindowInfo};
+
+fn hwnd(id: WindowId) -> HWND {
+    HWND(id as *mut _)
+}
+
+/// Use real pixels on every monitor. Call once, before anything else.
+pub fn use_real_pixels() {
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
+pub fn foreground() -> Option<WindowId> {
+    let window = unsafe { GetForegroundWindow() };
+    (!window.is_invalid()).then_some(window.0 as WindowId)
+}
+
+pub fn exists(id: WindowId) -> bool {
+    unsafe { IsWindow(Some(hwnd(id))) }.as_bool()
+}
+
+pub fn is_open(id: WindowId) -> bool {
+    exists(id) && unsafe { IsWindowVisible(hwnd(id)) }.as_bool() && !is_cloaked(id)
+}
+
+pub fn is_minimized(id: WindowId) -> bool {
+    unsafe { IsIconic(hwnd(id)) }.as_bool()
+}
+
+pub fn is_maximized(id: WindowId) -> bool {
+    unsafe { IsZoomed(hwnd(id)) }.as_bool()
+}
+
+/// Suspended apps keep a hidden ("cloaked") window.
+fn is_cloaked(id: WindowId) -> bool {
+    let mut cloaked = 0u32;
+    let result =
+        unsafe { DwmGetWindowAttribute(hwnd(id), DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4) };
+    result.is_ok() && cloaked != 0
+}
+
+pub fn title(id: WindowId) -> String {
+    let mut text = [0u16; 512];
+    let len = unsafe { GetWindowTextW(hwnd(id), &mut text) };
+    String::from_utf16_lossy(&text[..len.max(0) as usize])
+}
+
+fn class_name(id: WindowId) -> String {
+    let mut text = [0u16; 256];
+    let len = unsafe { GetClassNameW(hwnd(id), &mut text) };
+    String::from_utf16_lossy(&text[..len.max(0) as usize])
+}
+
+pub fn bounds(id: WindowId) -> Bounds {
+    let mut r = windows::Win32::Foundation::RECT::default();
+    let _ = unsafe { GetWindowRect(hwnd(id), &mut r) };
+    Bounds {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
+}
+
+fn process_id(id: WindowId) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd(id), Some(&mut pid)) };
+    pid
+}
+
+/// Closes the handle when it goes out of scope.
+struct Handle(HANDLE);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+fn open_process(pid: u32) -> Option<Handle> {
+    unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+        .ok()
+        .map(Handle)
+}
+
+fn process_path(process: &Handle) -> Option<String> {
+    let mut text = [0u16; 1024];
+    let mut len = text.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(
+            process.0,
+            PROCESS_NAME_WIN32,
+            PWSTR(text.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .ok()?;
+    Some(String::from_utf16_lossy(&text[..len as usize]))
+}
+
+/// Windows hides an administrator process from normal ones, so "cannot tell"
+/// counts as administrator.
+fn is_elevated(process: Option<&Handle>) -> bool {
+    let Some(process) = process else { return true };
+    let mut token = HANDLE::default();
+    if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) }.is_err() {
+        return true;
+    }
+    let token = Handle(token);
+    let mut info = TOKEN_ELEVATION::default();
+    let mut len = 0;
+    let result = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenElevation,
+            Some((&raw mut info).cast()),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+    };
+    result.is_err() || info.TokenIsElevated != 0
+}
+
+pub fn exe_path(id: WindowId) -> Option<String> {
+    process_path(&open_process(process_id(id))?)
+}
+
+pub fn describe(id: WindowId) -> Result<WindowInfo> {
+    if !exists(id) {
+        return Err(Error::paused(
+            "the target window is closed. Open it and try again.",
+        ));
+    }
+    let pid = process_id(id);
+    let process = open_process(pid);
+    let path = process.as_ref().and_then(process_path).unwrap_or_default();
+    Ok(WindowInfo {
+        id,
+        pid,
+        title: title(id),
+        class_name: class_name(id),
+        exe: path.rsplit('\\').next().unwrap_or("").to_lowercase(),
+        elevated: is_elevated(process.as_ref()),
+    })
+}
+
+/// Visible top-level windows, front to back.
+pub fn list() -> Vec<WindowId> {
+    unsafe extern "system" fn add(window: HWND, list: LPARAM) -> BOOL {
+        let list = unsafe { &mut *(list.0 as *mut Vec<WindowId>) };
+        list.push(window.0 as WindowId);
+        true.into()
+    }
+    let mut all: Vec<WindowId> = Vec::new();
+    let _ = unsafe { EnumWindows(Some(add), LPARAM(&raw mut all as isize)) };
+    all.retain(|&id| is_open(id));
+    all
+}
+
+/// True if `id` is `target`, sits inside it, or is a dialog or menu it owns.
+pub fn belongs_to(id: WindowId, target: WindowId) -> bool {
+    let mut current = unsafe { GetAncestor(hwnd(id), GA_ROOT) };
+    for _ in 0..10 {
+        if current.is_invalid() {
+            return false;
+        }
+        if current.0 as WindowId == target {
+            return true;
+        }
+        current = unsafe { GetWindow(current, GW_OWNER) }.unwrap_or_default();
+    }
+    false
+}
+
+/// Open dialogs and menus owned by the target, not the target itself.
+pub fn owned_by(target: WindowId) -> Vec<WindowId> {
+    list()
+        .into_iter()
+        .filter(|&id| id != target && belongs_to(id, target))
+        .collect()
+}
+
+pub fn in_front(target: WindowId) -> bool {
+    foreground().is_some_and(|front| belongs_to(front, target))
+}
+
+/// Is this window, and not something covering it, at this point?
+pub fn is_at_point(target: WindowId, x: i32, y: i32) -> bool {
+    let found = unsafe { WindowFromPoint(POINT { x, y }) };
+    !found.is_invalid() && belongs_to(found.0 as WindowId, target)
+}
+
+/// The Start menu identity of the app that owns this window, if it has one.
+pub fn app_id(id: WindowId) -> Option<String> {
+    unsafe {
+        if let Ok(store) = SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd(id))
+            && let Ok(value) = store.GetValue(&PKEY_AppUserModel_ID)
+        {
+            let value = value.to_string();
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+        let process = open_process(process_id(id))?;
+        let mut text = [0u16; 512];
+        let mut len = text.len() as u32;
+        let result = GetApplicationUserModelId(process.0, &mut len, Some(PWSTR(text.as_mut_ptr())));
+        (result.0 == 0 && len > 1).then(|| String::from_utf16_lossy(&text[..len as usize - 1]))
+    }
+}
+
+/// Move the window above the others and tell it so.
+///
+/// A window can have the keyboard and still be drawn behind another one.
+/// Chrome then hides its page and only checks again on certain events; a
+/// "frame changed" event is one, and it changes nothing visible.
+/// Asynchronous, so a frozen app cannot block Hukum.
+fn raise(id: WindowId) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS;
+    let _ = unsafe { SetWindowPos(hwnd(id), Some(HWND_TOP), 0, 0, 0, 0, flags) };
+}
+
+fn is_covered(id: WindowId) -> bool {
+    let (x, y) = bounds(id).center();
+    !is_at_point(id, x, y)
+}
+
+/// Bring a window to the front and confirm it. Safe to repeat, so it retries
+/// once.
+pub fn activate(id: WindowId) -> Result<()> {
+    if in_front(id) && !is_minimized(id) {
+        if is_covered(id) {
+            raise(id);
+        }
+        return Ok(());
+    }
+    if is_minimized(id) {
+        let _ = unsafe { ShowWindowAsync(hwnd(id), SW_RESTORE) };
+    }
+    for _ in 0..2 {
+        input::nudge();
+        let _ = unsafe { SetForegroundWindow(hwnd(id)) };
+        let ready = stop::wait_for(Duration::from_millis(500), || {
+            Ok((in_front(id) && !is_minimized(id)).then_some(()))
+        })?;
+        if ready.is_some() {
+            raise(id);
+            return Ok(());
+        }
+    }
+    Err(Error::failed(
+        "Windows did not bring that window to the front. Click it and try again.",
+    ))
+}
+
+/// Ask the window to change. This never force-closes anything.
+pub fn request(id: WindowId, change: WindowChange) -> Result<()> {
+    let sent = match change {
+        WindowChange::Minimize => unsafe { ShowWindowAsync(hwnd(id), SW_MINIMIZE) }.as_bool(),
+        WindowChange::Maximize => unsafe { ShowWindowAsync(hwnd(id), SW_MAXIMIZE) }.as_bool(),
+        WindowChange::Close => {
+            unsafe { PostMessageW(Some(hwnd(id)), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok()
+        }
+    };
+    if sent {
+        Ok(())
+    } else {
+        Err(Error::failed(
+            "Windows did not accept the request. Try it yourself.",
+        ))
+    }
+}

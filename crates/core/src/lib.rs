@@ -1,0 +1,20 @@
+//! Hukum core. Shared by the CLI (now) and the desktop app (M5).
+//! This crate must never depend on Tauri.
+
+#[cfg(not(windows))]
+compile_error!("Hukum only supports Windows 11 x64.");
+
+pub mod agent;
+pub mod apps;
+pub mod commands;
+pub mod input;
+pub mod router;
+pub mod safety;
+pub mod screen;
+pub mod stop;
+pub mod types;
+pub mod verify;
+pub mod window;
+
+pub use agent::Agent;
+pub use types::{Error, Outcome, Result};

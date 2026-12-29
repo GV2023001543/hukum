@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[workspace.dependencies]
+hukum-core = { path = "crates/core" }
+uiautomation = "0.26.0"
+windows = "0.101.0"
+strsim = "0.11.1"
+thiserror = "2.0.27"
+clap = { version = "4.6.10", features = ["derive"] }
+
+[profile.release]
+lto = "thin"

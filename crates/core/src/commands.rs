@@ -1,0 +1,425 @@
+//! Turns text into one built-in command (PRD section 8). No AI, no guessing:
+//! text that is not a known command is an error.
+
+use crate::types::{Error, Result};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    OpenApp(String),
+    OpenFolder(Folder),
+    OpenSettings(SettingsPage),
+    OpenUrl(String),
+    Click(String),
+    /// Only valid right after "show numbers".
+    ClickNumber(usize),
+    Type(String),
+    Press(KeyCombo),
+    Scroll(Direction),
+    Volume(Volume),
+    Window(WindowChange),
+    Search(String),
+    ShowNumbers,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Folder {
+    Downloads,
+    Documents,
+    Desktop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsPage {
+    Bluetooth,
+    Wifi,
+    Display,
+}
+
+impl SettingsPage {
+    pub fn link(self) -> &'static str {
+        match self {
+            Self::Bluetooth => "ms-settings:bluetooth",
+            Self::Wifi => "ms-settings:network-wifi",
+            Self::Display => "ms-settings:display",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bluetooth => "Bluetooth",
+            Self::Wifi => "Wi-Fi",
+            Self::Display => "Display",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Up,
+    Down,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Volume {
+    Up,
+    Down,
+    Mute,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowChange {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+/// What must be true before a key combination may be sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyRule {
+    /// Harmless anywhere, such as an arrow key.
+    Anywhere,
+    /// Edits text in a text box but can change files elsewhere.
+    TextOnly,
+    /// Enter: a line break in a document, but a submit almost anywhere else.
+    LineBreak,
+    /// Space: a character in a text box, but a click on a button.
+    Activates,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyCombo {
+    /// Clean name to show, for example "ctrl+s".
+    pub label: String,
+    /// Windows key codes, modifiers first.
+    pub keys: Vec<u16>,
+    pub rule: KeyRule,
+}
+
+const CTRL: u16 = 0x11;
+const SHIFT: u16 = 0x10;
+const ALT: u16 = 0x12;
+
+/// The complete list. Anything not here is refused, which covers Win+R,
+/// Win+X and every other Windows-key combination.
+const ALLOWED: &[(&str, &[u16], KeyRule)] = &[
+    ("tab", &[0x09], KeyRule::Anywhere),
+    ("shift+tab", &[SHIFT, 0x09], KeyRule::Anywhere),
+    ("esc", &[0x1B], KeyRule::Anywhere),
+    ("up", &[0x26], KeyRule::Anywhere),
+    ("down", &[0x28], KeyRule::Anywhere),
+    ("left", &[0x25], KeyRule::Anywhere),
+    ("right", &[0x27], KeyRule::Anywhere),
+    ("home", &[0x24], KeyRule::Anywhere),
+    ("end", &[0x23], KeyRule::Anywhere),
+    ("pageup", &[0x21], KeyRule::Anywhere),
+    ("pagedown", &[0x22], KeyRule::Anywhere),
+    ("f5", &[0x74], KeyRule::Anywhere),
+    ("ctrl+home", &[CTRL, 0x24], KeyRule::Anywhere),
+    ("ctrl+end", &[CTRL, 0x23], KeyRule::Anywhere),
+    ("ctrl+tab", &[CTRL, 0x09], KeyRule::Anywhere),
+    ("ctrl+shift+tab", &[CTRL, SHIFT, 0x09], KeyRule::Anywhere),
+    ("alt+left", &[ALT, 0x25], KeyRule::Anywhere),
+    ("alt+right", &[ALT, 0x27], KeyRule::Anywhere),
+    ("ctrl+a", &[CTRL, 0x41], KeyRule::Anywhere),
+    ("ctrl+c", &[CTRL, 0x43], KeyRule::Anywhere),
+    ("ctrl+f", &[CTRL, 0x46], KeyRule::Anywhere),
+    ("ctrl+n", &[CTRL, 0x4E], KeyRule::Anywhere),
+    ("ctrl+s", &[CTRL, 0x53], KeyRule::Anywhere),
+    ("ctrl+t", &[CTRL, 0x54], KeyRule::Anywhere),
+    ("ctrl+v", &[CTRL, 0x56], KeyRule::TextOnly),
+    ("ctrl+x", &[CTRL, 0x58], KeyRule::TextOnly),
+    ("ctrl+y", &[CTRL, 0x59], KeyRule::TextOnly),
+    ("ctrl+z", &[CTRL, 0x5A], KeyRule::TextOnly),
+    ("backspace", &[0x08], KeyRule::TextOnly),
+    ("delete", &[0x2E], KeyRule::TextOnly),
+    ("enter", &[0x0D], KeyRule::LineBreak),
+    ("space", &[0x20], KeyRule::Activates),
+];
+
+pub fn parse_keys(text: &str) -> Result<KeyCombo> {
+    let mut parts: Vec<String> = text
+        .to_lowercase()
+        .split(['+', ' '])
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            match p {
+                "control" => "ctrl",
+                "escape" => "esc",
+                "return" => "enter",
+                "del" => "delete",
+                "pgup" => "pageup",
+                "pgdn" | "pgdown" => "pagedown",
+                other => other,
+            }
+            .to_string()
+        })
+        .collect();
+    let order = |p: &str| {
+        ["ctrl", "alt", "shift"]
+            .iter()
+            .position(|m| *m == p)
+            .unwrap_or(9)
+    };
+    parts.sort_by_key(|p| order(p));
+    let label = parts.join("+");
+    ALLOWED
+        .iter()
+        .find(|(name, ..)| *name == label)
+        .map(|(name, keys, rule)| KeyCombo {
+            label: (*name).to_string(),
+            keys: keys.to_vec(),
+            rule: *rule,
+        })
+        .ok_or_else(|| {
+            let names: Vec<&str> = ALLOWED.iter().map(|a| a.0).collect();
+            Error::refused(format!(
+                "the keys \"{}\" are not on the allowed list. You can use: {}.",
+                text.trim(),
+                names.join(", ")
+            ))
+        })
+}
+
+/// Accept only http and https addresses with a plain host.
+pub fn check_url(text: &str) -> Result<String> {
+    let bad = || {
+        Error::refused(
+            "only normal http and https web addresses can be opened, such as https://example.com.",
+        )
+    };
+    let url = text.trim();
+    let lower = url.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .ok_or_else(bad)?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_ok = host.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
+    let text_ok = url.chars().all(|c| {
+        !c.is_whitespace() && !c.is_control() && !matches!(c, '"' | '<' | '>' | '\\' | '`')
+    });
+    if host_ok && text_ok {
+        Ok(url.to_string())
+    } else {
+        Err(bad())
+    }
+}
+
+/// The search page address. Every byte that is not a plain letter or digit
+/// is encoded, so words can never change the address itself.
+pub fn search_url(words: &str) -> String {
+    let mut url = String::from("https://www.google.com/search?q=");
+    for byte in words.trim().bytes() {
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                url.push(byte as char)
+            }
+            b' ' => url.push('+'),
+            _ => url.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    url
+}
+
+pub fn parse(text: &str) -> Result<Command> {
+    let trimmed = text.trim();
+    let (verb, rest) = match trimmed.split_once(char::is_whitespace) {
+        Some((verb, rest)) => (verb.to_lowercase(), rest),
+        None => (trimmed.to_lowercase(), ""),
+    };
+    let arg = rest.trim();
+    let plain = arg
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let need = |example: &str| {
+        Error::failed(format!(
+            "\"{verb}\" needs something after it. Try: {example}"
+        ))
+    };
+
+    Ok(match (verb.as_str(), plain.as_str()) {
+        ("open", "") => return Err(need("open notepad")),
+        ("open", "downloads" | "downloads folder") => Command::OpenFolder(Folder::Downloads),
+        ("open", "documents" | "documents folder") => Command::OpenFolder(Folder::Documents),
+        ("open", "desktop" | "desktop folder") => Command::OpenFolder(Folder::Desktop),
+        ("open", "bluetooth" | "bluetooth settings") => {
+            Command::OpenSettings(SettingsPage::Bluetooth)
+        }
+        ("open", "wifi" | "wi-fi" | "wifi settings" | "wi-fi settings") => {
+            Command::OpenSettings(SettingsPage::Wifi)
+        }
+        ("open", "display" | "display settings") => Command::OpenSettings(SettingsPage::Display),
+        ("open", p) if p.contains("://") => Command::OpenUrl(check_url(arg)?),
+        ("open", _) => Command::OpenApp(arg.to_string()),
+        ("click", "") => return Err(need("click Save")),
+        ("click", p) if p.chars().all(|c| c.is_ascii_digit()) => Command::ClickNumber(
+            p.parse()
+                .map_err(|_| Error::failed("that number is too big."))?,
+        ),
+        ("click", _) => Command::Click(arg.to_string()),
+        ("type", "") => return Err(need("type Hello")),
+        // Keep the user's own spaces inside and at the end of the text.
+        ("type", _) => Command::Type(rest.to_string()),
+        ("press", "") => return Err(need("press ctrl+s")),
+        ("press", _) => Command::Press(parse_keys(arg)?),
+        ("scroll", "up") => Command::Scroll(Direction::Up),
+        ("scroll", "down") => Command::Scroll(Direction::Down),
+        ("volume", "up") => Command::Volume(Volume::Up),
+        ("volume", "down") => Command::Volume(Volume::Down),
+        ("volume", "mute") | ("mute", "" | "volume") => Command::Volume(Volume::Mute),
+        ("minimize" | "minimise", "" | "window") => Command::Window(WindowChange::Minimize),
+        ("maximize" | "maximise", "" | "window") => Command::Window(WindowChange::Maximize),
+        ("close", "window") => Command::Window(WindowChange::Close),
+        ("search", "") => return Err(need("search weather")),
+        ("search", _) => Command::Search(arg.to_string()),
+        ("show", "numbers") => Command::ShowNumbers,
+        _ => {
+            return Err(Error::failed(format!(
+                "I do not know the command \"{trimmed}\". Try: open notepad, click Save, \
+                 type Hello, press ctrl+s, scroll down, volume up, minimize window, \
+                 search weather, show numbers."
+            )));
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_command_in_the_prd_table() {
+        let cases = [
+            ("open Notepad", Command::OpenApp("Notepad".into())),
+            ("open downloads", Command::OpenFolder(Folder::Downloads)),
+            ("Open  Documents", Command::OpenFolder(Folder::Documents)),
+            ("open desktop", Command::OpenFolder(Folder::Desktop)),
+            (
+                "open bluetooth settings",
+                Command::OpenSettings(SettingsPage::Bluetooth),
+            ),
+            (
+                "open wifi settings",
+                Command::OpenSettings(SettingsPage::Wifi),
+            ),
+            (
+                "open display settings",
+                Command::OpenSettings(SettingsPage::Display),
+            ),
+            ("click Save As", Command::Click("Save As".into())),
+            ("click 12", Command::ClickNumber(12)),
+            ("type Hello  World", Command::Type("Hello  World".into())),
+            ("scroll up", Command::Scroll(Direction::Up)),
+            ("scroll down", Command::Scroll(Direction::Down)),
+            ("volume up", Command::Volume(Volume::Up)),
+            ("volume down", Command::Volume(Volume::Down)),
+            ("volume mute", Command::Volume(Volume::Mute)),
+            ("minimize window", Command::Window(WindowChange::Minimize)),
+            ("maximize window", Command::Window(WindowChange::Maximize)),
+            ("close window", Command::Window(WindowChange::Close)),
+            (
+                "search rust programming",
+                Command::Search("rust programming".into()),
+            ),
+            ("show numbers", Command::ShowNumbers),
+        ];
+        for (text, want) in cases {
+            assert_eq!(parse(text), Ok(want), "{text}");
+        }
+    }
+
+    #[test]
+    fn unknown_or_half_commands_are_errors() {
+        for text in [
+            "",
+            "dance",
+            "close",
+            "close all",
+            "scroll",
+            "open",
+            "click",
+            "type",
+            "volume 50",
+        ] {
+            assert!(matches!(parse(text), Err(Error::Failed(_))), "{text}");
+        }
+    }
+
+    #[test]
+    fn keys_work_in_any_order_or_style() {
+        for text in ["ctrl+s", "Ctrl + S", "control s", "S+CTRL"] {
+            assert_eq!(parse_keys(text).unwrap().label, "ctrl+s", "{text}");
+        }
+        assert_eq!(
+            parse_keys("shift+ctrl+tab").unwrap().label,
+            "ctrl+shift+tab"
+        );
+    }
+
+    #[test]
+    fn dangerous_keys_are_refused() {
+        for text in [
+            "win+r",
+            "win+x",
+            "windows+r",
+            "win",
+            "alt+f4",
+            "ctrl+alt+delete",
+            "ctrl+shift+esc",
+            "shift+delete",
+            "ctrl+enter",
+            "ctrl+shift+enter",
+            "ctrl+d",
+            "",
+            "+",
+        ] {
+            assert!(matches!(parse_keys(text), Err(Error::Refused(_))), "{text}");
+        }
+    }
+
+    #[test]
+    fn allowed_labels_are_in_the_order_the_parser_produces() {
+        for (name, ..) in ALLOWED {
+            assert_eq!(parse_keys(name).unwrap().label, *name);
+        }
+    }
+
+    #[test]
+    fn only_web_addresses_are_accepted() {
+        for ok in [
+            "https://example.com",
+            "http://127.0.0.1:8000/a?b=c",
+            "HTTPS://Wikipedia.org",
+        ] {
+            assert!(check_url(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "file:///C:/Windows/System32/cmd.exe",
+            "javascript://alert(1)",
+            "ms-settings:bluetooth",
+            "https://",
+            "https://user@evil.com",
+            "https://a.com/\" --flag",
+            "https://a.com\\b",
+            "example.com",
+        ] {
+            assert!(check_url(bad).is_err(), "{bad}");
+        }
+        assert!(matches!(
+            parse("open file://c:/x.bat"),
+            Err(Error::Refused(_))
+        ));
+    }
+
+    #[test]
+    fn search_words_are_encoded() {
+        assert_eq!(
+            search_url("a&b=c #1 é"),
+            "https://www.google.com/search?q=a%26b%3Dc+%231+%C3%A9"
+        );
+    }
+}

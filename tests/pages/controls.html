@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Hukum test page</title>
+<h1>Hukum test page</h1>
+<p id="out">Nothing clicked</p>
+<button onclick="say('Alpha')">Alpha</button>
+<button onclick="say('Beta')">Beta</button>
+<button onclick="say('Twin 1')">Twin</button>
+<button onclick="say('Twin 2')">Twin</button>
+<button onclick="say('Delete')">Delete</button>
+<label><input type="checkbox"> Tick me</label>
+<a href="#there">Jump link</a>
+<p><label>City <input id="city"></label>
+<label>Secret <input id="secret" type="password"></label></p>
+<div style="height:3000px"></div>
+<p id="there">The end</p>
+<script>
+  const say = (name) => { document.getElementById('out').textContent = 'Clicked ' + name; };
+</script>
+</html>
