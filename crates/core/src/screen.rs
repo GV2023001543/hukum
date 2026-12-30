@@ -551,6 +551,7 @@ impl Worker {
             .unwrap_or(is_document && is_web);
         Ok(Some(Focus {
             multiline: is_document && !is_web && !read_only,
+            element: element.get_runtime_id().unwrap_or_default(),
             control,
             ancestors,
             read_only,

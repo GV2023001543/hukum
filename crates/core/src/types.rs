@@ -284,6 +284,8 @@ impl Snapshot {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Focus {
     pub control: Control,
+    /// Windows' own number for it. Empty if the app gives none.
+    pub element: Vec<i32>,
     /// Name, class and automation ID of each control above it.
     pub ancestors: Vec<String>,
     pub read_only: bool,

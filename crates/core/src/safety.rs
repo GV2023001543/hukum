@@ -601,6 +601,7 @@ mod tests {
     }
     fn focus(kind: &str, name: &str) -> Focus {
         Focus {
+            element: Vec::new(),
             control: control(0, kind, name),
             ancestors: vec![],
             read_only: false,

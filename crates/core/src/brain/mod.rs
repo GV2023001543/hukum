@@ -50,6 +50,8 @@ Actions:
 - ask_user: text is a short question.
 - done: text is a short result or answer for the user.
 Set every field you do not use to null.
+In File Explorer, a click only selects a file or folder. To go to downloads,
+documents or desktop, use open.
 To search or open a page in a browser that is already open, use its address
 bar, then press enter.";
 

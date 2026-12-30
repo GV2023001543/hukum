@@ -449,7 +449,11 @@ fn settings() {
 #[ignore = "takes over the screen"]
 fn explorer() {
     let mut live = explorer_window();
-    live.done("click Pictures of cats");
+    let result = live.run("click Pictures of cats");
+    live.check(
+        "says that it is not open",
+        format!("{result:?}").contains("not opened"),
+    );
     live.done("click Large Icons");
     // A script must only ever be selected, never started.
     live.done("click harmless");
@@ -529,6 +533,9 @@ fn chrome() {
     live.done("scroll down");
     live.done("scroll up");
     live.done("click Jump link");
+    // The address bar changes its size while text goes in.
+    live.done("click Address and search bar");
+    live.done("type wikipedia.org");
     live.finish();
 }
 
@@ -1195,6 +1202,31 @@ fn goal_picture() {
     live.finish();
 }
 
+/// Shows what the model was told and what it answered.
+struct Shown<B>(B);
+
+impl<B: hukum_core::brain::Brain> hukum_core::brain::Brain for Shown<B> {
+    fn ready(&self) -> hukum_core::Result<()> {
+        self.0.ready()
+    }
+    fn next(
+        &mut self,
+        view: &hukum_core::brain::View,
+        tell: &mut dyn FnMut(hukum_core::prompt::Status),
+    ) -> hukum_core::Result<String> {
+        if let Some(last) = view.history.last() {
+            println!("    told: {last}");
+        }
+        println!("    keyboard: {:?}", view.keyboard);
+        if let Some(why) = &view.correction {
+            println!("    correction: {why}");
+        }
+        let reply = self.0.next(view, tell)?;
+        println!("    model: {}", reply.replace('\n', " "));
+        Ok(reply)
+    }
+}
+
 /// The 10 tasks from the PRD, with the real Holo. Needs a saved key and
 /// Private Mode off. HUKUM_TASKS=1,5 runs only some of them.
 #[test]
@@ -1218,7 +1250,12 @@ fn holo_tasks() {
     // What a careful user would allow in each task.
     let allowed: [&[&str]; 10] = [
         &[],
-        &["press enter", "New folder", "type \"Test\""],
+        &[
+            "press enter",
+            "New folder",
+            "click \"Folder\"",
+            "type \"Test\"",
+        ],
         &[],
         &["press enter on \"File name"],
         &[],
@@ -1242,6 +1279,7 @@ fn holo_tasks() {
     }
     println!("{:?}", holo.tuning);
     holo.ready().expect("Private Mode is on");
+    let mut holo = Shown(holo);
 
     // Reset test files. Anything that is not clearly ours is left alone.
     let home = PathBuf::from(std::env::var("USERPROFILE").unwrap());
@@ -1273,9 +1311,13 @@ fn holo_tasks() {
             ..Script::default()
         };
         let _task = stop::begin_task().unwrap();
+        println!("\nTASK {n}: {}", GOALS[n - 1]);
+        if [4, 6, 9].contains(&n) && !blank_notepad(&mut agent) {
+            println!("RESULT {n}: NOT RUN, Notepad has no blank tab in front");
+            continue;
+        }
         // Start from the desktop, so no window of the user is sent.
         show_desktop();
-        println!("\nTASK {n}: {}", GOALS[n - 1]);
         let start = Instant::now();
         let result = agent.run_goal(GOALS[n - 1], None, &mut holo);
         let front = window::foreground().and_then(|id| window::describe(id).ok());
@@ -1310,7 +1352,11 @@ fn holo_tasks() {
             8 => title.starts_with("Documents"),
             9 => {
                 title.ends_with("Notepad")
-                    && text.lines().filter(|l| !l.trim().is_empty()).count() == 3
+                    && text
+                        .split(['\r', '\n'])
+                        .filter(|l| !l.trim().is_empty())
+                        .count()
+                        == 3
             }
             _ => title.contains("Rust") && title.contains("Wikipedia"),
         };
@@ -1321,6 +1367,34 @@ fn holo_tasks() {
             start.elapsed().as_secs_f32(),
         );
     }
+}
+
+/// Notepad opens the user's last files again. The model must not see or
+/// change them, so give it an empty tab.
+fn blank_notepad(agent: &mut Agent) -> bool {
+    let _ = agent.run(&parse("open notepad").unwrap(), None);
+    std::thread::sleep(Duration::from_millis(1500));
+    let front = || {
+        window::foreground()
+            .and_then(|id| window::describe(id).ok())
+            .filter(|w| w.exe == "notepad.exe")
+    };
+    let Some(id) = front().map(|w| w.id) else {
+        return false;
+    };
+    let _ = agent.run(&parse("press ctrl+n").unwrap(), Some(id));
+    std::thread::sleep(Duration::from_millis(1000));
+    let mut screen = hukum_core::screen::Screen::new().unwrap();
+    front().is_some_and(|w| {
+        println!("  Notepad shows {:?}", w.title);
+        w.title.starts_with("Untitled")
+            && screen
+                .focused_text(w.id)
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+                .is_empty()
+    })
 }
 
 fn show_desktop() {

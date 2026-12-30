@@ -565,7 +565,11 @@ impl Agent {
             _ => verify::screen_changed(before, after),
         })?;
         Ok(if changed {
-            let note = if already && how == Clicked::Sent(Ability::Select) {
+            // A file or folder in File Explorer. One click never opens it.
+            let is_file = target.class_name == "CabinetWClass" && control.kind == "ListItem";
+            let note = if is_file {
+                "is selected, but not opened"
+            } else if already && how == Clicked::Sent(Ability::Select) {
                 "was already selected"
             } else {
                 "was clicked and the window responded"
@@ -996,17 +1000,23 @@ fn expired() -> Error {
 
 /// Is the keyboard still in the same control?
 fn same_place(a: &Focus, b: &Focus) -> bool {
+    // File Explorer's rename box and Chrome's address bar change their size
+    // while text goes in. That is fine if it is certainly the same control.
+    let same_element = !a.element.is_empty() && a.element == b.element;
     let (a, b) = (&a.control, &b.control);
-    a.name == b.name
+    // File Explorer names its rename box after the text in it.
+    let named_by_text = same_element && a.class_name == "UIRenameTextElement";
+    (a.name == b.name || named_by_text)
         && a.kind == b.kind
         && a.automation_id == b.automation_id
         && a.class_name == b.class_name
         && a.is_password == b.is_password
-        // A text box may grow up or down while text goes in.
-        && (a.bounds.left - b.bounds.left).abs() <= 4
-        && (a.bounds.right - b.bounds.right).abs() <= 4
-        && a.bounds.top < b.bounds.bottom
-        && b.bounds.top < a.bounds.bottom
+        && (same_element
+            // Otherwise it may only grow up or down.
+            || (a.bounds.left - b.bounds.left).abs() <= 4
+                && (a.bounds.right - b.bounds.right).abs() <= 4
+                && a.bounds.top < b.bounds.bottom
+                && b.bounds.top < a.bounds.bottom)
 }
 
 fn unconfirmed_click(name: &str) -> Outcome {
@@ -1018,6 +1028,35 @@ fn unconfirmed_click(name: &str) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_box_may_change_size_only_if_it_is_the_same_one() {
+        let before = Focus {
+            control: crate::types::testing::control(0, "Edit", "Name"),
+            element: vec![42, 7],
+            ancestors: Vec::new(),
+            read_only: false,
+            multiline: false,
+        };
+        let mut after = before.clone();
+        after.control.bounds.right += 60;
+        assert!(same_place(&before, &after));
+        after.element = vec![42, 8];
+        assert!(!same_place(&before, &after), "another control");
+        let mut renamed = before.clone();
+        renamed.control.name = "N".into();
+        assert!(!same_place(&before, &renamed), "a new label");
+        let mut rename_box = before.clone();
+        rename_box.control.class_name = "UIRenameTextElement".into();
+        renamed.control.class_name = "UIRenameTextElement".into();
+        assert!(same_place(&rename_box, &renamed));
+        let mut password = before.clone();
+        password.control.is_password = true;
+        assert!(!same_place(&before, &password));
+        let (mut a, mut b) = (before.clone(), after);
+        (a.element, b.element) = (Vec::new(), Vec::new());
+        assert!(!same_place(&a, &b), "no numbers, so be strict");
+    }
 
     #[test]
     fn only_the_right_results_page_counts() {
