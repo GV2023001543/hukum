@@ -54,11 +54,7 @@ impl Agent {
             return Err(Error::failed("tell me what to do, such as: open notepad."));
         }
         let list = self.apps()?;
-        let exists = |name: &str| {
-            apps::choose(name, &list)
-                .or_else(|_| apps::choose(&apps::plain_name(name), &list))
-                .is_ok()
-        };
+        let exists = |name: &str| apps::choose(name, &list).is_ok();
         // What the rules refuse never reaches a model.
         let exact = router::route(text);
         if let Err(Error::Refused(why)) = &exact
@@ -305,13 +301,8 @@ impl Agent {
 
     pub(super) fn find_app(&mut self, name: &str) -> Result<App> {
         let list = self.apps()?;
-        match apps::choose(name, &list) {
-            Err(Error::Failed(_)) => apps::choose(&apps::plain_name(name), &list),
-            result => result,
-        }
-        .cloned()
-        .inspect_err(|error| {
-            // A model may know which app "the calculator app" is.
+        apps::choose(name, &list).cloned().inspect_err(|error| {
+            // A model may know which app the user means.
             self.name_unknown = matches!(error, Error::Failed(_));
         })
     }

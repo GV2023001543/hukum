@@ -270,7 +270,9 @@ impl Agent {
         let prompt = &mut self.prompt;
         let reply = brain.next(&look.view, &mut |status| prompt.tell(&status))?;
         stop::check()?;
-        let step = match brain::check_reply(&reply, &look.view, &look.offered) {
+        let checked = brain::check_reply(&reply, &look.view, &look.offered)
+            .and_then(|step| check_place(step, look.snapshot.as_ref()));
+        let step = match checked {
             Ok(step) => step,
             Err(_) if goal.correction.is_some() => {
                 return Err(Error::failed(
@@ -287,6 +289,13 @@ impl Agent {
             }
         };
         goal.correction = None;
+        let step = match step {
+            Step::Type { text, into } => Step::Type {
+                text: router::quoted_by_user(&goal.text, &text).unwrap_or(text),
+                into,
+            },
+            other => other,
+        };
         match step {
             Step::Done(text) => return self.finish(goal, &look, &text),
             Step::AskUser(question) => {
@@ -741,6 +750,31 @@ fn at_place(snapshot: &Snapshot, x: i32, y: i32) -> Vec<&Control> {
 }
 
 /// For the saved history: a fixed word, never what it was about.
+/// Seen with the cloud AI: it wrote a file name into a tab of Notepad.
+fn check_place(step: Step, snapshot: Option<&Snapshot>) -> Result<Step> {
+    const NO_TEXT: [&str; 8] = [
+        "Button",
+        "CheckBox",
+        "Hyperlink",
+        "Image",
+        "ListItem",
+        "MenuItem",
+        "RadioButton",
+        "TabItem",
+    ];
+    if let (Step::Type { into: Some(id), .. }, Some(snapshot)) = (&step, snapshot)
+        && let Some(control) = snapshot.controls.get(id.index).filter(|c| c.id == *id)
+        && NO_TEXT.contains(&control.kind.as_str())
+    {
+        return Err(Error::failed(format!(
+            "that control_id is a {}, and text cannot be typed there. Use the control_id of a \
+             text box, or null to type where the keyboard already is.",
+            control.kind
+        )));
+    }
+    Ok(step)
+}
+
 fn kind(step: &Step) -> &'static str {
     match step {
         Step::Click(_) | Step::ClickAt(..) => "click",

@@ -133,6 +133,26 @@ pub fn mentions(orders: &str, subject: &str) -> bool {
     !subject.trim().is_empty() && spoken(orders).contains(&subject)
 }
 
+/// Seen with the cloud AI: "Hukum" in the user's quotes came back as an Arabic
+/// word. If a text is what the user quoted, except for words in another
+/// alphabet, give back exactly what the user wrote.
+pub fn quoted_by_user(orders: &str, text: &str) -> Option<String> {
+    let quotes = ['"', '\u{201c}', '\u{201d}'];
+    let found: Vec<&str> = text.split_whitespace().collect();
+    let mut same = orders.split(quotes).skip(1).step_by(2).filter(|quoted| {
+        let wanted: Vec<&str> = quoted.split_whitespace().collect();
+        let other = wanted.iter().zip(&found).filter(|(a, b)| a != b);
+        wanted.len() == found.len()
+            && wanted != found
+            && other.clone().count() * 2 <= wanted.len()
+            && other
+                .into_iter()
+                .all(|(a, b)| a.is_ascii() && !b.chars().any(|c| c.is_ascii_alphanumeric()))
+    });
+    let only = same.next()?;
+    same.next().is_none().then(|| only.to_string())
+}
+
 /// Did the user name this site, and is it just its front page? A longer
 /// address could carry text away.
 pub fn names_site(orders: &str, url: &str) -> bool {
@@ -367,6 +387,26 @@ mod tests {
             assert!(matches!(route(text), Err(Error::Refused(_))), "{text}");
         }
         assert!(matches!(route("press tab"), Ok(Route::Rust(_))));
+    }
+
+    #[test]
+    fn the_users_own_quotes_win_over_another_alphabet() {
+        let orders = "Notepad: type \"Hello from Hukum\" and save as \"a b.txt\"";
+        let arabic = "Hello from \u{627}\u{644}\u{642}\u{627}\u{646}\u{648}\u{646}";
+        assert_eq!(
+            quoted_by_user(orders, arabic).as_deref(),
+            Some("Hello from Hukum")
+        );
+        for text in [
+            "Hello from Hukum",
+            "Hello from Delhi",
+            "Hello",
+            "\u{627} \u{628} \u{62a}",
+            "Hello to \u{627}",
+        ] {
+            assert_eq!(quoted_by_user(orders, text), None, "{text}");
+        }
+        assert_eq!(quoted_by_user("type Hello from Hukum", arabic), None);
     }
 
     /// Seen in VS Code: "click Delete" chose its nested "remote" controls.

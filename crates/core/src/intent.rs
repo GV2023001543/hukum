@@ -788,6 +788,18 @@ fn quantity(word: &str) -> Option<f64> {
         .or_else(|| number(word).map(f64::from))
 }
 
+/// Spoken "17 times 23" is often written "17x23". "0x17" is something else.
+fn apart(text: &str) -> String {
+    let word = |word: &str| {
+        let digits = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit());
+        match word.split_once(['x', 'X', '×']) {
+            Some((a, b)) if digits(a) && digits(b) && a != "0" => format!("{a} x {b}"),
+            _ => word.to_string(),
+        }
+    };
+    text.split(' ').map(word).collect::<Vec<_>>().join(" ")
+}
+
 /// Sums are worked out here, because a small model gets them wrong.
 fn sum(text: &str) -> Option<String> {
     let start = [
@@ -800,7 +812,7 @@ fn sum(text: &str) -> Option<String> {
         "compute",
     ];
     let asked = after_any(text, &start).unwrap_or(text);
-    let mut line = format!(" {} ", plain(asked));
+    let mut line = format!(" {} ", apart(&plain(asked)));
     for (from, to) in [
         (" multiplied by ", " * "),
         (" divided by ", " / "),
@@ -1699,6 +1711,7 @@ mod tests {
             ("two plus two", "4"),
             ("what is the square root of 81", "9"),
             ("what is 0.1 plus 0.2", "0.3"),
+            ("what is 17x23?", "391"),
         ] {
             let Some(Command::Answer(answer)) = commands(text).pop() else {
                 panic!("{text}");
@@ -1711,6 +1724,7 @@ mod tests {
         for text in [
             "what is love",
             "what is 5",
+            "what is 0x17",
             "7 up",
             "what is my name plus yours",
         ] {

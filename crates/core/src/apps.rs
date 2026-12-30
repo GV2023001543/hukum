@@ -83,7 +83,7 @@ impl App {
 }
 
 /// "the calculator app for me, please" is "calculator".
-pub fn plain_name(name: &str) -> String {
+fn plain_name(name: &str) -> String {
     let mut words: Vec<&str> = name
         .split(|c: char| c.is_whitespace() || c == ',')
         .filter(|word| !word.is_empty())
@@ -117,6 +117,13 @@ const SHORT_NAMES: &[(&str, &str)] = &[
 
 /// Choose one app by name, or explain why not.
 pub fn choose<'a>(query: &str, apps: &'a [App]) -> Result<&'a App> {
+    // "calculator app", unless an app really has that name.
+    let short = plain_name(query);
+    let is_name = |name: &str| {
+        apps.iter()
+            .any(|a| router::normalize(&a.name) == router::normalize(name))
+    };
+    let query = if is_name(query) { query } else { &short };
     let plain = router::normalize(query);
     let known = SHORT_NAMES.iter().find(|(short, _)| *short == plain);
     if let Some((_, full)) = known
@@ -380,6 +387,7 @@ mod tests {
             ("google chrome", "Google Chrome"),
             ("calc", "Calculator"),
             ("calcualtor", "Calculator"),
+            ("the calculator app for me", "Calculator"),
         ] {
             assert_eq!(choose(query, &apps).unwrap().name, name, "{query}");
         }
