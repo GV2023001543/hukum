@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-model-get"
+description = "Enables the model_get command without any pre-configured scope."
+commands.allow = ["model_get"]
+
+[[permission]]
+identifier = "deny-model-get"
+description = "Denies the model_get command without any pre-configured scope."
+commands.deny = ["model_get"]

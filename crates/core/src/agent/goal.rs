@@ -581,9 +581,10 @@ impl Agent {
             before.clone()
         };
         self.confirm_target(target)?;
-        if !same_place(target.id) || !window::is_at_point(target.id, left, top) {
+        let way = window::way_to(target.id, left, top).filter(|_| same_place(target.id));
+        let Some(_way) = way else {
             return Err(changed());
-        }
+        };
         self.begin_action(cleared)?;
         input::click_at(left, top)?;
         self.mark_sent()?;

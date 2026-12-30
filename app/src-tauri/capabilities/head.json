@@ -1,0 +1,22 @@
+{
+  "identifier": "head",
+  "description": "The name at the top, with the menu",
+  "windows": [
+    "head"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:window:allow-start-dragging",
+    "allow-shape",
+    "allow-has-glass",
+    "allow-overview",
+    "allow-set-stage",
+    "allow-expand",
+    "allow-open-settings",
+    "allow-open-setup",
+    "allow-open-mic-settings",
+    "allow-set-wake",
+    "allow-set-private",
+    "allow-quit"
+  ]
+}

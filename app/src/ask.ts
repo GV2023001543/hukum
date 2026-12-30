@@ -1,4 +1,4 @@
-import { find, invoke, listen } from "./common.js";
+import { find, float, invoke, listen } from "./common.js";
 
 interface Question { id: number; kind: "approve" | "resume" | "text"; app: string; window: string; action: string; why: string }
 
@@ -56,4 +56,5 @@ text.addEventListener("keydown", (e) => {
 });
 setInterval(tick, 500);
 listen("question", () => void show());
+float(() => [find("card")]);
 void show();

@@ -4,23 +4,26 @@
     <meta charset="utf-8" />
     <title>Hukum needs your answer</title>
     <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="float.css" />
     <script type="module" src="ask.js"></script>
   </head>
-  <body class="ask" data-window="ask">
-    <h1 id="title"></h1>
-    <div class="scroll">
-      <p class="action" id="action"></p>
-      <dl id="where">
-        <dt>App</dt><dd id="app"></dd>
-        <dt>Window</dt><dd id="window"></dd>
-        <dt>Why Hukum asks</dt><dd id="why"></dd>
-      </dl>
-      <input id="text" type="text" maxlength="500" autocomplete="off" aria-labelledby="action" hidden />
-    </div>
-    <div class="foot">
-      <span class="soft" id="time"></span>
-      <button id="yes"></button>
-      <button class="main" id="no"></button>
-    </div>
+  <body data-window="ask">
+    <main class="glass" id="card" role="alertdialog" aria-labelledby="title" aria-describedby="action">
+      <h1 id="title"></h1>
+      <div class="scroll">
+        <p id="action"></p>
+        <dl id="where">
+          <dt>App</dt><dd id="app"></dd>
+          <dt>Window</dt><dd id="window"></dd>
+          <dt>Why Hukum asks</dt><dd id="why"></dd>
+        </dl>
+        <input id="text" type="text" maxlength="500" autocomplete="off" aria-labelledby="action" hidden />
+      </div>
+      <div class="foot">
+        <span class="soft" id="time"></span>
+        <button id="yes"></button>
+        <button class="main" id="no"></button>
+      </div>
+    </main>
   </body>
 </html>

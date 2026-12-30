@@ -34,6 +34,10 @@ const END: usize = steps(900);
 /// After only "Hukum": time to think.
 const THINKING: usize = steps(6000);
 const LONGEST: usize = steps(16_000);
+/// A pause after only the name.
+const ONLY_NAME: usize = steps(300);
+/// The two streams find the name at almost the same time.
+const SECOND: usize = steps(600);
 /// This much speech after the name counts as a request.
 const REQUEST: usize = steps(200);
 
@@ -58,9 +62,13 @@ const NAME: &[&str] = &[
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    /// The name was heard, or it sounded like it. The text decides later.
+    /// It sounded like the name. The text decides later, so do not show
+    /// anything yet.
     Woke,
-    /// The user may be done. The same sound comes again with `Heard`, if
+    /// It was the name: it was also found in the sound without noise, or in
+    /// the noise, whichever came second.
+    Sure,
+    /// The user may be done, or only said the name. The same sound comes again with `Heard`, if
     /// nothing more is said.
     Maybe(Vec<f32>),
     /// The whole request, with the name.
@@ -105,6 +113,9 @@ pub struct Listener {
     /// Steps with speech after the name.
     spoken: usize,
     offered: bool,
+    /// Which of the two streams did not find the name yet, and for how many
+    /// steps it still may.
+    second: Option<(usize, usize)>,
     /// Hukum is talking, so there is no pause before the name.
     talking: bool,
     /// For the picture on the screen: 0 to 1.
@@ -175,6 +186,7 @@ impl Listener {
             request_steps: 0,
             spoken: 0,
             offered: false,
+            second: None,
             talking: false,
             level: 0.0,
         })
@@ -196,9 +208,17 @@ impl Listener {
         matches!(self.mode, Mode::Hearing { .. })
     }
 
+    /// The name was said, and now the user waits for a sign.
+    pub fn waits_for_request(&self) -> bool {
+        self.mode == (Mode::Hearing { named: true })
+            && self.quiet >= ONLY_NAME
+            && self.spoken < REQUEST + steps(150)
+    }
+
     /// The user pressed the button. No name is needed.
     pub fn start(&mut self) {
         self.mode = Mode::Hearing { named: false };
+        self.second = None;
         self.request.clear();
         self.request_steps = 0;
         self.spoken = 0;
@@ -300,27 +320,35 @@ impl Listener {
             self.look_at(step);
             self.name_steps += 1;
         }
-        for name in &self.names {
-            while self.spotter.is_ready(name) {
-                self.spotter.decode(name);
-                let Some(found) = self.spotter.get_result(name) else {
-                    continue;
-                };
-                if found.keyword.is_empty() {
-                    continue;
-                }
-                let start = found.timestamps.first().copied().unwrap_or(0.0).max(0.0);
-                let start = (start * RATE as f32) as usize / STEP;
-                let ago = self.name_steps.saturating_sub(start);
-                self.spotter.reset(name);
+        for at in 0..self.names.len() {
+            while let Some(ago) = self.find_name(at) {
                 if self.talking || self.has_pause(ago) {
-                    return Some(self.wake(ago));
+                    return Some(self.wake(ago, 1 - at));
                 }
             }
         }
         // A long talk near the computer: do not let the stream grow.
         if self.name_steps > steps(20_000) {
             self.new_name();
+        }
+        None
+    }
+
+    /// How many steps ago the name began in this stream, if it is there.
+    fn find_name(&self, at: usize) -> Option<usize> {
+        let name = &self.names[at];
+        while self.spotter.is_ready(name) {
+            self.spotter.decode(name);
+            let Some(found) = self.spotter.get_result(name) else {
+                continue;
+            };
+            if found.keyword.is_empty() {
+                continue;
+            }
+            let start = found.timestamps.first().copied().unwrap_or(0.0).max(0.0);
+            let start = (start * RATE as f32) as usize / STEP;
+            self.spotter.reset(name);
+            return Some(self.name_steps.saturating_sub(start));
         }
         None
     }
@@ -350,12 +378,12 @@ impl Listener {
         }) || run >= PAUSE_BEFORE
     }
 
-    fn wake(&mut self, ago: usize) -> Event {
+    fn wake(&mut self, ago: usize, other: usize) -> Event {
         let from = self.sound.len().saturating_sub((ago + steps(400)) * STEP);
         self.start();
         self.mode = Mode::Hearing { named: true };
         self.request = self.sound.range(from..).copied().collect();
-        self.new_name();
+        self.second = Some((other, SECOND));
         Event::Woke
     }
 
@@ -368,12 +396,27 @@ impl Listener {
         let level = ((power.sqrt().max(1e-5).log10() * 20.0 + 55.0) / 40.0).clamp(0.0, 1.0);
         self.level = self.level * 0.6 + level * 0.4;
 
+        if let Some((stream, left)) = self.second {
+            self.look_at(step);
+            self.name_steps += 1;
+            if self.find_name(stream).is_some() {
+                self.second = None;
+                return Some(Event::Sure);
+            }
+            self.second = left.checked_sub(1).map(|left| (stream, left));
+        }
+
         // The end of the name itself is not a request yet.
         let has_request = self.spoken >= if named { REQUEST + steps(150) } else { REQUEST };
         if self.request_steps >= LONGEST {
             return self.finish(true);
         }
         if !has_request {
+            // Only the name so far. Was it the name?
+            if named && self.quiet == ONLY_NAME && !self.offered {
+                self.offered = true;
+                return Some(Event::Maybe(self.request.clone()));
+            }
             return (self.request_steps >= THINKING && self.quiet >= MAYBE_END).then(|| {
                 if named && self.spoken > 0 {
                     // Perhaps a very short word. The text decides.

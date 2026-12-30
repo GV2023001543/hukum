@@ -1,35 +1,38 @@
-//! Hukum desktop app: hotkey, windows and tray. All decisions about what is
-//! safe are made in hukum-core.
+//! Hukum desktop app: windows, voice, hotkey and tray. All decisions about
+//! what is safe are made in hukum-core.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod downloads;
+mod ears;
+mod glass;
+mod pages;
 mod prompt;
-mod voice;
+mod stage;
 mod worker;
 
-use std::str::FromStr;
 use std::sync::atomic::Ordering::SeqCst;
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
-use hukum_core::brain::Brain;
-use hukum_core::brain::qwen::Qwen;
-use hukum_core::history::{History, Row};
-use hukum_core::keys::{self, Key};
-use hukum_core::privacy::{CONSENT, Choices, Gate};
-use hukum_core::types::{Error, Result, WindowId, plain};
-use hukum_core::{log, safety, stop, window};
-use serde::Serialize;
+use hukum_core::brain::local;
+use hukum_core::engine::Engine;
+use hukum_core::privacy::{Choices, Gate};
+use hukum_core::types::{Error, Result};
+use hukum_core::voice::Mouth;
+use hukum_core::{intent, log, models, stop, window};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
-    AppHandle, DeviceEventFilter, Emitter, LogicalSize, Manager, PhysicalPosition, State,
-    WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry,
+    AppHandle, DeviceEventFilter, Emitter, Manager, WebviewWindowBuilder, WindowEvent, Wry,
 };
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
-use prompt::{Shown, Waiting};
-use voice::Voice;
+use downloads::Downloads;
+use ears::{Ears, Order};
+use pages::check_hotkey;
+use prompt::Waiting;
+use stage::Stage;
 use worker::{Job, Worker};
 
 /// Errors go to the interface as plain sentences.
@@ -38,12 +41,17 @@ type Reply<T> = std::result::Result<T, String>;
 struct Hukum {
     gate: Arc<Gate>,
     choices: Mutex<Choices>,
-    target: Mutex<Option<WindowId>>,
+    engine: Arc<Engine>,
     waiting: Arc<Waiting>,
+    worker: Worker,
+    ears: Ears,
+    mouth: Arc<Mouth>,
+    downloads: Downloads,
+    stage: Mutex<Stage>,
+    /// Why Hukum cannot hear, for the user. Empty means all is well.
+    mic_problem: Mutex<String>,
     /// Something Settings has to tell the user when it opens.
     note: Mutex<String>,
-    voice: Voice,
-    worker: Worker,
     private_item: CheckMenuItem<Wry>,
 }
 
@@ -93,320 +101,209 @@ impl Hukum {
     }
 }
 
-// ----- Command bar -----
-
-#[derive(Serialize)]
-struct BarState {
-    target: String,
-    private: bool,
-    busy: bool,
+/// What the windows show now: idle, listening, recognizing, working or
+/// speaking.
+fn phase(app: &AppHandle, kind: &'static str, text: &str) {
+    stage::tell(
+        app,
+        "phase",
+        serde_json::json!({"kind": kind, "text": text}),
+    );
 }
 
-#[tauri::command]
-fn bar_state(hukum: State<Hukum>) -> BarState {
-    let target = *lock(&hukum.target);
-    BarState {
-        target: target
-            .map(window::title)
-            .map(|t| plain(&t))
-            .unwrap_or_default(),
-        private: hukum.gate.private_mode(),
-        busy: hukum.worker.busy.load(SeqCst),
-    }
+/// Nobody is talking to Hukum now. Show what else it does.
+fn calm(app: &AppHandle, text: &str) {
+    let hukum = app.state::<Hukum>();
+    let kind = if hukum.worker.busy.load(SeqCst) {
+        "working"
+    } else if hukum.mouth.is_talking() {
+        "speaking"
+    } else {
+        "idle"
+    };
+    phase(app, kind, text);
 }
 
-#[tauri::command]
-fn run(app: AppHandle, hukum: State<Hukum>, text: String) -> Reply<()> {
-    if text.trim().is_empty() {
-        return Err("Type what you want, such as: open notepad".into());
-    }
-    let target = lock(&hukum.target).filter(|&id| window::is_open(id));
-    hukum.start(Job::Run { text, target })?;
-    place_bar(&app, Place::Working);
-    Ok(())
+// ----- Spoken requests -----
+
+const STOP: &[&str] = &[
+    "stop",
+    "stop it",
+    "stop that",
+    "cancel",
+    "cancel that",
+    "never mind",
+    "nevermind",
+    "quiet",
+    "be quiet",
+    "enough",
+    "that's enough",
+    "forget it",
+    "wait stop",
+    "no stop",
+];
+const NUMBERS: &[&str] = &[
+    "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
+    "twelve",
+];
+
+/// "Three", "number 3" and "the third" answer "Which one?".
+fn number(text: &str) -> Option<usize> {
+    let text = text.to_lowercase();
+    let word = text
+        .trim_start_matches("number ")
+        .trim_start_matches("click ")
+        .trim_matches(|c: char| !c.is_alphanumeric());
+    let named = NUMBERS.iter().position(|name| *name == word);
+    word.parse().ok().or(named.map(|at| at + 1))
 }
 
-#[tauri::command]
-fn pick(app: AppHandle, hukum: State<Hukum>, number: usize) -> Reply<()> {
-    hukum.start(Job::Pick(number))?;
-    place_bar(&app, Place::Working);
-    Ok(())
+fn is_word(text: &str, words: &[&str]) -> bool {
+    let text = text.to_lowercase();
+    words.contains(&text.trim_matches(|c: char| !c.is_alphanumeric()))
 }
 
-#[tauri::command]
-fn stop() {
-    stop::stop_now();
-}
-
-#[tauri::command]
-fn hide_bar(app: AppHandle, hukum: State<Hukum>) {
-    // Never keep listening when the user cannot see it.
-    hukum.voice.finish();
-    if !hukum.worker.busy.load(SeqCst)
-        && let Some(bar) = app.get_webview_window("bar")
-    {
-        let _ = bar.hide();
-    }
-}
-
-#[tauri::command]
-fn open_settings(app: AppHandle) {
-    show_settings(&app, "");
-}
-
-/// Returns the consent text if the user has to read it first.
-#[tauri::command]
-fn set_private(app: AppHandle, hukum: State<Hukum>, on: bool) -> Reply<Option<&'static str>> {
-    if !on && !lock(&hukum.choices).cloud_consent {
-        return Ok(Some(CONSENT));
-    }
-    hukum.change(|c| c.private_mode = on).map_err(said)?;
-    private_changed(&app, &hukum);
-    Ok(None)
-}
-
-#[tauri::command]
-fn give_consent(app: AppHandle, hukum: State<Hukum>) -> Reply<()> {
-    hukum
-        .change(|c| {
-            c.cloud_consent = true;
-            c.private_mode = false;
-        })
-        .map_err(said)?;
-    private_changed(&app, &hukum);
-    Ok(())
-}
-
-fn private_changed(app: &AppHandle, hukum: &Hukum) {
-    let private = hukum.gate.private_mode();
-    let _ = hukum.private_item.set_checked(private);
-    let _ = app.emit_to("bar", "private", private);
-    let _ = app.emit_to("settings", "private", private);
-}
-
-// ----- Approval -----
-
-#[tauri::command]
-fn question(hukum: State<Hukum>) -> Option<Shown> {
-    hukum.waiting.shown()
-}
-
-#[tauri::command]
-fn answer(hukum: State<Hukum>, id: u64, yes: bool) {
-    hukum.waiting.answer(id, yes);
-}
-
-#[tauri::command]
-fn answer_text(hukum: State<Hukum>, id: u64, text: String) {
-    hukum.waiting.answer_text(id, text);
-}
-
-// ----- Settings and history -----
-
-#[derive(Serialize)]
-struct Settings {
-    hotkey: String,
-    private: bool,
-    has_key: bool,
-    note: String,
-}
-
-#[tauri::command]
-fn settings(hukum: State<Hukum>) -> Settings {
-    Settings {
-        hotkey: lock(&hukum.choices).hotkey.clone(),
-        private: hukum.gate.private_mode(),
-        has_key: matches!(keys::load(), Ok(Some(_))),
-        note: std::mem::take(&mut *lock(&hukum.note)),
-    }
-}
-
-/// A single letter as hotkey would take that letter from every app.
-fn check_hotkey(text: &str) -> Reply<Shortcut> {
-    let shortcut =
-        Shortcut::from_str(text).map_err(|_| "That is not a key combination.".to_string())?;
-    if !shortcut
-        .mods
-        .intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SUPER)
-    {
-        return Err("Use Ctrl or Alt together with another key.".into());
-    }
-    Ok(shortcut)
-}
-
-#[tauri::command]
-fn set_hotkey(app: AppHandle, hukum: State<Hukum>, hotkey: String) -> Reply<()> {
-    let new = check_hotkey(&hotkey)?;
-    let old = Shortcut::from_str(&lock(&hukum.choices).hotkey).ok();
-    if old == Some(new) && app.global_shortcut().is_registered(new) {
-        return Ok(());
-    }
-    app.global_shortcut()
-        .register(new)
-        .map_err(|_| "Another app already uses this. Choose a different one.".to_string())?;
-    if let Err(error) = hukum.change(|c| c.hotkey = hotkey) {
-        let _ = app.global_shortcut().unregister(new);
-        return Err(said(error));
-    }
-    if let Some(old) = old.filter(|old| *old != new) {
-        let _ = app.global_shortcut().unregister(old);
-    }
-    Ok(())
-}
-
-#[tauri::command]
-fn save_key(key: String) -> Reply<()> {
-    Key::new(&key)
-        .and_then(|key| keys::save(&key))
-        .map_err(said)
-}
-
-#[tauri::command(async)]
-fn test_key(hukum: State<Hukum>) -> Reply<()> {
-    let (tx, rx) = mpsc::channel();
-    hukum.start(Job::TestKey(tx))?;
-    rx.recv()
-        .unwrap_or_else(|_| Err(Error::failed("the test did not finish. Try again.")))
-        .map_err(said)
-}
-
-#[tauri::command]
-fn delete_key() -> Reply<()> {
-    keys::delete().map(drop).map_err(said)
-}
-
-#[tauri::command(async)]
-fn local_status(hukum: State<Hukum>) -> Reply<()> {
-    let gate = Arc::clone(&hukum.gate);
-    // Tauri runs this inside its own async runtime, where the core may not
-    // wait for the network. A plain thread may.
-    std::thread::spawn(move || Qwen::new(gate)?.ready())
-        .join()
-        .unwrap_or_else(|_| Err(Error::failed("the check did not finish. Try again.")))
-        .map_err(said)
-}
-
-fn open_history() -> Result<History> {
-    let path = History::default_path()
-        .ok_or_else(|| Error::failed("Windows did not say where the history is."))?;
-    History::open(&path)
-}
-
-#[tauri::command]
-fn history() -> Reply<Vec<Row>> {
-    open_history().and_then(|h| h.list()).map_err(said)
-}
-
-#[tauri::command]
-fn history_delete(id: i64) -> Reply<()> {
-    open_history().and_then(|h| h.delete(id)).map_err(said)
-}
-
-#[tauri::command]
-fn history_clear() -> Reply<()> {
-    open_history().and_then(|h| h.delete_all()).map_err(said)
-}
-
-// ----- Windows -----
-
-enum Place {
-    /// In the middle, ready for typing.
-    Asking,
-    /// With a list of choices below.
-    List,
-    /// Small and out of the way while the task uses other windows.
-    Working,
-    /// Still out of the way, with room for the whole message.
-    Result,
-}
-
-fn place_bar(app: &AppHandle, place: Place) {
-    let Some(bar) = app.get_webview_window("bar") else {
+/// The user said this. `named`: it had to begin with "Hukum".
+fn heard(app: &AppHandle, text: &str, named: bool) {
+    let hukum = app.state::<Hukum>();
+    let rest = if named {
+        intent::after_heard_name(text)
+    } else {
+        Some(intent::without_name(text).unwrap_or(text))
+    };
+    let Some(text) = rest.map(str::trim).filter(|text| !text.is_empty()) else {
+        // Only a word that sounds like the name, or nothing after it.
+        calm(app, "");
         return;
     };
-    let (width, height) = match place {
-        Place::Asking => (640.0, 124.0),
-        Place::List => (640.0, 460.0),
-        Place::Working => (380.0, 124.0),
-        Place::Result => (640.0, 176.0),
-    };
-    let _ = bar.set_size(LogicalSize::new(width, height));
-    let Ok(Some(monitor)) = bar.current_monitor().or_else(|_| bar.primary_monitor()) else {
+    if window::is_locked() {
+        log::voice("ignored, the PC is locked");
+        return calm(app, "");
+    }
+    log::voice("request heard");
+    stage::appear(app);
+    if is_word(text, STOP) {
+        stop::stop_now();
+        hukum.mouth.stop();
+        phase(
+            app,
+            "idle",
+            if hukum.worker.busy.load(SeqCst) {
+                ""
+            } else {
+                "Stopped."
+            },
+        );
         return;
+    }
+    stage::tell(app, "said", text);
+    if let Some(open) = hukum.waiting.shown() {
+        match open.kind {
+            "text" => hukum.waiting.answer_text(open.id, text.into()),
+            "resume"
+                if is_word(
+                    text,
+                    &["yes", "continue", "go on", "yes continue", "resume"],
+                ) =>
+            {
+                hukum.waiting.answer(open.id, true);
+            }
+            "resume" if is_word(text, &["no"]) => hukum.waiting.answer(open.id, false),
+            // Something risky needs a click, not a voice in the room.
+            _ => return phase(app, "working", "Please answer on the screen."),
+        }
+        return phase(app, "working", "");
+    }
+    let picked = number(text).filter(|_| hukum.worker.has_list.load(SeqCst));
+    let job = match picked {
+        Some(number) => Job::Pick {
+            number,
+            by_voice: true,
+        },
+        None => Job::Run {
+            text: text.into(),
+            target: stage::target(),
+            by_voice: true,
+        },
     };
-    let area = monitor.work_area();
-    let scale = monitor.scale_factor();
-    let (width, height) = ((width * scale) as i32, (height * scale) as i32);
-    let (left, top) = (area.position.x, area.position.y);
-    let (full_width, full_height) = (area.size.width as i32, area.size.height as i32);
-    let gap = (16.0 * scale) as i32;
-    let (x, y) = match place {
-        Place::Asking | Place::List => (left + (full_width - width) / 2, top + full_height / 5),
-        Place::Working | Place::Result => (
-            left + full_width - width - gap,
-            top + full_height - height - gap,
-        ),
-    };
-    let _ = bar.set_position(PhysicalPosition::new(x, y));
+    // A new request ends the old one.
+    if hukum.worker.busy.load(SeqCst) {
+        stop::stop_now();
+        let end = Instant::now() + Duration::from_secs(5);
+        while hukum.worker.busy.load(SeqCst) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    match hukum.start(job) {
+        Ok(()) => phase(app, "working", ""),
+        Err(why) => phase(app, "idle", &why),
+    }
+}
+
+/// Say it, and listen for the answer if there was a question.
+fn speak(app: &AppHandle, text: &str, then_listen: bool, after: &'static str) {
+    let hukum = app.state::<Hukum>();
+    if !lock(&hukum.choices).speak {
+        if then_listen {
+            hukum.ears.order(Order::Listen);
+        }
+        return;
+    }
+    hukum.mouth.say(text);
+    if after == "idle" {
+        phase(app, "speaking", "");
+    }
+    let (app, mouth) = (app.clone(), Arc::clone(&hukum.mouth));
+    let number = hukum.ears.request();
+    std::thread::spawn(move || {
+        while mouth.is_talking() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let hukum = app.state::<Hukum>();
+        // The user said something new meanwhile.
+        if hukum.ears.request() != number {
+            return;
+        }
+        if then_listen {
+            hukum.ears.order(Order::Listen);
+        } else if after == "idle" && !hukum.worker.busy.load(SeqCst) {
+            phase(&app, "idle", "");
+        }
+    });
+}
+
+/// The worker asks the user something, in the window for questions.
+fn asked(app: &AppHandle, question: &prompt::Shown) {
+    if app.state::<Hukum>().worker.by_voice.load(SeqCst) {
+        match question.kind {
+            "text" => speak(app, &question.why, true, "working"),
+            "approve" => speak(app, "I need your answer on the screen.", false, "working"),
+            _ => speak(app, "I paused. Shall I continue?", true, "working"),
+        }
+    }
 }
 
 /// Called by the worker at the end of a task.
-fn finished(app: &AppHandle, has_list: bool) {
-    if !has_list {
-        return place_bar(app, Place::Result);
-    }
-    place_bar(app, Place::List);
-    if let Some(bar) = app.get_webview_window("bar") {
-        bring_front(&bar);
-    }
-}
-
-fn bring_front(webview: &WebviewWindow) {
-    let _ = webview.show();
-    let _ = webview.unminimize();
-    if let Ok(handle) = webview.hwnd() {
-        let _ = window::activate(handle.0 as WindowId);
-    }
-    let _ = webview.set_focus();
-}
-
-fn may_be_target(id: WindowId) -> bool {
-    !window::is_ours(id)
-        && !window::is_minimized(id)
-        && !window::title(id).is_empty()
-        && window::describe(id).is_ok_and(|w| !safety::is_launcher(&w))
-}
-
-/// Remember the user's window before the bar takes the keyboard.
-fn open_bar(app: &AppHandle, from_tray: bool) {
-    let hukum = app.state::<Hukum>();
-    let Some(bar) = app.get_webview_window("bar") else {
-        return;
-    };
-    if hukum.worker.busy.load(SeqCst) {
-        let _ = bar.show();
-        return;
-    }
-    let front = window::foreground();
-    if !front.is_some_and(window::is_ours) {
-        *lock(&hukum.target) = if from_tray {
-            // The taskbar has the keyboard now. Take the window behind it.
-            window::list().into_iter().find(|&id| may_be_target(id))
-        } else {
-            front.filter(|&id| may_be_target(id))
+fn finished(app: &AppHandle, shown: worker::Shown, by_voice: bool) {
+    stage::appear(app);
+    phase(app, "idle", "");
+    let (message, state) = (shown.message.clone(), shown.state);
+    let has_choices = !shown.choices.is_empty();
+    let _ = app.emit_to("bar", "result", shown);
+    if by_voice && state != "Stopped" {
+        let text = match state {
+            "Which one?" => format!("Which one? {message}"),
+            _ => message,
         };
+        speak(app, &text, has_choices, "idle");
     }
-    place_bar(app, Place::Asking);
-    let _ = bar.emit_to("bar", "opened", ());
-    bring_front(&bar);
 }
+
+// ----- Start -----
 
 fn show_settings(app: &AppHandle, note: &str) {
-    if let Some(settings) = app.get_webview_window("settings") {
-        *lock(&app.state::<Hukum>().note) = note.into();
-        bring_front(&settings);
-        let _ = settings.emit_to("settings", "opened", ());
-    }
+    *lock(&app.state::<Hukum>().note) = note.into();
+    stage::open_page(app, "settings");
 }
 
 fn build_tray(app: &AppHandle, private: &CheckMenuItem<Wry>) -> tauri::Result<()> {
@@ -419,30 +316,24 @@ fn build_tray(app: &AppHandle, private: &CheckMenuItem<Wry>) -> tauri::Result<()
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
-            "open" => open_bar(app, true),
+            "open" => stage::open(app),
             "settings" => show_settings(app, ""),
             "private" => {
                 let hukum = app.state::<Hukum>();
                 let on = !hukum.gate.private_mode();
-                match set_private(app.clone(), app.state(), on) {
+                match pages::set_private(app.clone(), app.state(), on) {
                     Ok(None) => {}
                     Ok(Some(_)) => {
-                        private_changed(app, &hukum);
+                        pages::private_changed(app, &hukum);
                         show_settings(app, "consent");
                     }
                     Err(why) => {
-                        private_changed(app, &hukum);
+                        pages::private_changed(app, &hukum);
                         show_settings(app, &why);
                     }
                 }
             }
-            "quit" => {
-                stop::stop_now();
-                if let Ok(qwen) = Qwen::new(Arc::clone(&app.state::<Hukum>().gate)) {
-                    let _ = qwen.ready().and_then(|()| qwen.unload());
-                }
-                app.exit(0);
-            }
+            "quit" => pages::quit(app.clone()),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -452,7 +343,7 @@ fn build_tray(app: &AppHandle, private: &CheckMenuItem<Wry>) -> tauri::Result<()
                 ..
             } = event
             {
-                open_bar(tray.app_handle(), true);
+                stage::open(tray.app_handle());
             }
         });
     if let Some(icon) = app.default_window_icon() {
@@ -468,6 +359,7 @@ fn set_up(app: &AppHandle) -> tauri::Result<()> {
         .unwrap_or_default();
     let gate = Arc::new(choices.gate());
     let waiting = Arc::new(Waiting::default());
+    let mouth = Arc::new(Mouth::new());
     let private_item = CheckMenuItem::with_id(
         app,
         "private",
@@ -477,19 +369,40 @@ fn set_up(app: &AppHandle) -> tauri::Result<()> {
         None::<&str>,
     )?;
     build_tray(app, &private_item)?;
-    let hotkey = choices.hotkey.clone();
+    // It starts in the background and starts again by itself after a crash.
+    let engine = Arc::new(Engine::start(
+        Engine::folder(),
+        models::local_ai(),
+        Box::new(local::warm_up),
+    ));
+    let downloads = Downloads::default();
+    let needs_setup = !downloads.is_complete() && !choices.setup_seen;
+    let (hotkey, wake) = (choices.hotkey.clone(), choices.wake);
     app.manage(Hukum {
-        worker: worker::start(app.clone(), Arc::clone(&gate), Arc::clone(&waiting)),
-        gate: Arc::clone(&gate),
+        worker: worker::start(
+            app.clone(),
+            Arc::clone(&gate),
+            Arc::clone(&engine),
+            Arc::clone(&waiting),
+        ),
+        ears: Ears::new(),
+        gate,
         choices: Mutex::new(choices),
-        target: Mutex::new(None),
+        engine,
         waiting,
+        mouth,
+        downloads,
+        stage: Mutex::new(Stage::Full),
+        mic_problem: Mutex::default(),
         note: Mutex::default(),
-        voice: Voice::default(),
         private_item,
     });
+    stage::start(app);
     // Only now: a page asks for its state as soon as it loads.
     for config in &app.config().app.windows {
+        if matches!(config.label.as_str(), "settings" | "setup") {
+            continue;
+        }
         // Just after an update or a restart, WebView2 can still be busy closing.
         let mut tries = 20;
         while let Err(error) = WebviewWindowBuilder::from_config(app, config)?.build() {
@@ -500,13 +413,12 @@ fn set_up(app: &AppHandle) -> tauri::Result<()> {
             std::thread::sleep(Duration::from_millis(500));
         }
     }
-
-    // Load the local model early, so the first command is fast.
-    std::thread::spawn(move || {
-        if let Ok(qwen) = Qwen::new(gate) {
-            let _ = qwen.warm_up();
-        }
-    });
+    let hukum = app.state::<Hukum>();
+    hukum.ears.start(app, Arc::clone(&hukum.mouth), wake);
+    stage::set(app, Stage::Full);
+    if needs_setup {
+        stage::open_page(app, "setup");
+    }
 
     let registered =
         check_hotkey(&hotkey).is_ok_and(|key| app.global_shortcut().register(key).is_ok());
@@ -524,7 +436,7 @@ fn main() {
     let hotkeys = tauri_plugin_global_shortcut::Builder::new()
         .with_handler(|app, _, event| {
             if event.state() == ShortcutState::Pressed {
-                open_bar(app, false);
+                stage::open(app);
             }
         })
         .build();
@@ -533,49 +445,88 @@ fn main() {
         // keyboard, because the window library reads raw keyboard input.
         .device_event_filter(DeviceEventFilter::Always)
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            open_bar(app, true);
+            stage::open(app);
         }))
         .plugin(hotkeys)
         .invoke_handler(tauri::generate_handler![
-            bar_state,
-            run,
-            pick,
-            stop,
-            hide_bar,
-            open_settings,
-            set_private,
-            give_consent,
-            question,
-            answer,
-            answer_text,
-            settings,
-            set_hotkey,
-            save_key,
-            test_key,
-            delete_key,
-            local_status,
-            history,
-            history_delete,
-            history_clear,
-            voice::voice_ready,
-            voice::voice_download,
-            voice::voice_delete,
-            voice::voice_finish,
-            voice::listen,
+            pages::bar_state,
+            pages::run,
+            pages::pick,
+            pages::stop,
+            pages::forget,
+            pages::has_glass,
+            pages::quit,
+            pages::set_private,
+            pages::give_consent,
+            pages::question,
+            pages::answer,
+            pages::answer_text,
+            pages::settings,
+            pages::local_status,
+            pages::set_hotkey,
+            pages::save_key,
+            pages::test_key,
+            pages::delete_key,
+            pages::history,
+            pages::history_delete,
+            pages::history_clear,
+            stage::shape,
+            stage::set_stage,
+            stage::bar_done,
+            stage::expand,
+            stage::open_settings,
+            stage::open_setup,
+            stage::overview,
+            ears::listen,
+            ears::stop_listening,
+            ears::set_wake,
+            ears::set_speak,
+            ears::open_mic_settings,
+            downloads::models_state,
+            downloads::model_get,
+            downloads::model_cancel,
+            downloads::model_repair,
+            downloads::model_delete,
+            downloads::setup_seen,
         ])
         .setup(|app| Ok(set_up(app.handle())?))
-        .on_window_event(|window, event| {
-            // Closing a window only hides it. Quit is in the tray.
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match (event, window.label()) {
+            // Alt+F4. Settings and Setup really close, which frees memory.
+            (WindowEvent::CloseRequested { api, .. }, "head" | "bar" | "ask") => {
                 api.prevent_close();
                 if window.label() == "ask" {
                     window.state::<Hukum>().waiting.dismiss();
+                    stage::show(window.app_handle(), "ask", false);
+                } else {
+                    stage::set(window.app_handle(), Stage::Hidden);
                 }
-                let _ = window.hide();
             }
+            (WindowEvent::ScaleFactorChanged { .. }, "head" | "bar") => {
+                // The page then measures itself again.
+                let _ = window.emit_to(window.label(), "measure", ());
+            }
+            _ => {}
         })
         .run(tauri::generate_context!());
     if result.is_err() {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_and_stop_words() {
+        for (text, wanted) in [
+            ("Three.", Some(3)),
+            ("number 12", Some(12)),
+            ("Click two", Some(2)),
+            ("open three", None),
+        ] {
+            assert_eq!(number(text), wanted, "{text}");
+        }
+        assert!(is_word("Never mind.", STOP) && !is_word("stop the music", STOP));
     }
 }

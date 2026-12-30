@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Hukum",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "app.hukum.desktop",
   "build": {
     "beforeBuildCommand": "npm run build",
@@ -11,15 +11,39 @@
     "withGlobalTauri": true,
     "windows": [
       {
+        "label": "head",
+        "create": false,
+        "title": "Hukum",
+        "url": "head.html",
+        "width": 360,
+        "height": 420,
+        "visible": false,
+        "focus": false,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "resizable": false,
+        "maximizable": false,
+        "minimizable": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --no-pings --host-resolver-rules=\"MAP * ~NOTFOUND\""
+      },
+      {
         "label": "bar",
         "create": false,
         "title": "Hukum",
         "url": "bar.html",
-        "width": 640,
-        "height": 124,
+        "width": 820,
+        "height": 640,
         "visible": false,
+        "focus": false,
         "decorations": false,
+        "transparent": true,
+        "shadow": false,
         "resizable": false,
+        "maximizable": false,
+        "minimizable": false,
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --no-pings --host-resolver-rules=\"MAP * ~NOTFOUND\""
@@ -29,14 +53,18 @@
         "create": false,
         "title": "Hukum needs your answer",
         "url": "ask.html",
-        "width": 480,
-        "height": 340,
+        "width": 540,
+        "height": 600,
         "visible": false,
+        "focus": false,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
         "resizable": false,
-        "minimizable": false,
         "maximizable": false,
+        "minimizable": false,
         "alwaysOnTop": true,
-        "center": true,
+        "skipTaskbar": true,
         "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --no-pings --host-resolver-rules=\"MAP * ~NOTFOUND\""
       },
       {
@@ -50,6 +78,23 @@
         "minHeight": 420,
         "visible": false,
         "center": true,
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --no-pings --host-resolver-rules=\"MAP * ~NOTFOUND\"",
+        "theme": "Dark",
+        "backgroundColor": "#14162a"
+      },
+      {
+        "label": "setup",
+        "create": false,
+        "title": "Set up Hukum",
+        "url": "setup.html",
+        "width": 560,
+        "height": 600,
+        "visible": false,
+        "center": true,
+        "resizable": false,
+        "maximizable": false,
+        "theme": "Dark",
+        "backgroundColor": "#14162a",
         "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --no-pings --host-resolver-rules=\"MAP * ~NOTFOUND\""
       }
     ],
@@ -57,9 +102,11 @@
       "csp": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src ipc: http://ipc.localhost",
       "freezePrototype": true,
       "capabilities": [
+        "head",
         "bar",
         "ask",
-        "settings"
+        "settings",
+        "setup"
       ]
     }
   },
@@ -81,6 +128,11 @@
       "webviewInstallMode": {
         "type": "downloadBootstrapper"
       }
+    },
+    "resources": {
+      "engine/": "engine/",
+      "voice/": "voice/",
+      "licenses/": "licenses/"
     }
   }
 }

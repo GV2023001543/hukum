@@ -1,139 +1,244 @@
-import { find, invoke, listen, make, words } from "./common.js";
+import { find, float, invoke, listen, make, words, type Phase } from "./common.js";
+import { rich } from "./rich.js";
 
 interface Choice { number: number; name: string; kind: string; enabled: boolean }
-interface Result { state: string; message: string; choices: Choice[] }
-interface BarState { target: string; private: boolean; busy: boolean }
+interface Result { state: string; message: string; choices: Choice[]; level: string }
+interface Target { name: string; title: string; ok: boolean }
+interface BarState { target: Target | null; busy: boolean; hears: boolean }
 
+const shell = find("shell");
 const input = find<HTMLInputElement>("text");
-const privateBox = find<HTMLInputElement>("private");
-const say = find("say");
-const list = find("list");
+const go = find<HTMLButtonElement>("go");
+const mic = find("mic");
+const step = find("step");
 const sending = find("sending");
+const wave = find("wave");
+const list = find("list");
+const scroll = find("scroll");
+const BARS = 30;
+const KEPT = 20;
 
-function tell(state: string, message: string, bad = false): void {
-  const start = make("b", state, bad ? "bad" : "");
-  say.replaceChildren(start, message ? ` ${message}` : "");
-}
+let phase: Phase["kind"] = "idle";
+let turn: HTMLElement | null = null;
+let large = false;
 
-function working(on: boolean): void {
-  clearTimeout(hiding);
-  find("form").hidden = on;
-  find("working").hidden = !on;
-  // The small window has no room for these while a task runs.
-  find("private-label").hidden = on;
-  find("settings").hidden = on;
-  sending.toggleAttribute("hidden", true);
-  if (on) {
+// ----- The conversation above the line. It is never saved. -----
+
+function open(on: boolean): void {
+  shell.classList.toggle("open", on);
+  find("inside").inert = !on;
+  if (!on) {
+    large = false;
+    showSize();
     list.hidden = true;
-    find("now").textContent = "Working";
-    say.textContent = "Press Esc to stop.";
   }
 }
 
-async function start(command: string, args: Record<string, unknown>): Promise<void> {
-  working(true);
-  try {
-    await invoke(command, args);
-  } catch (error) {
-    working(false);
-    tell("", words(error));
-  }
+/** Large shows the whole conversation, small only the last turn. */
+function showSize(): void {
+  shell.classList.toggle("large", large);
+  find("clear").hidden = !large;
+  const turns = [...scroll.children] as HTMLElement[];
+  turns.forEach((one, at) => (one.hidden = !large && at < turns.length - 1));
+  scroll.scrollTop = scroll.scrollHeight;
 }
 
-/** A finished task needs no answer. Anything else stays until it is read. */
-let hiding = 0;
-function hideLater(): void {
-  clearTimeout(hiding);
-  hiding = setTimeout(() => {
-    if (document.hasFocus() || document.body.matches(":hover")) hideLater();
-    else void invoke("hide_bar");
-  }, 5000);
-}
-
-async function refresh(): Promise<void> {
-  const state = await invoke<BarState>("bar_state");
-  privateBox.checked = state.private;
-  if (state.busy) return;
-  working(false);
+function newTurn(you: string): void {
+  scroll.querySelector(".empty")?.remove();
+  turn = make("article", "", "turn");
+  turn.append(make("p", you, "you"));
+  scroll.append(turn);
+  while (scroll.children.length > KEPT) scroll.firstElementChild?.remove();
   list.hidden = true;
-  say.textContent = state.target ? `Works in: ${state.target}` : "No window is chosen. You can still open apps.";
-  input.focus();
-  input.select();
+  showSize();
+  if (!large) open(false);
 }
 
-find("form").addEventListener("submit", (e) => {
-  e.preventDefault();
-  void start("run", { text: input.value });
-});
-const mic = find<HTMLButtonElement>("mic");
-mic.addEventListener("click", async () => {
-  if (mic.classList.contains("on")) return void invoke("voice_finish");
-  if (!(await invoke<boolean>("voice_ready"))) {
-    return tell("", "Voice needs a one-time download. Open Settings and look for Voice.");
+function reply(state: string, message: string, note = ""): void {
+  if (!turn) newTurn("");
+  turn?.querySelectorAll(".reply, .note").forEach((old) => old.remove());
+  const body = make("div", "", "reply");
+  body.append(...rich(message));
+  if (state && state !== "Done" && state !== "Answer") {
+    const bad = state === "Failed" || state === "Not allowed";
+    (body.firstElementChild ?? body).prepend(make("span", state, bad ? "state bad" : "state"));
   }
-  tell("", "Starting the microphone");
-  try {
-    input.value = await invoke<string>("listen");
-    tell("", "Check the text, then press Enter.");
-  } catch (error) {
-    tell("", words(error));
-  }
-  input.focus();
-});
-listen<boolean>("listening", (on) => {
-  mic.classList.toggle("on", on);
-  mic.setAttribute("aria-label", on ? "Finish speaking" : "Speak a command");
-  tell("", on ? "Listening. Speak, then pause." : "Recognizing");
-});
-find("stop").addEventListener("click", () => void invoke("stop"));
-find("settings").addEventListener("click", () => {
-  void invoke("open_settings");
-  void invoke("hide_bar");
-});
-privateBox.addEventListener("change", async () => {
-  const on = privateBox.checked;
-  try {
-    const consent = await invoke<string | null>("set_private", { on });
-    if (consent) {
-      privateBox.checked = true;
-      tell("", "Read what may be sent first: open Settings, Private Mode.");
-    }
-  } catch (error) {
-    privateBox.checked = !on;
-    tell("", words(error));
-  }
-});
-window.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") void invoke("hide_bar");
-});
+  turn?.append(body);
+  if (note) turn?.append(make("p", note, "note"));
+  showSize();
+  open(true);
+}
 
-listen("opened", () => void refresh());
-listen<boolean>("private", (on) => (privateBox.checked = on));
-listen<{ kind: string; text: string }>("status", ({ kind, text }) => {
-  sending.toggleAttribute("hidden", kind !== "sending");
-  if (kind === "sending") find("now").textContent = "Asking the cloud AI";
-  else if (text) find("now").textContent = text;
-});
-listen<Result>("result", (result) => {
-  working(false);
-  tell(result.state, result.message, ["Failed", "Not allowed"].includes(result.state));
-  if (result.state === "Done") input.value = "";
+function showChoices(choices: Choice[]): void {
   list.replaceChildren(
-    ...result.choices.map((choice) => {
+    ...choices.map((choice) => {
       const button = make("button") as HTMLButtonElement;
-      button.append(
-        make("span", String(choice.number), "number"),
-        make("span", choice.name || "(no name)", "name"),
-        make("span", choice.kind, "soft"),
-      );
+      button.type = "button";
+      button.append(make("b", String(choice.number)), make("span", choice.name || "(no name)", "name"), make("span", choice.kind, "soft"));
       button.disabled = !choice.enabled;
-      button.addEventListener("click", () => void start("pick", { number: choice.number }));
+      button.addEventListener("click", () => {
+        newTurn(choice.name || `Number ${choice.number}`);
+        void send("pick", { number: choice.number });
+      });
       const item = make("li");
       item.append(button);
       return item;
     }),
   );
-  list.hidden = result.choices.length === 0;
-  if (result.state === "Done") hideLater();
+  list.hidden = choices.length === 0;
+}
+
+// ----- Going away when nothing is left to read -----
+
+let leaving = 0;
+function leaveLater(time: number): void {
+  clearTimeout(leaving);
+  leaving = setTimeout(() => {
+    const used = shell.matches(":hover") || (document.hasFocus() && input.value !== "");
+    if (phase !== "idle" || used || large) return leaveLater(3000);
+    open(false);
+    void invoke("bar_done");
+  }, time);
+}
+
+// ----- What Hukum does now -----
+
+function show({ kind, text }: Phase): void {
+  phase = kind;
+  document.body.dataset.phase = kind;
+  const busy = kind === "working" || kind === "recognizing";
+  input.hidden = busy || kind === "listening";
+  wave.hidden = kind !== "listening";
+  find("now").hidden = !busy;
+  sending.toggleAttribute("hidden", true);
+  mic.classList.toggle("on", kind === "listening");
+  const speak = kind === "listening" ? "That was all" : "Speak";
+  mic.title = speak;
+  mic.setAttribute("aria-label", speak);
+  mic.toggleAttribute("disabled", kind === "working" || kind === "recognizing");
+  // The same button sends and stops.
+  const stops = kind === "working" || kind === "speaking" || kind === "listening";
+  go.classList.toggle("stop", stops);
+  go.title = stops ? "Stop (Esc)" : "Send";
+  go.setAttribute("aria-label", stops ? "Stop" : "Send");
+  find("up").toggleAttribute("hidden", stops);
+  find("square").toggleAttribute("hidden", !stops);
+  if (kind === "listening") for (const bar of bars) bar.style.transform = "";
+  if (busy) step.textContent = text || (kind === "working" ? "Working" : "Understanding");
+  if (kind === "listening") clearTimeout(leaving);
+  if (kind === "idle") {
+    if (text) {
+      newTurn("");
+      reply("", text);
+      leaveLater(8000);
+    } else leaveLater(shell.classList.contains("open") ? 6000 : 700);
+  }
+}
+
+const bars = Array.from({ length: BARS }, () => make("i"));
+wave.append(...bars, make("span", "Listening"));
+const levels = new Array<number>(BARS).fill(0);
+listen<number>("level", (level) => {
+  levels.push(level);
+  levels.shift();
+  bars.forEach((bar, at) => (bar.style.transform = `scaleY(${(0.08 + (levels[at] ?? 0) * 0.92).toFixed(2)})`));
 });
+
+async function send(command: string, args: Record<string, unknown>): Promise<void> {
+  show({ kind: "working", text: "" });
+  try {
+    await invoke(command, args);
+  } catch (error) {
+    show({ kind: "idle", text: "" });
+    reply("", words(error));
+  }
+}
+
+function stop(): void {
+  if (phase === "listening") void invoke("stop_listening");
+  else void invoke("stop");
+}
+
+// ----- The line -----
+
+find("line").addEventListener("submit", (e) => {
+  e.preventDefault();
+  if (go.classList.contains("stop")) return stop();
+  const text = input.value.trim();
+  if (!text) return input.focus();
+  newTurn(text);
+  input.value = "";
+  void send("run", { text });
+});
+mic.addEventListener("click", async () => {
+  try {
+    await invoke("listen", { on: phase !== "listening" });
+  } catch (error) {
+    newTurn("");
+    reply("", words(error));
+  }
+});
+find("fold").addEventListener("click", () => {
+  open(false);
+  input.focus();
+});
+find("clear").addEventListener("click", async () => {
+  await invoke("forget").catch(() => undefined);
+  scroll.replaceChildren();
+  turn = null;
+  open(false);
+});
+window.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if (phase !== "idle") stop();
+  else if (shell.classList.contains("open")) open(false);
+  else void invoke("set_stage", { stage: "small" });
+});
+
+function showTarget(target: Target | null): void {
+  find("where").textContent = target ? (target.ok ? `Works in ${target.name}` : `Not in ${target.name}`) : "No window open";
+  find("chip").title = target
+    ? target.ok ? `Hukum works in this window: ${target.title}` : "Hukum never works in this window. You can still open apps."
+    : "You can still open apps.";
+  find("dot").className = target?.ok ? "dot" : "dot look";
+}
+
+async function refresh(): Promise<void> {
+  const state = await invoke<BarState>("bar_state");
+  showTarget(state.target);
+  input.placeholder = state.hears ? "Say “Hukum”, or write what to do" : "Tell Hukum what to do";
+  if (state.busy && phase === "idle") show({ kind: "working", text: "" });
+}
+
+listen("opened", () => {
+  void refresh();
+  input.focus();
+  input.select();
+});
+listen("changed", () => void refresh());
+listen<Target | null>("target", showTarget);
+listen("expand", () => {
+  large = !large;
+  if (large && scroll.children.length === 0) scroll.append(make("p", "Nothing here yet. Ask something, or say what to do.", "soft empty"));
+  showSize();
+  open(large);
+});
+listen<Phase>("phase", show);
+listen<string>("said", newTurn);
+listen<{ kind: string; text: string }>("status", ({ kind, text }) => {
+  sending.toggleAttribute("hidden", kind !== "sending");
+  if (kind === "sending") step.textContent = "Asking the cloud AI";
+  else if (text) step.textContent = text;
+});
+listen<Result>("result", ({ state, message, choices, level }) => {
+  const small = state === "Answer" && level === "Local AI";
+  reply(state, message, small ? "From the small AI on this PC. It can be wrong." : "");
+  showChoices(choices);
+  // A finished task needs no answer. Anything else stays until it is read.
+  if (state === "Done" || state === "Stopped") leaveLater(6000);
+  else if (state === "Answer") leaveLater(20000 + message.length * 40);
+  else clearTimeout(leaving);
+});
+float(() => [shell]);
+open(false);
 void refresh();

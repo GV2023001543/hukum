@@ -1,0 +1,120 @@
+/* The three windows that float above the desktop. Windows blurs what is
+   behind the glass. */
+html, body { background: transparent; overflow: hidden; }
+.glass {
+  position: absolute;
+  background: linear-gradient(180deg, rgb(40 42 80 / 0.66), rgb(18 20 44 / 0.78));
+  box-shadow: 0 0 9px rgb(150 150 255 / 0.42);
+}
+/* The edge: light comes from the left, as on the round sign. */
+.glass::after {
+  content: ""; position: absolute; inset: 0; border-radius: inherit; padding: 1.4px; pointer-events: none;
+  background: linear-gradient(100deg, #cbbcff, #8f95ff 40%, #86bdff 75%, #b6d8ff);
+  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+  opacity: 0.85;
+}
+.solid .glass { background: linear-gradient(180deg, #262846, #171930); }
+.round {
+  display: grid; place-items: center; flex: none; width: 40px; height: 40px; border-radius: 50%;
+  color: var(--soft); transition: background 0.12s, color 0.12s;
+}
+.round:hover:not(:disabled) { background: var(--raised); color: var(--ink); }
+
+/* ----- The name at the top ----- */
+#pill {
+  top: 14px; left: 50%; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 10px; height: 50px; padding: 0 8px; border-radius: 25px;
+}
+#pill .name { font: 600 1.15rem/1 "Segoe UI Variable Display", "Segoe UI", sans-serif; padding-right: 2px; }
+#pill .round { width: 30px; height: 30px; }
+#pill .tools { display: flex; padding-left: 8px; border-left: 1px solid var(--line); }
+#chevron svg { transition: transform 0.15s; }
+#chevron[aria-expanded="true"] svg { transform: rotate(180deg); }
+#mic-off { color: var(--amber); }
+.small #pill { padding: 0 8px; }
+.small #pill > :not(#orb) { display: none; }
+#menu {
+  top: 74px; left: 50%; transform: translateX(-50%); width: 316px; border-radius: 20px; padding: 14px 16px;
+  display: grid; gap: 12px;
+}
+#menu .line { display: flex; align-items: center; gap: 10px; }
+#menu .line p { margin: 0; flex: 1; }
+#menu .actions { display: flex; gap: 8px; padding-top: 12px; border-top: 1px solid var(--line); }
+.dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--mint); box-shadow: 0 0 6px var(--mint); }
+.dot.wait { background: var(--blue); box-shadow: 0 0 6px var(--blue); }
+.dot.look { background: var(--amber); box-shadow: 0 0 6px var(--amber); }
+.plain { height: 32px; padding: 0 14px; border-radius: 16px; background: var(--raised); white-space: nowrap; }
+.plain:hover:not(:disabled) { background: rgb(190 196 255 / 0.2); }
+
+/* ----- The bar at the bottom ----- */
+#shell { left: 24px; right: 24px; bottom: 20px; border-radius: 32px; }
+#line { display: flex; align-items: center; gap: 14px; height: 64px; padding: 0 12px 0 14px; }
+#chip {
+  display: flex; align-items: center; gap: 9px; flex: none; max-width: 250px; height: 38px; padding: 0 14px;
+  border-radius: 19px; background: var(--raised); color: var(--ink);
+}
+#chip svg { flex: none; color: var(--lavender); }
+#chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rule { flex: none; width: 1px; height: 26px; background: var(--line); }
+#field { position: relative; flex: 1; min-width: 0; height: 100%; }
+#field > * { position: absolute; inset: 0; margin: 0; }
+#text { width: 100%; border: 0; outline: 0; background: none; font-size: 1.2rem; user-select: text; }
+#text::placeholder { color: var(--soft); opacity: 1; }
+#wave { display: flex; align-items: center; gap: 3px; }
+#wave i { flex: none; width: 3px; height: 34px; border-radius: 2px; background: linear-gradient(var(--lavender), var(--blue)); transform: scaleY(0.08); transition: transform 0.06s linear; }
+#wave span { padding-left: 12px; color: var(--soft); white-space: nowrap; }
+#now { display: flex; align-items: center; gap: 10px; }
+#now svg { flex: none; color: var(--blue); }
+#now span {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 1.1rem;
+  background: linear-gradient(90deg, var(--soft) 35%, #fff 50%, var(--soft) 65%) 0 0 / 250% 100%;
+  background-clip: text; color: transparent; animation: sheen 1.6s linear infinite;
+}
+@keyframes sheen { from { background-position: 100% 0; } to { background-position: 0 0; } }
+#mic.on { color: #1a1c3c; background: var(--mint); }
+#go { width: 42px; height: 42px; color: #fff; background: linear-gradient(150deg, #a99cff, #5f74f7); }
+#go:hover:not(:disabled) { color: #fff; background: linear-gradient(150deg, #bcb1ff, #7387ff); }
+#go.stop { background: #e4526a; }
+#panel { display: grid; grid-template-rows: 0fr; transition: grid-template-rows 0.18s ease-out; }
+.open #panel { grid-template-rows: 1fr; }
+#inside { min-height: 0; overflow: hidden; }
+#scroll { max-height: 250px; overflow-y: auto; margin: 0 6px 0 0; padding: 18px 14px 4px 24px; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+.large #scroll { max-height: 470px; }
+#panel .top { position: absolute; right: 14px; top: 12px; display: flex; gap: 2px; z-index: 1; }
+#panel .round { width: 30px; height: 30px; }
+:not(.open) > #panel .top { visibility: hidden; }
+.turn { padding-bottom: 14px; padding-right: 84px; }
+.turn + .turn { padding-top: 14px; border-top: 1px solid var(--line); }
+.turn p { margin: 0 0 6px; overflow-wrap: anywhere; }
+.turn .you { color: var(--soft); }
+.turn .reply { font-size: 1.1rem; line-height: 1.5; user-select: text; }
+.turn .reply > :last-child { margin-bottom: 0; }
+.turn .state { font-weight: 600; margin-right: 6px; color: var(--amber); }
+.turn .state.bad { color: var(--red); }
+.turn .note { margin: 8px 0 0; color: var(--soft); font-size: 0.9rem; }
+.turn ul, .turn ol { margin: 0 0 8px; padding-left: 22px; }
+.turn code { font: 0.95em Consolas, monospace; background: var(--raised); border-radius: 4px; padding: 0 4px; }
+.code { position: relative; margin: 8px 0; border-radius: 12px; background: rgb(8 9 24 / 0.6); }
+.code pre { margin: 0; padding: 12px 14px; overflow-x: auto; scrollbar-width: thin; }
+.code code { background: none; padding: 0; }
+.code button { position: absolute; right: 8px; top: 8px; height: 26px; padding: 0 10px; font-size: 0.9rem; background: #33365f; }
+#list { list-style: none; margin: 0; padding: 0 14px 8px 14px; max-height: 260px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+#list button { display: grid; grid-template-columns: 28px 1fr auto; gap: 8px; width: 100%; padding: 7px 10px; border-radius: 10px; text-align: left; }
+#list button:hover:not(:disabled) { background: var(--raised); }
+#list b { font-variant-numeric: tabular-nums; color: var(--lavender); }
+#list .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ----- The question before something risky ----- */
+#card { left: 24px; right: 24px; bottom: 96px; padding: 22px 24px 18px; border-radius: 26px; }
+#card h1 { margin: 0 0 8px; font: 600 1rem/1.4 "Segoe UI Variable Text", "Segoe UI", sans-serif; color: var(--amber); }
+#card .scroll { max-height: 330px; overflow-y: auto; }
+#action { margin: 0 0 14px; font: 600 1.4rem/1.35 "Segoe UI Variable Display", "Segoe UI", sans-serif; overflow-wrap: anywhere; user-select: text; }
+#card dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 16px; margin: 0 0 6px; }
+#card dt { color: var(--soft); }
+#card dd { margin: 0; overflow-wrap: anywhere; }
+#card input { width: 100%; height: 40px; padding: 0 14px; border: 1px solid var(--line); border-radius: 12px; background: rgb(8 9 24 / 0.4); outline-offset: 0; }
+#card .foot { display: flex; align-items: center; gap: 10px; padding-top: 14px; }
+#card .foot span { flex: 1; }
+#card .foot button { height: 38px; padding: 0 20px; border-radius: 19px; background: var(--raised); }
+#card .foot button:hover:not(:disabled) { background: rgb(190 196 255 / 0.2); }
+#card .foot .main, #card .foot .main:hover:not(:disabled) { background: linear-gradient(150deg, #a99cff, #5f74f7); }

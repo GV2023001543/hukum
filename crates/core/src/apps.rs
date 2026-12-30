@@ -280,6 +280,11 @@ pub fn launch_settings(page: SettingsPage) -> Result<()> {
     launch(page.link().to_string())
 }
 
+/// Where the user allows apps to use the microphone.
+pub fn launch_microphone_settings() -> Result<()> {
+    launch("ms-settings:privacy-microphone".into())
+}
+
 pub fn folder_path(folder: Folder) -> Result<std::path::PathBuf> {
     let id = match folder {
         Folder::Downloads => &FOLDERID_Downloads,

@@ -1,0 +1,18 @@
+{
+  "identifier": "setup",
+  "description": "The first start: gets the two model files",
+  "windows": [
+    "setup"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "allow-models-state",
+    "allow-model-get",
+    "allow-model-cancel",
+    "allow-setup-seen",
+    "allow-settings",
+    "allow-set-wake",
+    "allow-set-speak",
+    "allow-open-mic-settings"
+  ]
+}

@@ -31,6 +31,37 @@ export function make(tag: string, text = "", className = ""): HTMLElement {
 export const words = (error: unknown): string =>
   typeof error === "string" ? error : "Something went wrong. Try again.";
 
+/** What Hukum is doing now. */
+export interface Phase { kind: "idle" | "listening" | "recognizing" | "working" | "speaking"; text: string }
+
+/**
+ * A floating window is larger than what it shows. This tells Windows where
+ * the glass is, so that clicks beside it reach the apps behind.
+ */
+export function float(parts: () => HTMLElement[]): void {
+  let last = "";
+  const measure = (): void => {
+    const shapes = parts()
+      .filter((part) => part.offsetParent !== null || part.getClientRects().length > 0)
+      .map((part) => {
+        const { x, y, width, height } = part.getBoundingClientRect();
+        return { x, y, width, height, corner: parseFloat(getComputedStyle(part).borderTopLeftRadius) || 0 };
+      });
+    const now = JSON.stringify([shapes, devicePixelRatio]);
+    if (now === last) return;
+    last = now;
+    void invoke("shape", { parts: shapes });
+  };
+  const watcher = new ResizeObserver(measure);
+  for (const part of parts()) watcher.observe(part);
+  listen("measure", () => {
+    last = "";
+    measure();
+  });
+  window.addEventListener("resize", measure);
+  void invoke<boolean>("has_glass").then((glass) => document.body.classList.toggle("solid", !glass));
+}
+
 // Release builds should not offer Reload or Back.
 window.addEventListener("contextmenu", (e) => {
   if (!(e.target instanceof HTMLInputElement)) e.preventDefault();

@@ -61,6 +61,19 @@ pub struct Choices {
     pub cloud_consent: bool,
     #[serde(default = "default_hotkey")]
     pub hotkey: String,
+    /// Listen for "Hukum" all the time.
+    #[serde(default = "yes")]
+    pub wake: bool,
+    /// Answer with a voice when the user asked with their voice.
+    #[serde(default = "yes")]
+    pub speak: bool,
+    /// The user saw the setup window and does not need it again.
+    #[serde(default)]
+    pub setup_seen: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn default_hotkey() -> String {
@@ -73,6 +86,9 @@ impl Default for Choices {
             private_mode: true,
             cloud_consent: false,
             hotkey: default_hotkey(),
+            wake: true,
+            speak: true,
+            setup_seen: false,
         }
     }
 }
@@ -231,6 +247,7 @@ mod tests {
             private_mode: false,
             cloud_consent: true,
             hotkey: "F9".into(),
+            ..Choices::default()
         };
         open.save(&path).unwrap();
         assert_eq!(Choices::load(&path), open);

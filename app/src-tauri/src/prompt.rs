@@ -7,20 +7,21 @@ use std::sync::{Arc, Mutex};
 
 use hukum_core::prompt::{Prompt, Question, Status};
 use hukum_core::types::plain;
-use hukum_core::window;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
+
+use crate::stage;
 
 #[derive(Clone, Serialize)]
 pub struct Shown {
     /// An answer must carry this number, so a late one cannot reach the
     /// next question.
-    id: u64,
-    kind: &'static str,
+    pub id: u64,
+    pub kind: &'static str,
     app: String,
     window: String,
     action: String,
-    why: String,
+    pub why: String,
 }
 
 enum Reply {
@@ -74,15 +75,12 @@ pub struct AppPrompt {
 
 impl AppPrompt {
     fn show(&self, shown: Shown, reply: Reply) {
+        crate::asked(&self.app, &shown);
         *self.waiting.open() = Some((shown, reply));
         if let Some(ask) = self.app.get_webview_window("ask") {
             let _ = ask.emit_to("ask", "question", ());
-            let _ = ask.center();
-            let _ = ask.show();
-            if let Ok(handle) = ask.hwnd() {
-                let _ = window::activate(handle.0 as isize);
-            }
-            let _ = ask.set_focus();
+            stage::place(&self.app);
+            stage::bring_front(&ask);
         }
     }
 }
@@ -144,8 +142,8 @@ impl Prompt for AppPrompt {
             ),
             Status::Step(what) => ("step", plain(what)),
         };
-        let _ = self.app.emit_to(
-            "bar",
+        stage::tell(
+            &self.app,
             "status",
             serde_json::json!({"kind": kind, "text": text}),
         );
@@ -153,10 +151,8 @@ impl Prompt for AppPrompt {
 
     fn close(&mut self, _expired: bool) {
         self.waiting.dismiss();
-        if let Some(ask) = self.app.get_webview_window("ask") {
-            let _ = ask.hide();
-            // Clear it, so the next question never shows old text.
-            let _ = ask.emit_to("ask", "question", ());
-        }
+        stage::show(&self.app, "ask", false);
+        // Clear it, so the next question never shows old text.
+        let _ = self.app.emit_to("ask", "question", ());
     }
 }

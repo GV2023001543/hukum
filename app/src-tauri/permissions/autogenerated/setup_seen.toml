@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-setup-seen"
+description = "Enables the setup_seen command without any pre-configured scope."
+commands.allow = ["setup_seen"]
+
+[[permission]]
+identifier = "deny-setup-seen"
+description = "Denies the setup_seen command without any pre-configured scope."
+commands.deny = ["setup_seen"]

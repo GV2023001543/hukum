@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Set up Hukum</title>
+    <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="page.css" />
+    <script type="module" src="setup.js"></script>
+  </head>
+  <body class="setup" data-window="setup" data-phase="idle">
+    <main>
+      <span class="orb" id="orb"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 1.500C9 6 2.500 9.300 2.500 14.400a4.600 4.600 0 0 0 8.200 2.900c-.2 2.200-1 3.800-2.700 5.200h8c-1.700-1.400-2.500-3-2.700-5.200a4.600 4.600 0 0 0 8.200-2.900C21.500 9.300 15 6 12 1.500z"/></svg></span>
+      <h1 id="title">Hukum needs two files, once</h1>
+      <p class="soft" id="about">They stay on this PC and come from huggingface.co. The download sends nothing about you.</p>
+      <div id="models"></div>
+      <div id="choices">
+        <label class="toggle">Listen for “Hukum” <input type="checkbox" id="wake" role="switch" /></label>
+        <p class="soft">The microphone stays on. Sound is only used on this PC and is never saved.</p>
+        <label class="toggle">Answer with a voice when you speak <input type="checkbox" id="speak" role="switch" /></label>
+      </div>
+      <div class="foot">
+        <p class="soft" id="hint"></p>
+        <button id="later">Later</button>
+        <button class="main" id="get">Download</button>
+      </div>
+    </main>
+  </body>
+</html>

@@ -1735,3 +1735,11 @@ fn requests() {
         );
     }
 }
+
+/// Say with HUKUM_LOCKED=1 that the PC is locked now.
+#[test]
+#[ignore = "looks at the real lock screen"]
+fn a_locked_pc_is_noticed() {
+    let wanted = std::env::var_os("HUKUM_LOCKED").is_some();
+    assert_eq!(hukum_core::window::is_locked(), wanted);
+}

@@ -1,6 +1,15 @@
 {
   "identifier": "ask",
   "description": "The approval window. It can only pass on an answer",
-  "windows": ["ask"],
-  "permissions": ["core:event:allow-listen", "allow-question", "allow-answer", "allow-answer-text"]
+  "windows": [
+    "ask"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "allow-shape",
+    "allow-has-glass",
+    "allow-question",
+    "allow-answer",
+    "allow-answer-text"
+  ]
 }

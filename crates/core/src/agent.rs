@@ -549,11 +549,11 @@ impl Agent {
         let how = self.screen.click(control, target)?;
         if let Clicked::NeedsMouse(x, y) = how {
             self.confirm_target(target)?;
-            if !window::is_at_point(target.id, x, y) {
+            let Some(_way) = window::way_to(target.id, x, y) else {
                 return Err(Error::failed(format!(
                     "another window covers \"{name}\". Move it away and try again."
                 )));
-            }
+            };
             input::click_at(x, y)?;
         }
         self.mark_sent()?;
@@ -822,11 +822,11 @@ impl Agent {
             Scrolled::NeedsWheel => {
                 let (x, y) = window::bounds(target.id).center();
                 self.confirm_target(target)?;
-                if !window::is_at_point(target.id, x, y) {
+                let Some(_way) = window::way_to(target.id, x, y) else {
                     return Err(Error::failed(
                         "another window covers the middle of this one.",
                     ));
-                }
+                };
                 input::wheel_at(x, y, direction)?;
             }
         }

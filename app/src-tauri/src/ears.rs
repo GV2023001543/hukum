@@ -1,0 +1,395 @@
+//! Listening. One thread has the microphone and finds "Hukum" and the end of
+//! a request. A second one turns the sound into text, so that no sound is
+//! lost meanwhile. Nobody has to press anything.
+
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use hukum_core::types::Error;
+use hukum_core::voice::chime::{self, Chime};
+use hukum_core::voice::{self, Ear, Event, Listener, Mic, Mouth};
+use hukum_core::{intent, log, models, window};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::{Hukum, Reply, lock, said, stage};
+
+/// Before trying a microphone again that did not work.
+const PAUSE: Duration = Duration::from_secs(3);
+/// The picture of the voice does not need more.
+const FRAME: Duration = Duration::from_millis(50);
+
+pub enum Order {
+    /// Listen for the name.
+    ByName(bool),
+    /// The microphone button: listen now, without the name.
+    Listen,
+    /// The button again: that was all.
+    Finish,
+    Forget,
+    /// The text says whether this request began with the name.
+    Named(u64, bool),
+}
+
+/// Sound to recognize.
+struct Sound {
+    /// The same number for all pieces of one request.
+    request: u64,
+    sound: Vec<f32>,
+    named: bool,
+    /// Not a last piece: only get the text ready.
+    early: bool,
+}
+
+pub struct Ears {
+    orders: Sender<Order>,
+    inbox: Mutex<Option<Receiver<Order>>>,
+    /// Requests before this one were cancelled.
+    valid_from: Arc<AtomicU64>,
+    /// Counts how often the user really called Hukum.
+    heard: Arc<AtomicU64>,
+}
+
+impl Ears {
+    /// Orders wait until `start`.
+    pub fn new() -> Self {
+        let (orders, inbox) = mpsc::channel();
+        Self {
+            orders,
+            inbox: Mutex::new(Some(inbox)),
+            valid_from: Arc::default(),
+            heard: Arc::default(),
+        }
+    }
+
+    pub fn start(&self, app: &AppHandle, mouth: Arc<Mouth>, by_name: bool) {
+        let Some(inbox) = lock(&self.inbox).take() else {
+            return;
+        };
+        let (sounds, sounds_in) = mpsc::channel();
+        let valid = Arc::clone(&self.valid_from);
+        let (for_text, for_mic) = (app.clone(), app.clone());
+        let orders = self.orders.clone();
+        let _ = std::thread::Builder::new()
+            .name("hukum-text".into())
+            .spawn(move || recognize(&for_text, &sounds_in, &valid, &orders));
+        let valid = Arc::clone(&self.valid_from);
+        let heard = Arc::clone(&self.heard);
+        let _ = std::thread::Builder::new()
+            .name("hukum-ears".into())
+            .spawn(move || {
+                let mut service = Service {
+                    app: for_mic,
+                    mouth,
+                    sounds,
+                    valid,
+                    heard,
+                    request: 0,
+                    named: false,
+                    by_name,
+                    shown: Instant::now(),
+                    cue: false,
+                    sure: false,
+                };
+                service.run(&inbox);
+            });
+    }
+
+    /// Changes with every new request.
+    pub fn request(&self) -> u64 {
+        self.heard.load(SeqCst)
+    }
+
+    pub fn order(&self, order: Order) {
+        if matches!(order, Order::Forget) {
+            self.valid_from.fetch_add(1, SeqCst);
+        }
+        let _ = self.orders.send(order);
+    }
+}
+
+struct Service {
+    app: AppHandle,
+    mouth: Arc<Mouth>,
+    sounds: Sender<Sound>,
+    valid: Arc<AtomicU64>,
+    heard: Arc<AtomicU64>,
+    request: u64,
+    named: bool,
+    by_name: bool,
+    shown: Instant,
+    /// The tone "go on, I am listening" was not played yet.
+    cue: bool,
+    /// It was really the name, so the user may see that Hukum listens.
+    sure: bool,
+}
+
+impl Service {
+    fn run(&mut self, orders: &Receiver<Order>) {
+        let mut listener = match Listener::new(&voice::folder()) {
+            Ok(listener) => listener,
+            Err(error) => {
+                log::voice("voice files missing");
+                self.problem(&said(error));
+                return;
+            }
+        };
+        listener.set_by_name(self.by_name && models::SPEECH.is_ready());
+        let mut mic: Option<Mic> = None;
+        let mut try_after = Instant::now();
+        loop {
+            let needed = listener.is_hearing() || (self.by_name && models::SPEECH.is_ready());
+            // Off means off: Windows shows that no app uses the microphone.
+            if !needed {
+                mic = None;
+                self.problem("");
+                match orders.recv() {
+                    Ok(order) => self.obey(order, &mut listener),
+                    Err(_) => return,
+                }
+                continue;
+            }
+            loop {
+                match orders.try_recv() {
+                    Ok(order) => self.obey(order, &mut listener),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            }
+            let Some(open) = &mut mic else {
+                if Instant::now() < try_after {
+                    std::thread::sleep(FRAME);
+                    continue;
+                }
+                match Mic::open() {
+                    Ok(new) => {
+                        log::voice("microphone on");
+                        self.problem("");
+                        mic = Some(new);
+                    }
+                    Err(error) => {
+                        try_after = Instant::now() + PAUSE;
+                        let why = said(error);
+                        self.problem(&why);
+                        if listener.is_hearing() {
+                            let _ = listener.finish(false);
+                            crate::calm(&self.app, &why);
+                        }
+                    }
+                }
+                continue;
+            };
+            let Ok(sound) = open.read() else {
+                log::voice("microphone lost");
+                mic = None;
+                continue;
+            };
+            listener.set_talking(self.mouth.is_talking());
+            for event in listener.feed(&sound) {
+                self.react(event);
+            }
+            if self.sure && listener.is_hearing() {
+                if self.cue && listener.waits_for_request() {
+                    self.cue = false;
+                    chime::play(Chime::Awake);
+                }
+                if self.shown.elapsed() >= FRAME {
+                    self.shown = Instant::now();
+                    stage::tell(&self.app, "level", listener.level);
+                }
+            }
+        }
+    }
+
+    fn problem(&self, why: &str) {
+        let hukum = self.app.state::<Hukum>();
+        let mut problem = lock(&hukum.mic_problem);
+        if *problem != why {
+            *problem = why.into();
+            stage::tell(&self.app, "changed", ());
+        }
+    }
+
+    fn obey(&mut self, order: Order, listener: &mut Listener) {
+        match order {
+            Order::ByName(on) => {
+                self.by_name = on;
+                listener.set_by_name(on && models::SPEECH.is_ready());
+            }
+            Order::Listen => {
+                self.mouth.stop();
+                self.request = self.valid.fetch_add(1, SeqCst) + 1;
+                self.named = false;
+                self.cue = false;
+                self.sure = true;
+                self.heard.fetch_add(1, SeqCst);
+                listener.start();
+                crate::phase(&self.app, "listening", "");
+            }
+            Order::Finish => {
+                if let Some(event) = listener.finish(true) {
+                    self.react(event);
+                }
+            }
+            Order::Named(request, yes) => {
+                if request != self.request || !listener.is_hearing() {
+                    return;
+                }
+                if yes && !window::is_locked() {
+                    self.be_sure();
+                } else {
+                    // Somebody said something similar, or the PC is locked.
+                    let _ = listener.finish(false);
+                    if self.sure {
+                        crate::calm(&self.app, "");
+                    }
+                }
+            }
+            Order::Forget => {
+                if listener.finish(false).is_some() {
+                    crate::calm(&self.app, "");
+                }
+            }
+        }
+    }
+
+    fn be_sure(&mut self) {
+        if !self.sure {
+            self.sure = true;
+            self.heard.fetch_add(1, SeqCst);
+            log::voice("name heard");
+            self.mouth.stop();
+            stage::appear(&self.app);
+            crate::phase(&self.app, "listening", "");
+        }
+    }
+
+    fn react(&mut self, event: Event) {
+        let (sound, early) = match event {
+            Event::Woke => {
+                self.request = self.valid.fetch_add(1, SeqCst) + 1;
+                self.named = true;
+                self.cue = true;
+                self.sure = false;
+                return;
+            }
+            Event::Sure if window::is_locked() => return,
+            Event::Sure => return self.be_sure(),
+            Event::Quiet => {
+                if self.sure {
+                    crate::calm(&self.app, "");
+                }
+                return;
+            }
+            Event::Maybe(sound) => (sound, true),
+            Event::Heard(sound) => {
+                if self.sure {
+                    crate::phase(&self.app, "recognizing", "");
+                }
+                (sound, false)
+            }
+        };
+        let _ = self.sounds.send(Sound {
+            request: self.request,
+            sound,
+            named: self.named,
+            early,
+        });
+    }
+}
+
+fn recognize(app: &AppHandle, sounds: &Receiver<Sound>, valid: &AtomicU64, orders: &Sender<Order>) {
+    // Loading takes a moment. Do it before the first request.
+    let mut ear = models::SPEECH.is_ready().then(|| Ear::new().ok()).flatten();
+    // The text of an early piece, and how long that piece was.
+    let mut ready: Option<(u64, usize, String)> = None;
+    while let Ok(next) = sounds.recv() {
+        if next.request < valid.load(SeqCst) {
+            continue;
+        }
+        let length = next.sound.len();
+        // Only silence was added since then.
+        let same = |ready: &(u64, usize, String)| {
+            ready.0 == next.request
+                && length.saturating_sub(ready.1) < voice::RATE as usize * 7 / 10
+        };
+        let text = match ready.take_if(|ready| same(ready)) {
+            Some((_, _, text)) if !next.early => Ok(text),
+            _ => {
+                if ear.is_none() {
+                    ear = Ear::new().ok();
+                }
+                match &ear {
+                    Some(ear) => ear.recognize(&next.sound),
+                    None => Err(Error::failed(
+                        "voice needs the speech model. Get it in Settings.",
+                    )),
+                }
+            }
+        };
+        if next.request < valid.load(SeqCst) {
+            continue;
+        }
+        match text {
+            Ok(text) if next.early => {
+                if next.named {
+                    let yes = intent::after_heard_name(&text).is_some();
+                    let _ = orders.send(Order::Named(next.request, yes));
+                }
+                ready = Some((next.request, length, text));
+            }
+            Ok(text) => crate::heard(app, &text, next.named),
+            Err(_) if next.early || next.named => {
+                if !next.early {
+                    crate::calm(app, "");
+                }
+            }
+            Err(error) => crate::calm(app, &said(error)),
+        }
+    }
+}
+
+// ----- What the pages ask for -----
+
+/// The microphone button.
+#[tauri::command]
+pub fn listen(hukum: State<Hukum>, on: bool) -> Reply<()> {
+    if on && !models::SPEECH.is_ready() {
+        return Err("Voice needs a download first. Open Settings and look for Voice.".into());
+    }
+    hukum
+        .ears
+        .order(if on { Order::Listen } else { Order::Finish });
+    Ok(())
+}
+
+/// Escape while Hukum listens.
+#[tauri::command]
+pub fn stop_listening(hukum: State<Hukum>) {
+    hukum.ears.order(Order::Forget);
+    hukum.mouth.stop();
+}
+
+#[tauri::command]
+pub fn set_wake(app: AppHandle, hukum: State<Hukum>, on: bool) -> Reply<()> {
+    hukum.change(|choices| choices.wake = on).map_err(said)?;
+    hukum.ears.order(Order::ByName(on));
+    stage::tell(&app, "changed", ());
+    let _ = app.emit_to("settings", "changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_speak(hukum: State<Hukum>, on: bool) -> Reply<()> {
+    if !on {
+        hukum.mouth.stop();
+    }
+    hukum.change(|choices| choices.speak = on).map_err(said)
+}
+
+/// Windows Settings, Privacy, Microphone.
+#[tauri::command]
+pub fn open_mic_settings() -> Reply<()> {
+    hukum_core::apps::launch_microphone_settings().map_err(said)
+}

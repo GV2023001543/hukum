@@ -1,7 +1,9 @@
 {
   "identifier": "settings",
   "description": "Settings and history",
-  "windows": ["settings"],
+  "windows": [
+    "settings"
+  ],
   "permissions": [
     "core:event:allow-listen",
     "allow-settings",
@@ -12,12 +14,16 @@
     "allow-local-status",
     "allow-set-private",
     "allow-give-consent",
+    "allow-set-wake",
+    "allow-set-speak",
+    "allow-open-mic-settings",
     "allow-history",
     "allow-history-delete",
     "allow-history-clear",
-    "allow-voice-ready",
-    "allow-voice-download",
-    "allow-voice-delete",
-    "allow-voice-finish"
+    "allow-models-state",
+    "allow-model-get",
+    "allow-model-cancel",
+    "allow-model-repair",
+    "allow-model-delete"
   ]
 }

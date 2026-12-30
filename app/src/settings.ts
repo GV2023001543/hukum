@@ -1,6 +1,10 @@
 import { find, invoke, listen, make, words } from "./common.js";
+import { showModels } from "./models.js";
 
-interface Settings { hotkey: string; private: boolean; has_key: boolean; note: string }
+interface Settings {
+  hotkey: string; private: boolean; wake: boolean; speak: boolean; has_key: boolean; mic_problem: string; note: string;
+}
+interface Local { text: string; ready: boolean; memory: number; on_graphics_card: boolean; restarts: number }
 interface Row { id: number; time: number; level: string; actions: string; count: number; result: string }
 
 const privateBox = find<HTMLInputElement>("private");
@@ -26,7 +30,7 @@ async function attempt(place: string, waiting: string, done: string, job: () => 
 async function refresh(): Promise<void> {
   const now = await invoke<Settings>("settings");
   hotkey.value = now.hotkey;
-  privateBox.checked = now.private;
+  showSwitches(now);
   showKey(now.has_key);
   if (now.note === "consent") void askConsent();
   else if (now.note) {
@@ -34,6 +38,14 @@ async function refresh(): Promise<void> {
     find("notice").hidden = false;
   }
   await showHistory();
+}
+
+function showSwitches(now: Settings): void {
+  privateBox.checked = now.private;
+  find<HTMLInputElement>("wake").checked = now.wake;
+  find<HTMLInputElement>("speak").checked = now.speak;
+  find("mic-line").hidden = !now.mic_problem;
+  find("mic-why").textContent = now.mic_problem;
 }
 
 function showKey(saved: boolean): void {
@@ -82,7 +94,7 @@ find("consent-no").addEventListener("click", () => {
   find("consent").hidden = true;
   privateBox.focus();
 });
-listen<boolean>("private", (on) => (privateBox.checked = on));
+listen("changed", () => void invoke<Settings>("settings").then(showSwitches));
 
 // ----- Key -----
 find("key-form").addEventListener("submit", (e) => {
@@ -100,30 +112,28 @@ find("key-delete").addEventListener("click", () =>
   void attempt("key-result", "", "Deleted.", () => invoke("delete_key")).then((ok) => { if (ok) showKey(false); }),
 );
 
-// ----- Local AI -----
-const checkLocal = (): void =>
-  void attempt("local-result", "Checking", "Ready.", () => invoke("local_status"));
-find("local-check").addEventListener("click", checkLocal);
-
-// ----- Voice -----
-async function showVoice(): Promise<void> {
-  const ready = await invoke<boolean>("voice_ready");
-  find("voice-get").hidden = ready;
-  find("voice-delete").hidden = !ready;
-  find("voice-cancel").hidden = true;
+// ----- Voice and the local AI -----
+for (const name of ["wake", "speak"] as const) {
+  const box = find<HTMLInputElement>(name);
+  box.addEventListener("change", () => {
+    const on = box.checked;
+    void attempt("voice-result", "", "", () => invoke(`set_${name}`, { on })).then((ok) => {
+      if (!ok) box.checked = !on;
+    });
+  });
 }
-find("voice-get").addEventListener("click", () => {
-  find("voice-get").hidden = true;
-  find("voice-cancel").hidden = false;
-  void attempt("voice-result", "Downloading", "Voice is ready. Use the microphone button in the command bar.", () =>
-    invoke("voice_download"),
-  ).then(showVoice);
-});
-find("voice-cancel").addEventListener("click", () => void invoke("voice_finish"));
-find("voice-delete").addEventListener("click", () =>
-  void attempt("voice-result", "", "Deleted.", () => invoke("voice_delete")).then(showVoice),
-);
-listen<number>("download", (percent) => (find("voice-result").textContent = `Downloading, ${percent}%`));
+find("mic-fix").addEventListener("click", () => void invoke("open_mic_settings"));
+showModels("models", true, () => undefined);
+async function showLocal(): Promise<void> {
+  if (document.hidden) return;
+  const local = await invoke<Local>("local_status");
+  const place = local.on_graphics_card ? "the graphics card" : "the processor";
+  const crashes = local.restarts > 0 ? ` It was started again ${local.restarts} times after a crash.` : "";
+  find("local-result").textContent = local.ready
+    ? `${local.text} It runs on ${place} and uses ${local.memory} MB of memory.${crashes}`
+    : local.text;
+}
+setInterval(() => void showLocal(), 2000);
 
 // ----- History -----
 async function showHistory(): Promise<void> {
@@ -134,7 +144,7 @@ async function showHistory(): Promise<void> {
     find("rows").replaceChildren(...rows.map(line));
   });
   if (find("history").hidden && !find("history-result").textContent)
-    find("history-result").textContent = "No tasks yet. Press the hotkey and type one, such as: open notepad";
+    find("history-result").textContent = "No tasks yet. Say “Hukum, open Notepad”, for example.";
 }
 function line(row: Row): HTMLElement {
   const time = new Date(row.time * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
@@ -155,10 +165,6 @@ find("history-clear").addEventListener("click", () => {
   void attempt("history-result", "", "", () => invoke("history_clear")).then((ok) => (ok ? showHistory() : undefined));
 });
 
-listen("opened", () => {
-  void refresh();
-  checkLocal();
-});
+listen("opened", () => void refresh());
 void refresh();
-void showVoice();
-checkLocal();
+void showLocal();

@@ -1,30 +1,44 @@
 //! Finding, describing and changing top-level windows.
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetWindowRgn, HRGN,
+    MONITOR_DEFAULTTONEAREST, MonitorFromWindow, RGN_DIFF, RGN_OR, SetWindowRgn,
+};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Console::GetConsoleWindow;
+use windows::Win32::System::RemoteDesktop::{
+    WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTSFreeMemory, WTSINFOEXW,
+    WTSQuerySessionInformationW, WTSSessionInfoEx,
+};
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, GetUserObjectInformationW,
+    OpenInputDesktop, UOI_NAME,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
 };
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GA_ROOT, GA_ROOTOWNER, GW_OWNER, GetAncestor, GetClassNameW, GetForegroundWindow,
-    GetWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_TOP, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SetForegroundWindow, SetWindowPos, ShowWindowAsync, WM_CLOSE, WindowFromPoint,
+    EVENT_SYSTEM_FOREGROUND, EnumWindows, GA_ROOT, GA_ROOTOWNER, GW_OWNER, GetAncestor,
+    GetClassNameW, GetForegroundWindow, GetWindow, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, HWND_TOP, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, PostMessageW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_ASYNCWINDOWPOS,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
+    SetWindowPos, ShowWindow, ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WM_CLOSE, WindowFromPoint,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -257,6 +271,202 @@ pub fn is_at_point(target: WindowId, x: i32, y: i32) -> bool {
     at_point(x, y).is_some_and(|found| belongs_to(found, target))
 }
 
+/// Is the PC locked, or does Windows show a secure screen? Then nobody may
+/// be there, and a voice must not be obeyed. A sleeping screen has no front
+/// window either and counts as locked.
+pub fn is_locked() -> bool {
+    if says_locked() || !has_normal_desktop() {
+        return true;
+    }
+    // While windows change there is none in front for a moment.
+    for _ in 0..12 {
+        if let Some(front) = foreground() {
+            // The lock screen is an app too, and Windows calls this unlocked.
+            return exe_path(front).is_some_and(|path| {
+                let path = path.to_lowercase();
+                path.ends_with("\\lockapp.exe") || path.ends_with("\\logonui.exe")
+            });
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    true
+}
+
+fn says_locked() -> bool {
+    let mut data = PWSTR::null();
+    let mut size = 0;
+    unsafe {
+        let asked = WTSQuerySessionInformationW(
+            None,
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut data,
+            &mut size,
+        );
+        if asked.is_err() || data.is_null() {
+            return true;
+        }
+        let locked = size as usize >= size_of::<WTSINFOEXW>() && {
+            let info = &*data.0.cast::<WTSINFOEXW>();
+            info.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK as i32
+        };
+        WTSFreeMemory(data.0.cast());
+        locked
+    }
+}
+
+/// The lock screen and administrator questions have a desktop of their own.
+fn has_normal_desktop() -> bool {
+    unsafe {
+        let Ok(desktop) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS)
+        else {
+            return false;
+        };
+        let mut name = [0_u16; 64];
+        let read = GetUserObjectInformationW(
+            HANDLE(desktop.0),
+            UOI_NAME,
+            Some(name.as_mut_ptr().cast()),
+            size_of_val(&name) as u32,
+            None,
+        );
+        let _ = CloseDesktop(desktop);
+        read.is_ok() && String::from_utf16_lossy(&name).starts_with("Default\0")
+    }
+}
+
+static ON_FRONT: OnceLock<fn(WindowId)> = OnceLock::new();
+
+unsafe extern "system" fn front_changed(
+    _: HWINEVENTHOOK,
+    _: u32,
+    window: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    if let Some(callback) = ON_FRONT.get() {
+        callback(window.0 as WindowId);
+    }
+}
+
+/// Tell `callback` whenever another window comes to the front. Call it once,
+/// on a thread that handles window messages.
+pub fn watch_front(callback: fn(WindowId)) {
+    if ON_FRONT.set(callback).is_ok() {
+        unsafe {
+            let _ = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(front_changed),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            );
+        }
+    }
+}
+
+/// "report.txt - Notepad" is "Notepad" for the user.
+pub fn app_name(title: &str) -> &str {
+    let parts = title.rsplit([' ', '\u{a0}']).scan(0, |at, word| {
+        *at += word.len() + 1;
+        Some((word, *at))
+    });
+    for (word, end) in parts {
+        if matches!(word, "-" | "\u{2013}" | "\u{2014}") {
+            let start = title.len() + 1 - end + word.len();
+            let name = title.get(start..).unwrap_or(title).trim();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
+    title.trim()
+}
+
+/// The free way for the mouse to a window. It closes when dropped.
+#[must_use]
+pub struct Way(Option<(WindowId, HRGN)>);
+
+/// The way to this point of `target`, if nothing covers it. Hukum's own bar
+/// may be on top. It gets a small hole there for a moment.
+pub fn way_to(target: WindowId, x: i32, y: i32) -> Option<Way> {
+    if is_at_point(target, x, y) {
+        return Some(Way(None));
+    }
+    let ours = at_point(x, y).filter(|&id| is_ours(id))?;
+    let root = unsafe { GetAncestor(hwnd(ours), GA_ROOT) };
+    let place = bounds(root.0 as WindowId);
+    let (x_in, y_in) = (x - place.left, y - place.top);
+    let way = unsafe {
+        let (width, height) = (place.right - place.left, place.bottom - place.top);
+        let old = CreateRectRgn(0, 0, width, height);
+        let _ = GetWindowRgn(root, old);
+        let new = CreateRectRgn(0, 0, 0, 0);
+        let hole = CreateRectRgn(x_in - 4, y_in - 4, x_in + 5, y_in + 5);
+        CombineRgn(Some(new), Some(old), Some(hole), RGN_DIFF);
+        let _ = DeleteObject(hole.into());
+        // Windows owns the new shape now.
+        SetWindowRgn(root, Some(new), true);
+        Way(Some((root.0 as WindowId, old)))
+    };
+    is_at_point(target, x, y).then_some(way)
+}
+
+impl Drop for Way {
+    fn drop(&mut self) {
+        if let Some((id, shape)) = self.0.take() {
+            unsafe { SetWindowRgn(hwnd(id), Some(shape), true) };
+        }
+    }
+}
+
+/// A part of a window with round corners, in pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shape {
+    pub place: Bounds,
+    pub corner: i32,
+}
+
+/// Only these parts of Hukum's own window exist. Everywhere else the mouse
+/// reaches the windows behind it.
+pub fn set_shapes(id: WindowId, shapes: &[Shape]) {
+    unsafe {
+        let all = CreateRectRgn(0, 0, 0, 0);
+        for Shape { place, corner } in shapes {
+            let part = CreateRoundRectRgn(
+                place.left,
+                place.top,
+                place.right + 1,
+                place.bottom + 1,
+                corner * 2,
+                corner * 2,
+            );
+            CombineRgn(Some(all), Some(all), Some(part), RGN_OR);
+            let _ = DeleteObject(part.into());
+        }
+        SetWindowRgn(hwnd(id), Some(all), true);
+    }
+}
+
+/// Show Hukum's own window above the others. The user's window keeps the
+/// keyboard.
+pub fn show_quietly(id: WindowId) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+    let _ = unsafe { SetWindowPos(hwnd(id), Some(HWND_TOPMOST), 0, 0, 0, 0, flags) };
+}
+
+pub fn hide(id: WindowId) {
+    let _ = unsafe { ShowWindow(hwnd(id), SW_HIDE) };
+}
+
+pub fn is_visible(id: WindowId) -> bool {
+    unsafe { IsWindowVisible(hwnd(id)) }.as_bool()
+}
+
 /// The terminal window this program runs in, if it has a visible one.
 pub fn terminal() -> Option<WindowId> {
     let console = unsafe { GetConsoleWindow() };
@@ -357,5 +567,27 @@ pub fn request(id: WindowId, change: WindowChange) -> Result<()> {
         Err(Error::failed(
             "Windows did not accept the request. Try it yourself.",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::app_name;
+
+    #[test]
+    fn the_app_is_the_last_part_of_a_title() {
+        for (title, name) in [
+            ("report.txt - Notepad", "Notepad"),
+            (
+                "main.rs - my-app - Visual Studio Code",
+                "Visual Studio Code",
+            ),
+            ("Settings", "Settings"),
+            ("a \u{2013} b \u{2014} Mozilla Firefox", "Mozilla Firefox"),
+            ("well-known", "well-known"),
+            ("x - ", "x -"),
+        ] {
+            assert_eq!(app_name(title), name, "{title}");
+        }
     }
 }

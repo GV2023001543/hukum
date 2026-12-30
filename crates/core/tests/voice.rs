@@ -110,6 +110,7 @@ fn name(sound: usize) -> String {
 #[derive(Default)]
 struct Run {
     woke: bool,
+    sure: bool,
     /// Seconds after the end of the speech.
     heard_after: f32,
     request: Option<Vec<f32>>,
@@ -122,6 +123,7 @@ fn run(listener: &mut Listener, sound: &[f32], speech_end: usize) -> Run {
         for event in listener.feed(piece) {
             match event {
                 Event::Woke => run.woke = true,
+                Event::Sure => run.sure = true,
                 Event::Heard(request) => {
                     let now = (at + 1) * 480;
                     run.heard_after = (now as f32 - speech_end as f32) / RATE as f32;
@@ -164,7 +166,7 @@ fn hukum_and_a_request() {
     let ear = Ear::new().unwrap();
     let mut listener = listener();
     let mut hiss = Hiss(7, [0.0; 3]);
-    let (mut woke, mut named, mut right) = (0, 0, 0);
+    let (mut woke, mut sure, mut named, mut right) = (0, 0, 0, 0);
     let (mut ends, mut times) = (Vec::new(), Vec::new());
     for (at, (file, speech)) in sounds.iter().enumerate() {
         // From a quiet room to a noisy one, and from loud to far away.
@@ -177,6 +179,7 @@ fn hukum_and_a_request() {
         sound.extend(hiss.room(2.0, noise));
         let result = run(&mut listener, &sound, speech_end);
         woke += usize::from(result.woke);
+        sure += usize::from(result.sure);
         let wanted = requests[file[5..].trim().parse::<usize>().unwrap()];
         let Some(request) = result.request else {
             println!(
@@ -205,7 +208,7 @@ fn hukum_and_a_request() {
     ends.sort_by(f32::total_cmp);
     times.sort_unstable();
     println!(
-        "  {} requests: woke {woke}, name in the text {named}, all words right {right}\n  \
+        "  {} requests: woke {woke} (sure at once {sure}), name in the text {named}, all words right {right}\n  \
          end noticed {:.2} s after the last word (slowest {:.2}), text after {} ms (slowest {})",
         sounds.len(),
         ends[ends.len() / 2],
@@ -253,7 +256,7 @@ fn other_talk_does_not_wake_it() {
     let ear = Ear::new().unwrap();
     let mut listener = listener();
     let mut hiss = Hiss(11, [0.0; 3]);
-    let (mut looked, mut acted, mut seconds) = (0, 0, 0.0);
+    let (mut looked, mut sure, mut acted, mut seconds) = (0, 0, 0, 0.0);
     for (file, speech) in &sounds {
         let mut sound = hiss.room(0.8, 0.002);
         sound.extend(speech);
@@ -262,6 +265,7 @@ fn other_talk_does_not_wake_it() {
         seconds += sound.len() as f32 / RATE as f32;
         let result = run(&mut listener, &sound, speech_end);
         looked += usize::from(result.woke);
+        sure += usize::from(result.sure);
         if let Some(request) = result.request.or_else(|| match listener.finish(true) {
             Some(Event::Heard(request)) => Some(request),
             _ => None,
@@ -276,8 +280,8 @@ fn other_talk_does_not_wake_it() {
         }
     }
     println!(
-        "  {} sentences, {seconds:.0} s of speech: {looked} sounded like the name, {acted} got \
-         through",
+        "  {} sentences, {seconds:.0} s of speech: {looked} sounded like the name ({sure} very \
+         much), {acted} got through",
         sounds.len()
     );
     assert!(acted <= 1);
@@ -395,19 +399,21 @@ fn ordinary_talk_is_left_alone() {
     let sounds = speak("ordinary", &texts);
     let mut listener = listener();
     let mut hiss = Hiss(13, [0.0; 3]);
-    let (mut woke, mut seconds) = (0, 0.0);
+    let (mut woke, mut sure, mut seconds) = (0, 0, 0.0);
     for (file, speech) in &sounds {
         let mut sound = hiss.room(0.8, 0.004);
         sound.extend(hiss.over(speech, 0.7, 0.004));
         sound.extend(hiss.room(0.8, 0.004));
         seconds += sound.len() as f32 / RATE as f32;
-        if run(&mut listener, &sound, 0).woke {
+        let result = run(&mut listener, &sound, 0);
+        sure += usize::from(result.sure);
+        if result.woke {
             woke += 1;
             println!("  sounded like the name: {file}");
         }
         let _ = listener.finish(false);
     }
-    println!("  {seconds:.0} s of ordinary talk: {woke} sounded like the name");
+    println!("  {seconds:.0} s of ordinary talk: {woke} sounded like the name ({sure} very much)");
     assert!(woke <= 2);
 }
 
