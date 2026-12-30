@@ -460,6 +460,14 @@ impl Worker {
         };
         if matches!(now.kind.as_str(), "Edit" | "Document") {
             element.set_focus().map_err(failed)?;
+            if now.framework == "Chrome" && self.outside_web_page(&element) {
+                // A real click on the address bar selects the old address.
+                // Without this, new text would be added to it.
+                let _ = element
+                    .get_pattern::<UITextPattern>()
+                    .and_then(|p| p.get_document_range())
+                    .and_then(|range| range.select());
+            }
             return Ok(Clicked::Focused);
         }
         let expands_first = matches!(now.kind.as_str(), "MenuItem" | "ComboBox");
@@ -509,6 +517,27 @@ impl Worker {
         }
         .map_err(failed)?;
         Ok(Clicked::Sent(ability))
+    }
+
+    /// True for the browser's own controls, such as the address bar.
+    fn outside_web_page(&self, element: &UIElement) -> bool {
+        let Ok(walker) = self.automation.get_control_view_walker() else {
+            return false;
+        };
+        let mut current = element.clone();
+        for _ in 0..40 {
+            let Ok(parent) = walker.get_parent(&current) else {
+                return true;
+            };
+            if parent
+                .get_control_type()
+                .is_ok_and(|kind| kind == uiautomation::types::ControlType::Document)
+            {
+                return false;
+            }
+            current = parent;
+        }
+        false
     }
 
     /// The focused element, but only if it is inside the target window.

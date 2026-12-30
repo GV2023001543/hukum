@@ -616,6 +616,17 @@ fn chrome() {
     // The address bar changes its size while text goes in.
     live.done("click Address and search bar");
     live.done("type wikipedia.org");
+    // The new text takes the place of the old address, like after a real click.
+    let address = hukum_core::screen::Screen::new()
+        .unwrap()
+        .focused_text(live.id)
+        .unwrap()
+        .unwrap_or_default();
+    println!("  address bar: {address:?}");
+    live.check(
+        "the old address is gone",
+        address.starts_with("wikipedia.org") && !address.contains("controls.html"),
+    );
     live.finish();
 }
 
@@ -1396,6 +1407,10 @@ fn holo_tasks() {
             println!("RESULT {n}: NOT RUN, Notepad has no blank tab in front");
             continue;
         }
+        if [1, 6, 10].contains(&n) && !blank_chrome(&mut agent) {
+            println!("RESULT {n}: NOT RUN, Chrome has no new window in front");
+            continue;
+        }
         // Start from the desktop, so no window of the user is sent.
         show_desktop();
         let start = Instant::now();
@@ -1475,6 +1490,25 @@ fn blank_notepad(agent: &mut Agent) -> bool {
                 .unwrap_or_default()
                 .is_empty()
     })
+}
+
+/// A new Chrome window, so the model does not see or change the user's tabs.
+fn blank_chrome(agent: &mut Agent) -> bool {
+    let front = || {
+        window::foreground()
+            .and_then(|id| window::describe(id).ok())
+            .filter(|w| w.exe == "chrome.exe")
+    };
+    let _ = agent.run(&parse("open chrome").unwrap(), None);
+    std::thread::sleep(Duration::from_millis(1500));
+    let Some(old) = front() else {
+        return false;
+    };
+    if !old.title.starts_with("New Tab") {
+        let _ = agent.run(&parse("press ctrl+n").unwrap(), Some(old.id));
+        std::thread::sleep(Duration::from_millis(1500));
+    }
+    front().is_some_and(|w| w.title.starts_with("New Tab"))
 }
 
 fn show_desktop() {

@@ -42,6 +42,7 @@ Actions:
 - click: control_id, or x and y (0 to 1000, relative to the picture).
 - type: text. Optional control_id of the text box. It adds text at the
   cursor. To replace old text, press ctrl+a first.
+  Copy text the user gave letter by letter. Never translate it.
 - press: keys, one combination such as enter, tab or ctrl+s.
 - scroll: direction up or down. Optional control_id.
 - open: text is an app name, a web address, or one of: downloads,
@@ -218,27 +219,56 @@ pub enum Step {
     Done(String),
 }
 
-/// The format sent to the provider.
-pub fn schema() -> serde_json::Value {
-    let text = json!({"type": ["string", "null"]});
-    let place = json!({"type": ["integer", "null"], "minimum": 0, "maximum": 1000});
-    json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["action", "control_id", "text", "keys", "x", "y", "direction", "reason"],
-        "properties": {
-            "action": {"type": "string", "enum": [
-                "click", "type", "press", "scroll", "open", "wait", "ask_user", "done"
-            ]},
-            "control_id": text,
-            "text": text,
-            "keys": text,
-            "x": place,
-            "y": place,
-            "direction": {"type": ["string", "null"], "enum": ["up", "down", null]},
-            "reason": {"type": "string"}
+/// The answer format, with every field of the contract. It is built for this
+/// screen, so an unknown control, or a control and a place together, cannot
+/// be chosen.
+pub fn schema(view: &View) -> serde_json::Value {
+    let ids: Vec<&str> = view.controls.iter().map(|c| c.id.as_str()).collect();
+    let text = json!({"type": "string"});
+    let action = |name: &str, used: &[(&str, serde_json::Value)]| {
+        let mut fields = json!({"action": {"type": "string", "enum": [name]}});
+        for field in ["control_id", "text", "keys", "x", "y", "direction"] {
+            let used = used.iter().find(|(name, _)| *name == field);
+            fields[field] = used.map_or(json!({"type": "null"}), |(_, kind)| kind.clone());
         }
-    })
+        fields["reason"] = text.clone();
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["action", "control_id", "text", "keys", "x", "y", "direction", "reason"],
+            "properties": fields,
+        })
+    };
+    let maybe_id = if ids.is_empty() {
+        json!({"type": "null"})
+    } else {
+        json!({"anyOf": [{"type": "string", "enum": ids}, {"type": "null"}]})
+    };
+
+    let mut actions = Vec::new();
+    if !ids.is_empty() {
+        let id = json!({"type": "string", "enum": ids});
+        actions.push(action("click", &[("control_id", id)]));
+    }
+    if view.shot.is_some() {
+        let place = json!({"type": "integer", "minimum": 0, "maximum": 1000});
+        actions.push(action("click", &[("x", place.clone()), ("y", place)]));
+    }
+    actions.push(action(
+        "type",
+        &[("control_id", maybe_id.clone()), ("text", text.clone())],
+    ));
+    actions.push(action("press", &[("keys", text.clone())]));
+    let direction = json!({"type": "string", "enum": ["up", "down"]});
+    actions.push(action(
+        "scroll",
+        &[("control_id", maybe_id), ("direction", direction)],
+    ));
+    actions.push(action("wait", &[]));
+    for name in ["open", "ask_user", "done"] {
+        actions.push(action(name, &[("text", text.clone())]));
+    }
+    json!({"anyOf": actions})
 }
 
 #[derive(Deserialize)]
@@ -358,6 +388,37 @@ mod tests {
 
     fn check(reply: serde_json::Value) -> Result<Step> {
         check_reply(&reply.to_string(), &View::default(), &[id(3), id(4)])
+    }
+
+    #[test]
+    fn the_format_offers_only_what_the_contract_allows() {
+        let mut view = View {
+            controls: vec![Seen {
+                id: "s1-c1".into(),
+                kind: "Button".into(),
+                name: "x".into(),
+                value: None,
+                state: None,
+                disabled: false,
+            }],
+            ..View::default()
+        };
+        let clicks = |view: &View| -> Vec<serde_json::Value> {
+            let all = schema(view)["anyOf"].as_array().unwrap().clone();
+            let is_click = |a: &serde_json::Value| a["properties"]["action"]["enum"][0] == "click";
+            all.into_iter().filter(is_click).collect()
+        };
+        // Without a picture: a control from the list, and never a place.
+        let click = clicks(&view);
+        assert_eq!(click.len(), 1);
+        assert_eq!(
+            click[0]["properties"]["control_id"]["enum"],
+            json!(["s1-c1"])
+        );
+        assert_eq!(click[0]["properties"]["x"]["type"], "null");
+        assert_eq!(click[0]["required"].as_array().unwrap().len(), 8);
+        view.controls.clear();
+        assert!(clicks(&view).is_empty());
     }
 
     #[test]

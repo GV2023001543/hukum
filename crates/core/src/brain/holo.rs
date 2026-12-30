@@ -103,7 +103,7 @@ impl Holo {
             ],
             "response_format": {
                 "type": "json_schema",
-                "json_schema": {"name": "action", "schema": schema()},
+                "json_schema": {"name": "action", "schema": schema(view)},
             },
             "temperature": self.tuning.temperature,
             "max_tokens": MAX_TOKENS,
