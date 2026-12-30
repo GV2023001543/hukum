@@ -135,7 +135,8 @@ cargo test --workspace
 The live tests take over the screen for a few seconds each, so do not touch
 the mouse or keyboard. Names: calculator, settings, explorer, notepad, chrome,
 esc, frozen, opening, approval, takeover, goal_calculator, goal_notepad,
-goal_safety, goal_picture. These use a scripted model, never the cloud.
+goal_safety, goal_picture, vscode (opens VS Code and runs a small project).
+These use a scripted model, never the cloud.
 
 These use the real local AI: `local_ai` (takes over the screen), `requests`
 (sorts 156 requests, runs none) and `engine_life` (start, crash, restart).
@@ -149,6 +150,8 @@ cargo test --release -p hukum-core --features voice --test voice -- --ignored --
 [tests/tasks.md](tests/tasks.md) lists the test tasks. `holo_tasks` runs the
 10 tasks of the PRD with the real cloud AI. It needs a
 key and Private Mode off. `$env:HUKUM_TASKS = "1,5"` picks some of them.
+On 30 December 2026 each of the 10 tasks passed, but not all in one run: 1, 4
+and 10 needed a second or third try, after a fix or a better check.
 
 ```powershell
 cargo test -p hukum-core --test live calculator -- --ignored --nocapture --exact
