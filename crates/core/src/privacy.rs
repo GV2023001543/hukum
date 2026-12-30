@@ -164,9 +164,8 @@ impl Gate {
     }
 }
 
-/// The speech model is a public file. Getting it sends nothing about the
-/// user, so it is allowed in Private Mode, but only after they click Download.
-#[cfg(feature = "voice")]
+/// The models are public files. Getting them sends nothing about the user, so
+/// it is allowed in Private Mode, but only after they click Download.
 pub(crate) fn may_download(url: &Url) -> bool {
     let known = |host: &str| host == "huggingface.co" || host.ends_with(".hf.co");
     url.scheme() == "https"

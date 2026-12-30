@@ -211,13 +211,19 @@ pub struct VolumeState {
     pub muted: bool,
 }
 
-pub fn read_volume() -> Option<VolumeState> {
+fn speakers() -> Option<IAudioEndpointVolume> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let devices: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
         let device = devices.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
-        let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
+        device.Activate(CLSCTX_ALL, None).ok()
+    }
+}
+
+pub fn read_volume() -> Option<VolumeState> {
+    let volume = speakers()?;
+    unsafe {
         Some(VolumeState {
             level: volume.GetMasterVolumeLevelScalar().ok()?,
             muted: volume.GetMute().ok()?.as_bool(),
@@ -227,8 +233,22 @@ pub fn read_volume() -> Option<VolumeState> {
 
 pub fn press_volume(change: Volume) -> Result<()> {
     press(&[match change {
-        Volume::Mute => 0xAD,
+        Volume::Mute | Volume::Unmute => 0xAD,
         Volume::Down => 0xAE,
         Volume::Up => 0xAF,
+        Volume::To(percent) => return set_volume(percent),
     }])
+}
+
+fn set_volume(percent: u8) -> Result<()> {
+    let level = f32::from(percent.min(100)) / 100.0;
+    speakers()
+        .and_then(|volume| unsafe {
+            volume
+                .SetMasterVolumeLevelScalar(level, std::ptr::null())
+                .ok()?;
+            // Asking for a level means wanting to hear it.
+            (percent == 0 || volume.SetMute(false, std::ptr::null()).is_ok()).then_some(())
+        })
+        .ok_or_else(|| Error::failed("Windows did not change the volume. Is a speaker connected?"))
 }

@@ -10,7 +10,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 
 use super::net::Net;
-use super::{Brain, SYSTEM_PROMPT, View, schema};
+use super::{Brain, SYSTEM_PROMPT, Talk, View, schema};
 use crate::keys::Key;
 use crate::log;
 use crate::privacy::Gate;
@@ -25,6 +25,13 @@ const MAX_RETRIES: u32 = 3;
 /// Longer waits are the user's decision.
 const MAX_WAIT: Duration = Duration::from_secs(60);
 const MAX_TOKENS: u32 = 4096;
+
+/// For questions. The screen is never part of them.
+const ANSWER_PROMPT: &str = "\
+You are Hukum, a voice assistant on a Windows PC. Begin with the answer itself in one or two \
+short sentences that sound natural when read aloud. After that, add details only if they help. \
+Use simple words. Put code in one Markdown code block. You cannot look things up on the \
+internet, so say so if the question is about something recent.";
 
 /// Both are tested with real tasks (PRD section 12).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -179,6 +186,29 @@ impl Brain for Holo {
         let value: Value = serde_json::from_str(&answer).unwrap_or_default();
         let reply = &value["choices"][0]["message"]["content"];
         Ok(reply.as_str().unwrap_or_default().to_string())
+    }
+
+    fn answer(&mut self, talk: &Talk, tell: &mut dyn FnMut(Status)) -> Result<String> {
+        let mut messages = vec![json!({"role": "system", "content": ANSWER_PROMPT})];
+        for (question, answer) in &talk.before {
+            messages.push(json!({"role": "user", "content": question}));
+            messages.push(json!({"role": "assistant", "content": answer}));
+        }
+        messages.push(json!({"role": "user", "content": talk.question}));
+        let body = json!({
+            "model": MODEL,
+            "messages": messages,
+            "temperature": 0.3,
+            "max_tokens": MAX_TOKENS,
+            // Thinking first took much longer, and people wait for the voice.
+            "reasoning_effort": "none",
+        });
+        let answer = self.request("chat/completions", Some(&body), tell)?;
+        let value: Value = serde_json::from_str(&answer).unwrap_or_default();
+        let text = value["choices"][0]["message"]["content"].as_str();
+        text.map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| self.net.odd_answer())
     }
 }
 

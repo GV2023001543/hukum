@@ -1,0 +1,496 @@
+//! The files Hukum gets once, during setup: the local AI and the speech
+//! model. A download can be cancelled and goes on later from the same place.
+//! A file only gets its real name after its checksum was right.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use url::Url;
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows::core::HSTRING;
+
+use crate::privacy;
+use crate::types::{Error, Result};
+
+/// One file, from one address, with one known content.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Model {
+    /// How the user knows it.
+    pub name: &'static str,
+    file: &'static str,
+    url: &'static str,
+    pub size: u64,
+    sha256: &'static str,
+}
+
+/// Understands requests and answers simple questions. Apache License 2.0.
+/// Measured: 42 of 45 easy facts were right. The small one had about 38.
+pub const LOCAL_AI: Model = Model {
+    name: "local AI",
+    file: "Qwen3.5-2B-Q4_K_M.gguf",
+    url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf",
+    size: 1_280_835_840,
+    sha256: "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
+};
+
+/// For computers with less memory. Apache License 2.0.
+pub const SMALL_LOCAL_AI: Model = Model {
+    name: "local AI",
+    file: "Qwen3.5-0.8B-Q4_K_M.gguf",
+    url: "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-Q4_K_M.gguf",
+    size: 532_517_120,
+    sha256: "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
+};
+
+/// Turns speech into text. MIT License.
+pub const SPEECH: Model = Model {
+    name: "speech model",
+    file: "ggml-base.en.bin",
+    url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.en.bin",
+    size: 147_964_211,
+    sha256: "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002",
+};
+
+/// Below this much memory the small one is used.
+const ENOUGH_MEMORY: u64 = 11_000_000_000;
+
+/// The local AI that fits this computer.
+pub fn local_ai() -> &'static Model {
+    if crate::engine::total_memory() >= ENOUGH_MEMORY {
+        &LOCAL_AI
+    } else {
+        &SMALL_LOCAL_AI
+    }
+}
+
+/// Free space to leave on the disk.
+const SPARE_DISK: u64 = 500_000_000;
+/// A lost connection is tried again, from where it stopped.
+const TRIES: u32 = 6;
+
+/// `%LOCALAPPDATA%\Hukum\models`
+fn folder() -> Result<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|base| Path::new(&base).join("Hukum").join("models"))
+        .ok_or_else(|| Error::failed("Windows did not say where to save files."))
+}
+
+impl Model {
+    pub fn path(&self) -> Result<PathBuf> {
+        Ok(folder()?.join(self.file))
+    }
+
+    /// Quick: only a checked file ever gets this name.
+    pub fn is_ready(&self) -> bool {
+        self.path()
+            .and_then(|path| std::fs::metadata(path).map_err(|_| Error::failed("missing")))
+            .is_ok_and(|file| file.len() == self.size)
+    }
+
+    /// Reads the whole file. For "Repair".
+    pub fn is_intact(&self) -> bool {
+        self.is_ready()
+            && self
+                .path()
+                .is_ok_and(|path| hash_file(&path) == self.sha256)
+    }
+
+    /// How much is already here, for "Continue".
+    pub fn received(&self) -> u64 {
+        if self.is_ready() {
+            return self.size;
+        }
+        let part = self.path().map(|path| part_of(&path));
+        part.ok()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .map_or(0, |file| file.len().min(self.size))
+    }
+
+    pub fn delete(&self) -> Result<()> {
+        let path = self.path()?;
+        for path in [part_of(&path), path] {
+            match std::fs::remove_file(path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(Error::failed(format!(
+                        "the {} could not be deleted. Restart Hukum and try again.",
+                        self.name
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Call this only after the user agreed. `progress` gets the bytes that
+    /// are here so far.
+    pub fn download(&self, cancel: &AtomicBool, progress: &mut dyn FnMut(u64)) -> Result<()> {
+        if self.is_ready() {
+            progress(self.size);
+            return Ok(());
+        }
+        let source = Source {
+            allowed: privacy::may_download,
+            wait: Duration::from_secs(2),
+        };
+        self.fetch(&self.path()?, self.url, &source, cancel, progress)
+    }
+
+    fn fetch(
+        &self,
+        path: &Path,
+        url: &str,
+        source: &Source,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<()> {
+        let part = part_of(path);
+        let folder = path.parent().unwrap_or(path);
+        std::fs::create_dir_all(folder).map_err(|_| self.disk_error())?;
+        let have = std::fs::metadata(&part).map_or(0, |file| file.len());
+        let need = self.size.saturating_sub(have);
+        if free_disk(folder).is_some_and(|free| free < need + SPARE_DISK) {
+            return Err(Error::failed(format!(
+                "there is not enough free disk space for the {}. Free {} MB and try again.",
+                self.name,
+                (need + SPARE_DISK) / 1_000_000
+            )));
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| Error::failed("the download could not start. Restart Hukum."))?;
+        let mut tries = 0;
+        let mut best = have;
+        loop {
+            let result = runtime.block_on(self.receive(&part, url, source, cancel, progress));
+            match result {
+                Ok(()) => break,
+                Err(Trouble::Final(error)) => return Err(error),
+                Err(Trouble::Again) => {
+                    let now = std::fs::metadata(&part).map_or(0, |file| file.len());
+                    // Real progress earns new tries.
+                    tries = if now > best { 1 } else { tries + 1 };
+                    best = best.max(now);
+                    if tries >= TRIES {
+                        return Err(Error::failed(
+                            "the download stopped. Check the internet, then try again. It goes \
+                             on from where it stopped.",
+                        ));
+                    }
+                    for _ in 0..(source.wait * tries).as_millis() / 50 {
+                        if cancel.load(SeqCst) {
+                            return Err(cancelled());
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+        }
+        if hash_file(&part) != self.sha256 {
+            let _ = std::fs::remove_file(&part);
+            return Err(Error::failed(format!(
+                "the {} was damaged on the way, so it was deleted. Try again.",
+                self.name
+            )));
+        }
+        std::fs::rename(&part, path).map_err(|_| self.disk_error())
+    }
+
+    /// Get the rest of the file.
+    async fn receive(
+        &self,
+        part: &Path,
+        url: &str,
+        source: &Source,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
+    ) -> std::result::Result<(), Trouble> {
+        let last = |error: Error| Trouble::Final(error);
+        let odd = || Trouble::Final(Error::failed("the download site gave an odd answer."));
+        let mut have = std::fs::metadata(part).map_or(0, |file| file.len());
+        if have > self.size {
+            std::fs::remove_file(part).map_err(|_| last(self.disk_error()))?;
+            have = 0;
+        }
+        progress(have);
+        if have == self.size {
+            return Ok(());
+        }
+        let client = reqwest::Client::builder()
+            // Followed below, so that each address is checked.
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|_| Trouble::Again)?;
+        let mut url = Url::parse(url).map_err(|_| odd())?;
+        let mut hops = 0;
+        let mut response = loop {
+            if !(source.allowed)(&url) {
+                return Err(odd());
+            }
+            let mut request = client.get(url.clone());
+            if have > 0 {
+                request = request.header(reqwest::header::RANGE, format!("bytes={have}-"));
+            }
+            let answer = tokio::select! {
+                answer = request.send() => answer.map_err(|_| Trouble::Again)?,
+                () = until(cancel) => return Err(last(cancelled())),
+            };
+            if !answer.status().is_redirection() {
+                break answer;
+            }
+            hops += 1;
+            let next = answer.headers().get(reqwest::header::LOCATION);
+            url = next
+                .filter(|_| hops <= 3)
+                .and_then(|to| url.join(to.to_str().ok()?).ok())
+                .ok_or_else(odd)?;
+        };
+        let mut options = std::fs::OpenOptions::new();
+        match response.status().as_u16() {
+            206 => {
+                // It must really be the part that is missing.
+                let range = response.headers().get(reqwest::header::CONTENT_RANGE);
+                let expected = format!("bytes {have}-{}/{}", self.size - 1, self.size);
+                if range.and_then(|r| r.to_str().ok()) != Some(expected.as_str()) {
+                    return Err(odd());
+                }
+                options.append(true);
+            }
+            200 => {
+                have = 0;
+                options.write(true).truncate(true);
+            }
+            500..=599 | 429 | 408 => return Err(Trouble::Again),
+            _ => return Err(odd()),
+        }
+        let mut file = options
+            .create(true)
+            .open(part)
+            .map_err(|_| last(self.disk_error()))?;
+        while have < self.size {
+            let bytes = tokio::select! {
+                bytes = response.chunk() => bytes.map_err(|_| Trouble::Again)?,
+                () = until(cancel) => return Err(last(cancelled())),
+            };
+            let Some(bytes) = bytes else {
+                return Err(Trouble::Again);
+            };
+            have += bytes.len() as u64;
+            if have > self.size {
+                drop(file);
+                let _ = std::fs::remove_file(part);
+                return Err(odd());
+            }
+            file.write_all(&bytes)
+                .map_err(|_| last(self.disk_error()))?;
+            progress(have);
+        }
+        file.sync_all().map_err(|_| last(self.disk_error()))
+    }
+
+    fn disk_error(&self) -> Error {
+        Error::failed(format!(
+            "the {} could not be saved. Is the disk full?",
+            self.name
+        ))
+    }
+}
+
+struct Source {
+    allowed: fn(&Url) -> bool,
+    /// Before the second try. Later ones wait longer.
+    wait: Duration,
+}
+
+enum Trouble {
+    Again,
+    Final(Error),
+}
+
+fn cancelled() -> Error {
+    Error::failed("you cancelled the download. What is already here is kept for the next time.")
+}
+
+async fn until(cancel: &AtomicBool) {
+    while !cancel.load(SeqCst) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn part_of(path: &Path) -> PathBuf {
+    path.with_extension("part")
+}
+
+fn hash_file(path: &Path) -> String {
+    let mut hash = Sha256::new();
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => hash.update(&buffer[..count]),
+            Err(_) => return String::new(),
+        }
+    }
+    hash.finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+pub fn free_disk(folder: &Path) -> Option<u64> {
+    let mut free = 0;
+    let folder = HSTRING::from(folder);
+    unsafe { GetDiskFreeSpaceExW(&folder, Some(&mut free), None, None) }
+        .is_ok()
+        .then_some(free)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    const TEXT: &[u8] = b"the quick brown fox jumps over the lazy dog";
+
+    fn model(sha256: &'static str) -> Model {
+        Model {
+            name: "test model",
+            file: "unused",
+            url: "",
+            size: TEXT.len() as u64,
+            sha256,
+        }
+    }
+
+    /// Serves TEXT, but at most `most` bytes for each request.
+    fn site(most: usize) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/file", listener.local_addr().unwrap());
+        let ranges = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&ranges);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let lines: Vec<String> = BufReader::new(stream.try_clone().unwrap())
+                    .lines()
+                    .map_while(|line| line.ok().filter(|l| !l.is_empty()))
+                    .collect();
+                let range = lines
+                    .iter()
+                    .find_map(|l| {
+                        l.to_lowercase()
+                            .strip_prefix("range: bytes=")
+                            .map(String::from)
+                    })
+                    .unwrap_or_default();
+                let from: usize = range.trim_end_matches('-').parse().unwrap_or(0);
+                seen.lock().unwrap().push(range);
+                let rest = &TEXT[from..];
+                let status = if from > 0 { "206 Partial" } else { "200 OK" };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\ncontent-range: bytes {from}-{}/{}\r\n\r\n",
+                    rest.len(),
+                    TEXT.len() - 1,
+                    TEXT.len()
+                );
+                // Then the connection is lost.
+                let _ = stream.write_all(&rest[..rest.len().min(most)]);
+            }
+        });
+        (address, ranges)
+    }
+
+    fn place(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("hukum-models-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        folder.join(name)
+    }
+
+    const HERE: Source = Source {
+        allowed: |_| true,
+        wait: Duration::from_millis(1),
+    };
+    const RIGHT: &str = "05c6e08f1d9fdafa03147fcb8f82f124c76d2f70e3d989dc8aadb5e7d7450bec";
+
+    #[test]
+    fn a_lost_connection_goes_on_from_the_same_place() {
+        let (url, ranges) = site(20);
+        let path = place("lost.bin");
+        let mut last = 0;
+        let never = AtomicBool::new(false);
+        let model = model(RIGHT);
+        model
+            .fetch(&path, &url, &HERE, &never, &mut |n| last = n)
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), TEXT);
+        assert_eq!(last, TEXT.len() as u64);
+        assert_eq!(*ranges.lock().unwrap(), ["", "20-", "40-"]);
+        assert!(!part_of(&path).exists());
+    }
+
+    #[test]
+    fn a_wrong_file_is_never_kept() {
+        let (url, _) = site(1000);
+        let path = place("wrong.bin");
+        let never = AtomicBool::new(false);
+        let error = model("00").fetch(&path, &url, &HERE, &never, &mut |_| {});
+        assert!(error.unwrap_err().to_string().contains("damaged"));
+        assert!(!path.exists() && !part_of(&path).exists());
+    }
+
+    #[test]
+    fn cancelling_keeps_what_is_here_and_no_progress_gives_up() {
+        let path = place("cancel.bin");
+        std::fs::write(part_of(&path), &TEXT[..7]).unwrap();
+        let (url, _) = site(0);
+        let now = AtomicBool::new(true);
+        let model = model(RIGHT);
+        let error = model.fetch(&path, &url, &HERE, &now, &mut |_| {});
+        assert!(error.unwrap_err().to_string().contains("cancelled"));
+        assert_eq!(std::fs::read(part_of(&path)).unwrap(), &TEXT[..7]);
+
+        now.store(false, SeqCst);
+        let error = model.fetch(&path, &url, &HERE, &now, &mut |_| {});
+        assert!(error.unwrap_err().to_string().contains("download stopped"));
+        assert_eq!(std::fs::read(part_of(&path)).unwrap(), &TEXT[..7]);
+    }
+
+    #[test]
+    fn a_download_stays_at_the_known_site() {
+        let may = |url: &str| privacy::may_download(&Url::parse(url).unwrap());
+        for model in [&SPEECH, &LOCAL_AI, &SMALL_LOCAL_AI] {
+            assert!(may(model.url));
+            assert!(model.sha256.len() == 64 && model.url.ends_with(model.file));
+        }
+        assert!(may("https://us.aws.cdn.hf.co/file"));
+        for url in [
+            "http://huggingface.co/x",
+            "https://huggingface.co.evil.com/x",
+            "https://evilhf.co/x",
+            "https://huggingface.co:8443/x",
+            "https://user@huggingface.co/x",
+        ] {
+            assert!(!may(url), "{url}");
+        }
+        let elsewhere = Source {
+            allowed: privacy::may_download,
+            wait: Duration::ZERO,
+        };
+        let (url, ranges) = site(1000);
+        let never = AtomicBool::new(false);
+        let result = model(RIGHT).fetch(&place("no.bin"), &url, &elsewhere, &never, &mut |_| {});
+        assert!(result.is_err() && ranges.lock().unwrap().is_empty());
+    }
+}

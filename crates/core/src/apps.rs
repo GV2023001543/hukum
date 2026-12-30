@@ -100,9 +100,31 @@ pub fn plain_name(name: &str) -> String {
     words.join(" ")
 }
 
+/// Short names that people use for apps with another name in the Start menu.
+const SHORT_NAMES: &[(&str, &str)] = &[
+    ("vs code", "Visual Studio Code"),
+    ("vscode", "Visual Studio Code"),
+    ("v s code", "Visual Studio Code"),
+    ("visual code", "Visual Studio Code"),
+    ("explorer", "File Explorer"),
+    ("files", "File Explorer"),
+    ("edge", "Microsoft Edge"),
+    ("teams", "Microsoft Teams"),
+    ("calc", "Calculator"),
+    ("whats app", "WhatsApp"),
+    ("note pad", "Notepad"),
+];
+
 /// Choose one app by name, or explain why not.
 pub fn choose<'a>(query: &str, apps: &'a [App]) -> Result<&'a App> {
     let plain = router::normalize(query);
+    let known = SHORT_NAMES.iter().find(|(short, _)| *short == plain);
+    if let Some((_, full)) = known
+        && !apps.iter().any(|a| router::normalize(&a.name) == plain)
+        && apps.iter().any(|a| a.name.eq_ignore_ascii_case(full))
+    {
+        return choose(full, apps);
+    }
     let is_path = query.contains(['\\', '/', ':'])
         || [
             ".exe", ".bat", ".cmd", ".ps1", ".com", ".vbs", ".js", ".msi", ".lnk", ".scr",
@@ -258,8 +280,7 @@ pub fn launch_settings(page: SettingsPage) -> Result<()> {
     launch(page.link().to_string())
 }
 
-/// Opens the folder and returns its name, as shown in the window title.
-pub fn launch_folder(folder: Folder) -> Result<String> {
+pub fn folder_path(folder: Folder) -> Result<std::path::PathBuf> {
     let id = match folder {
         Folder::Downloads => &FOLDERID_Downloads,
         Folder::Documents => &FOLDERID_Documents,
@@ -271,9 +292,25 @@ pub fn launch_folder(folder: Folder) -> Result<String> {
             .and_then(|t| take(t))
     }
     .ok_or_else(|| Error::failed("Windows does not know where that folder is."))?;
-    let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
-    launch(path)?;
+    Ok(path.into())
+}
+
+/// Opens the folder and returns its name, as shown in the window title.
+pub fn launch_folder(folder: Folder) -> Result<String> {
+    let path = folder_path(folder)?;
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    let name = name.to_string_lossy().into_owned();
+    launch(path.to_string_lossy().into_owned())?;
     Ok(name)
+}
+
+/// Only for a path that `files::find` returned.
+pub fn launch_document(path: &std::path::Path) -> Result<()> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if !path.is_file() || !crate::files::is_document(&name) {
+        return Err(Error::refused("only documents can be opened by name."));
+    }
+    launch(path.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]

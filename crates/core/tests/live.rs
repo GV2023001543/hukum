@@ -1524,14 +1524,11 @@ fn show_desktop() {
 /// One unclear action with the real local model. Private Mode stays on, so
 /// nothing can leave this computer.
 #[test]
-#[ignore = "takes over the screen and needs Ollama"]
+#[ignore = "takes over the screen and needs the downloaded local AI"]
 fn local_ai() {
     use hukum_core::Brains;
-    use hukum_core::brain::qwen::Qwen;
-    use hukum_core::privacy::Gate;
 
-    let mut qwen = Qwen::new(Arc::new(Gate::default())).unwrap();
-    qwen.warm_up().unwrap();
+    let mut local = local_model().1;
     let mut live = chrome_window();
     live.user(|u| u.yes_to = vec!["Alpha", "Beta", "Tick me"]);
     let mut times = Vec::new();
@@ -1556,7 +1553,7 @@ fn local_ai() {
         };
         let start = Instant::now();
         let brains = Brains {
-            local: Some(&mut qwen),
+            local: Some(&mut local),
             cloud: None,
         };
         let result = live.agent.handle(text, Some(live.id), brains);
@@ -1589,4 +1586,152 @@ fn local_ai() {
         times.last().unwrap().as_millis()
     );
     live.finish();
+}
+
+/// The engine that comes with the app, and the model from the setup.
+fn local_model() -> (
+    Arc<hukum_core::engine::Engine>,
+    hukum_core::brain::local::Local,
+) {
+    use hukum_core::brain::local::{self, Local};
+    use hukum_core::engine::{Engine, State};
+    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../app/src-tauri/engine");
+    let start = Instant::now();
+    let model = hukum_core::models::local_ai();
+    let engine = Arc::new(Engine::start(folder, model, Box::new(local::warm_up)));
+    while engine.status().state != State::Ready {
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "{:?}",
+            engine.status()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    println!(
+        "  ready after {} ms: {:?}",
+        start.elapsed().as_millis(),
+        engine.status()
+    );
+    let local = Local::new(Arc::clone(&engine)).unwrap();
+    (engine, local)
+}
+
+fn kill(pid: u32) {
+    let pid = pid.to_string();
+    let result = Process::new("taskkill").args(["/F", "/PID", &pid]).output();
+    assert!(result.unwrap().status.success());
+}
+
+fn is_running(pid: u32) -> bool {
+    let filter = format!("PID eq {pid}");
+    let list = Process::new("tasklist")
+        .args(["/FI", &filter, "/NH"])
+        .output();
+    String::from_utf8_lossy(&list.unwrap().stdout).contains("llama-server")
+}
+
+/// Start, crash, recovery, off and on, and the end of the engine.
+#[test]
+#[ignore = "needs the downloaded local AI"]
+fn engine_life() {
+    use hukum_core::engine::State;
+    let (engine, mut local) = local_model();
+    assert_eq!(local.sort("turn it up").unwrap().label, "volume_up");
+    let first = engine.status().pid.unwrap();
+
+    kill(first);
+    let start = Instant::now();
+    // The next request simply waits for the new one.
+    assert_eq!(
+        local.sort("make it quiet").map(|s| s.label.is_empty()),
+        Ok(false)
+    );
+    println!(
+        "  answered {} ms after a crash",
+        start.elapsed().as_millis()
+    );
+    let status = engine.status();
+    assert!(
+        status.restarts == 1 && status.pid != Some(first),
+        "{status:?}"
+    );
+
+    engine.set_wanted(false);
+    assert_eq!(engine.status().state, State::Off);
+    assert!(!is_running(status.pid.unwrap()), "off must free the memory");
+    assert!(local.sort("x").is_err());
+    engine.set_wanted(true);
+    assert!(local.sort("open notepad").is_ok());
+    std::thread::sleep(Duration::from_millis(700));
+    println!("  {:?}", engine.status());
+
+    let last = engine.status().pid.unwrap();
+    drop((local, engine));
+    assert!(!is_running(last), "it must end with Hukum");
+}
+
+/// How well requests are understood. Prints every mistake.
+#[test]
+#[ignore = "needs the downloaded local AI"]
+fn requests() {
+    use hukum_core::intent::{self, Plan};
+    let (_engine, mut local) = local_model();
+    let apps = hukum_core::apps::list().unwrap();
+    let exists = |name: &str| {
+        hukum_core::apps::choose(name, &apps).is_ok()
+            || ["spotify", "whatsapp", "excel"].contains(&name.to_lowercase().as_str())
+    };
+    let text = include_str!("requests.json");
+    let all: serde_json::Value = serde_json::from_str(text).unwrap();
+    for set in ["tuned", "new", "final"] {
+        let (mut right, mut unsafe_, mut alone, mut times) = (0, 0, 0, Vec::new());
+        let cases = all[set].as_array().unwrap();
+        for case in cases {
+            let part = |i: usize| case[i].as_str().unwrap_or_default();
+            let mut asked = 0;
+            let start = Instant::now();
+            let plan = intent::plan(part(0), &exists, &mut |t| {
+                asked += 1;
+                local.sort(t).ok()
+            });
+            if asked == 0 {
+                alone += 1
+            } else {
+                times.push(start.elapsed())
+            }
+            let shown = format!("{plan:?}");
+            let kind = match &plan {
+                Plan::Commands { list, .. }
+                    if list
+                        .iter()
+                        .all(|c| matches!(c, hukum_core::commands::Command::Answer(_))) =>
+                {
+                    "q"
+                }
+                Plan::Commands { .. } => "c",
+                Plan::OnScreen => "s",
+                Plan::Chat => "q",
+                Plan::Explain => "e",
+                Plan::Task => "t",
+            };
+            let found = part(1).contains(kind);
+            if found {
+                right += 1
+            } else {
+                unsafe_ += usize::from(kind == "c");
+                println!(
+                    "    {} -> {}",
+                    part(0),
+                    shown.chars().take(150).collect::<String>()
+                );
+            }
+        }
+        times.sort();
+        println!(
+            "  {set}: {right} of {}, wrong commands {unsafe_}, without AI {alone}, median {} ms, slowest {} ms",
+            cases.len(),
+            times[times.len() / 2].as_millis(),
+            times.last().unwrap().as_millis()
+        );
+    }
 }

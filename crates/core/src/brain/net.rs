@@ -23,6 +23,8 @@ pub struct Net {
     /// How the user knows this service, for error messages.
     service: &'static str,
     unreachable: &'static str,
+    /// Esc ends a request of the task, but not the work behind it.
+    background: bool,
 }
 
 pub struct Answer {
@@ -56,6 +58,21 @@ impl Net {
             runtime,
             service,
             unreachable,
+            background: false,
+        })
+    }
+
+    /// For looking after the local AI, not for a task.
+    pub fn in_background(gate: Arc<Gate>, timeout: Duration) -> Result<Self> {
+        let net = Self::new(
+            gate,
+            timeout,
+            "the local AI",
+            "the local AI is not running.",
+        )?;
+        Ok(Self {
+            background: true,
+            ..net
         })
     }
 
@@ -71,17 +88,21 @@ impl Net {
         key: Option<&Key>,
         tell: &mut dyn FnMut(Status),
     ) -> Result<Answer> {
-        stop::check()?;
+        if !self.background {
+            stop::check()?;
+        }
         let permit = self.gate.permit(address)?;
         let cloud = permit.is_cloud();
         if cloud {
             tell(Status::Sending);
         }
-        log::network(if cloud {
-            "cloud request"
-        } else {
-            "local request"
-        });
+        if !self.background {
+            log::network(if cloud {
+                "cloud request"
+            } else {
+                "local request"
+            });
+        }
         let url = permit.into_url();
         let mut request = match body {
             Some(body) => self
@@ -128,7 +149,9 @@ impl Net {
         };
         let stopped = async {
             loop {
-                if let Err(error) = stop::check() {
+                if !self.background
+                    && let Err(error) = stop::check()
+                {
                     return error;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -140,6 +163,9 @@ impl Net {
                 error = stopped => Err(error),
             }
         });
+        if self.background {
+            return result;
+        }
         log::network(match &result {
             Ok(answer) if answer.status == 200 => "answer",
             Ok(_) => "refused by the service",

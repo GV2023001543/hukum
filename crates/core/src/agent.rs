@@ -2,9 +2,11 @@
 //! It asks before High-risk actions and pauses when the user takes over.
 //! Goals with several steps are in goal.rs and use the same parts.
 
+mod assist;
 mod goal;
 pub use goal::Brains;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::apps;
@@ -80,6 +82,10 @@ pub struct Agent {
     budget: Budget,
     /// How long an approval question stays open. Tests make it shorter.
     pub approval_limit: Duration,
+    /// The Start menu, for a short time.
+    apps: Option<(Instant, Arc<Vec<apps::App>>)>,
+    /// The last questions with their answers. Only in memory.
+    talk: Vec<assist::Turn>,
 }
 
 /// A resume question may stay open longer than an approval.
@@ -108,6 +114,8 @@ impl Agent {
             state: TaskState::Idle,
             budget: Budget::start(Instant::now()),
             approval_limit: APPROVAL_LIMIT,
+            apps: None,
+            talk: Vec::new(),
         })
     }
 
@@ -422,6 +430,13 @@ impl Agent {
             Command::ShowNumbers => {
                 let target = self.target(target)?;
                 Ok(Outcome::Numbers(self.screen.read(target.id)?))
+            }
+            Command::CloseApp(name) => self.close_app(name),
+            Command::OpenFile { name, place } => self.open_file(name, *place),
+            Command::CreateFolder { name, place } => self.create_folder(name, *place),
+            Command::RunProject => self.run_project(target),
+            Command::Time | Command::Date | Command::Battery | Command::Answer(_) => {
+                self.tell(command)
             }
         }
     }
@@ -878,15 +893,7 @@ impl Agent {
     // ----- Opening -----
 
     fn open_app(&mut self, name: &str) -> Result<Outcome> {
-        let apps = apps::list()?;
-        let app = match apps::choose(name, &apps) {
-            Err(Error::Failed(_)) => apps::choose(&apps::plain_name(name), &apps),
-            result => result,
-        }
-        .inspect_err(|error| {
-            // A model may know which app "the calculator app" is.
-            self.name_unknown = matches!(error, Error::Failed(_));
-        })?;
+        let app = self.find_app(name)?;
         if let Some(open) = window::list().into_iter().find(|&id| app.owns(id)) {
             self.begin_low_risk()?;
             window::activate(open)?;
@@ -897,7 +904,7 @@ impl Agent {
             )));
         }
         self.begin_low_risk()?;
-        apps::launch_app(app)?;
+        apps::launch_app(&app)?;
         self.mark_sent()?;
         let found = stop::wait_for(OPEN_LIMIT, || {
             Ok(window::list().into_iter().find(|&id| app.owns(id)))
@@ -976,6 +983,9 @@ impl Agent {
 
     fn volume(&mut self, change: Volume) -> Result<Outcome> {
         let before = input::read_volume();
+        if change == Volume::Unmute && before.is_some_and(|now| !now.muted) {
+            return Ok(Outcome::Done("The sound is already on.".into()));
+        }
         self.begin_low_risk()?;
         input::press_volume(change)?;
         self.mark_sent()?;
@@ -989,6 +999,9 @@ impl Agent {
         Ok(match after {
             Some(now) if now.muted => Outcome::Done("Sound is muted.".into()),
             Some(now) => Outcome::Done(format!("Volume is {}%.", percent(now.level))),
+            None if matches!(change, Volume::To(_)) => {
+                Outcome::Done(format!("Volume is {}%.", percent(before.level)))
+            }
             None if change == Volume::Up && before.level >= 0.999 => {
                 Outcome::Done("Volume is already at 100%.".into())
             }

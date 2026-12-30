@@ -6,8 +6,13 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use hukum_core::brain::{Brain, holo::Holo, qwen::Qwen};
+use hukum_core::brain::{
+    Brain,
+    holo::Holo,
+    local::{self, Local},
+};
 use hukum_core::commands::{self, Command};
+use hukum_core::engine::Engine;
 use hukum_core::history::History;
 use hukum_core::keys::{self, Key};
 use hukum_core::privacy::{CONSENT, Choices};
@@ -103,7 +108,7 @@ fn start(cli: Cli) -> Result<ExitCode> {
         Action::Private { change } => return private(change),
         Action::Key { change } => return key(change),
         Action::Local => {
-            Qwen::new(Arc::new(choices().1.gate()))?.warm_up()?;
+            Local::new(engine())?.ready()?;
             println!("Done. The local AI is ready. It works without the internet.");
             return Ok(ExitCode::SUCCESS);
         }
@@ -126,10 +131,8 @@ fn start(cli: Cli) -> Result<ExitCode> {
 }
 
 fn run(text: &str, wait: Wait) -> Result<ExitCode> {
-    // Find mistakes in the command before the countdown.
-    hukum_core::router::route(text)?;
     let gate = Arc::new(choices().1.gate());
-    let mut qwen = Qwen::new(Arc::clone(&gate))?;
+    let mut local = Local::new(engine())?;
     let mut holo = match keys::load()? {
         Some(key) => Some(Holo::new(Arc::clone(&gate), key)?),
         None => None,
@@ -138,7 +141,7 @@ fn run(text: &str, wait: Wait) -> Result<ExitCode> {
     let _task = stop::begin_task()?;
     countdown(wait.delay)?;
     let brains = Brains {
-        local: Some(&mut qwen),
+        local: Some(&mut local),
         cloud: holo.as_mut().map(|h| h as &mut dyn Brain),
     };
     let result = agent.handle(text, None, brains);
@@ -149,6 +152,12 @@ fn run(text: &str, wait: Wait) -> Result<ExitCode> {
         return pick(&mut agent, snapshot);
     }
     Ok(report(&agent, &outcome))
+}
+
+fn engine() -> Arc<Engine> {
+    let model = hukum_core::models::local_ai();
+    let warm_up = Box::new(local::warm_up);
+    Arc::new(Engine::start(Engine::folder(), model, warm_up))
 }
 
 /// The task itself is over, so a problem here only gets a note.
@@ -253,6 +262,10 @@ fn report(agent: &Agent, outcome: &Outcome) -> ExitCode {
     let code = match outcome {
         Outcome::Done(message) => {
             println!("Done. {message}");
+            0
+        }
+        Outcome::Answer(text) => {
+            println!("{text}");
             0
         }
         Outcome::Unconfirmed(message) => {

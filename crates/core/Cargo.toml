@@ -7,12 +7,13 @@ publish.workspace = true
 
 [features]
 # Voice input. It needs a C++ compiler and CMake to build.
-voice = ["dep:cpal", "dep:sha2", "dep:whisper-rs"]
+voice = ["dep:cpal", "dep:whisper-rs", "dep:sherpa-onnx"]
 
 [dependencies]
 cpal = { workspace = true, optional = true }
-sha2 = { workspace = true, optional = true }
+sha2.workspace = true
 whisper-rs = { workspace = true, optional = true }
+sherpa-onnx = { workspace = true, optional = true }
 base64.workspace = true
 jpeg-encoder.workspace = true
 keyring.workspace = true
@@ -35,10 +36,16 @@ windows = { workspace = true, features = [
   "Win32_Media_Audio",
   "Win32_Media_Audio_Endpoints",
   "Win32_Security",
+  "Win32_Security_Cryptography",
+  "Win32_Storage_FileSystem",
   "Win32_Storage_EnhancedStorage",
   "Win32_Storage_Packaging_Appx",
   "Win32_System_Com",
   "Win32_System_Console",
+  "Win32_System_JobObjects",
+  "Win32_System_Power",
+  "Win32_System_ProcessStatus",
+  "Win32_System_SystemInformation",
   "Win32_System_Com_StructuredStorage",
   "Win32_System_Threading",
   "Win32_System_Variant",

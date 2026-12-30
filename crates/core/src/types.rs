@@ -115,6 +115,8 @@ pub enum Outcome {
     },
     /// Numbered controls for "show numbers".
     Numbers(Snapshot),
+    /// An answer in words. Nothing was done on the screen.
+    Answer(String),
 }
 
 /// Screen rectangle in physical pixels.

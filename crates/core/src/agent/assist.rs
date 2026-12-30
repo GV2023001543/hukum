@@ -1,0 +1,566 @@
+//! From what the user said to the simplest way of doing it: built-in
+//! commands, the AI on this computer, or the cloud AI. Also the newer
+//! built-in commands, which work with apps, files and VS Code.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+
+use super::goal::{Brains, NO_CLOUD};
+use super::{Agent, OPEN_LIMIT, SETTLE_LIMIT};
+use crate::apps::{self, App};
+use crate::brain::Talk;
+use crate::commands::{Command, Folder, KeyCombo, KeyRule, parse_keys};
+use crate::files;
+use crate::history::{Level, Summary};
+use crate::input;
+use crate::intent::{self, Plan};
+use crate::log;
+use crate::prompt::Status;
+use crate::router;
+use crate::safety::{self, Verdict};
+use crate::stop;
+use crate::types::{Error, Outcome, Result, TaskState, WindowId};
+use crate::verify;
+use crate::window;
+
+/// New programs appear in the list after this time at the latest.
+const APPS_LIMIT: Duration = Duration::from_secs(60);
+/// Questions that are remembered for the next one.
+const MEMORY: usize = 3;
+const VS_CODE: &str = "Visual Studio Code";
+
+/// One earlier question. What the local AI said never goes to the cloud.
+pub(super) struct Turn {
+    question: String,
+    answer: String,
+    level: Level,
+}
+
+impl Agent {
+    /// Do what the user said or wrote (PRD section 7).
+    pub fn handle(
+        &mut self,
+        text: &str,
+        target: Option<WindowId>,
+        mut brains: Brains,
+    ) -> Result<Outcome> {
+        let target = target.or_else(window::foreground);
+        self.summary = Summary::default();
+        let text = intent::clean(text);
+        if text.is_empty() {
+            return Err(Error::failed("tell me what to do, such as: open notepad."));
+        }
+        let list = self.apps()?;
+        let exists = |name: &str| {
+            apps::choose(name, &list)
+                .or_else(|_| apps::choose(&apps::plain_name(name), &list))
+                .is_ok()
+        };
+        // What the rules refuse never reaches a model.
+        let exact = router::route(text);
+        if let Err(Error::Refused(why)) = &exact
+            && intent::sure(text, &exists).is_none()
+        {
+            return Err(Error::Refused(why.clone()));
+        }
+        let mut helped = false;
+        let plan = intent::plan(text, &exists, &mut |part| {
+            let sorted = brains.local.as_deref_mut()?.sort(part).ok();
+            helped |= sorted.is_some();
+            sorted
+        });
+        stop::check_esc()?;
+        match plan {
+            Plan::Commands { list, sure: true } if list.len() == 1 => {
+                self.name_unknown = false;
+                let result = self.run(&list[0], target);
+                // Nothing has this name, so nothing was done. A model may
+                // still know what the user means.
+                if !self.name_unknown || !brains.any_ready() {
+                    return result;
+                }
+                self.with_brains(text, target, brains, true)
+            }
+            Plan::Commands { list, sure } => {
+                self.run_list(&list, target, (!sure).then(|| text.to_string()))
+            }
+            // One word that nothing understands.
+            _ if !helped && !text.contains(char::is_whitespace) => Err(exact
+                .err()
+                .unwrap_or_else(|| Error::failed("I did not understand that."))),
+            Plan::OnScreen => self.with_brains(text, target, brains, true),
+            Plan::Task => self.with_brains(text, target, brains, false),
+            Plan::Chat => self.answer(text, brains, false),
+            Plan::Explain => self.answer(text, brains, true),
+        }
+    }
+
+    /// Several built-in commands, one after the other. It stops at the first
+    /// one that does not work. `orders` are the user's words if a model chose
+    /// the commands.
+    pub fn run_list(
+        &mut self,
+        commands: &[Command],
+        target: Option<WindowId>,
+        orders: Option<String>,
+    ) -> Result<Outcome> {
+        let kinds = commands.iter().map(Command::kind).collect();
+        for command in commands {
+            log::command(command.kind());
+        }
+        let level = if orders.is_some() {
+            Level::Local
+        } else {
+            Level::BuiltIn
+        };
+        self.summary = Summary {
+            level,
+            kinds,
+            ..Summary::default()
+        };
+        self.orders = orders;
+        let result = self.task(|agent| agent.each(commands, target));
+        self.orders = None;
+        if let Ok(outcome) = &result {
+            self.summary.result = log::outcome(outcome);
+        }
+        result
+    }
+
+    fn each(&mut self, commands: &[Command], target: Option<WindowId>) -> Result<Outcome> {
+        let mut target = target;
+        let mut done: Vec<String> = Vec::new();
+        let mut unsure = false;
+        for (at, command) in commands.iter().enumerate() {
+            if at > 0 {
+                self.plan_again()?;
+                if let (Command::OpenApp(_), Command::Type(_)) = (&commands[at - 1], command) {
+                    self.make_room(target)?;
+                }
+            }
+            if commands.len() > 1 {
+                self.prompt.tell(&Status::Step(spoken(command)));
+            }
+            let outcome = self.dispatch(command, target).map_err(|error| {
+                if done.is_empty() {
+                    return error;
+                }
+                // Say what is already done, so that nobody does it again.
+                let so_far = format!("{} Then it stopped: ", done.join(" "));
+                match error {
+                    Error::Failed(why) => Error::Failed(so_far + &why),
+                    Error::Refused(why) => Error::Refused(so_far + &why),
+                    Error::Paused(why) => Error::Paused(so_far + &why),
+                    other => other,
+                }
+            })?;
+            match outcome {
+                Outcome::Done(text) | Outcome::Answer(text) if commands.len() > 1 => {
+                    done.push(text);
+                }
+                Outcome::Unconfirmed(text) if commands.len() > 1 => {
+                    unsure = true;
+                    done.push(text);
+                }
+                // Choices need the user now.
+                other => return Ok(other),
+            }
+            if matches!(
+                command,
+                Command::OpenApp(_)
+                    | Command::OpenFolder(_)
+                    | Command::OpenSettings(_)
+                    | Command::OpenUrl(_)
+                    | Command::OpenFile { .. }
+                    | Command::Search(_)
+            ) {
+                target = window::foreground().filter(|&id| !window::is_ours(id));
+            }
+        }
+        let text = done.join(" ");
+        Ok(if unsure {
+            Outcome::Unconfirmed(text)
+        } else {
+            Outcome::Done(text)
+        })
+    }
+
+    /// After opening an app to type in it: wait for its text box, and do not
+    /// write into an old note that Notepad brought back.
+    fn make_room(&mut self, target: Option<WindowId>) -> Result<()> {
+        let target = self.target(target)?;
+        let id = target.id;
+        let screen = &mut self.screen;
+        let ready = stop::wait_for(Duration::from_secs(5), || {
+            Ok(screen.focus(id)?.filter(|focus| focus.is_text()))
+        })?;
+        let has_text = self
+            .screen
+            .focused_text(id)?
+            .is_some_and(|text| !text.is_empty());
+        if ready.is_some() && has_text && target.exe == "notepad.exe" {
+            let _ = self.press(&target, &parse_keys("ctrl+n")?)?;
+            self.plan_again()?;
+        }
+        Ok(())
+    }
+
+    // ----- Questions -----
+
+    fn answer(&mut self, text: &str, brains: Brains, long: bool) -> Result<Outcome> {
+        log::command("question");
+        self.summary = Summary {
+            kinds: vec!["question"],
+            ..Summary::default()
+        };
+        self.set_state(TaskState::Idle)?;
+        self.set_state(TaskState::Planning)?;
+        self.started = Instant::now();
+        let result = self.ask_brains(text, brains, long);
+        self.set_state(match &result {
+            Ok(_) => TaskState::Done,
+            Err(Error::Stopped) => TaskState::Stopped,
+            Err(_) => TaskState::Failed,
+        })?;
+        log::result(&result, self.started.elapsed(), Duration::ZERO);
+        self.summary.result = log::word(&result);
+        let answer = result?;
+        self.summary.result = "answered";
+        self.talk.push(Turn {
+            question: text.to_string(),
+            answer: answer.clone(),
+            level: self.summary.level,
+        });
+        if self.talk.len() > MEMORY {
+            self.talk.remove(0);
+        }
+        Ok(Outcome::Answer(answer))
+    }
+
+    /// Short questions stay on this computer. Hard ones go to the better
+    /// model, if the user allowed that.
+    fn ask_brains(&mut self, text: &str, brains: Brains, long: bool) -> Result<String> {
+        let mut cloud = brains.cloud.filter(|brain| brain.ready().is_ok());
+        let mut local = brains.local;
+        let mut order = [Level::Local, Level::Cloud];
+        if long {
+            order.reverse();
+        }
+        let mut problem = None;
+        for level in order {
+            let brain = match level {
+                Level::Cloud => cloud.as_deref_mut(),
+                _ => local.as_deref_mut(),
+            };
+            let Some(brain) = brain else { continue };
+            let of_cloud = level == Level::Cloud;
+            let before = self.talk.iter();
+            let talk = Talk {
+                question: text.to_string(),
+                before: before
+                    .filter(|turn| !of_cloud || turn.level == Level::Cloud)
+                    .map(|turn| (turn.question.clone(), turn.answer.clone()))
+                    .collect(),
+                long,
+            };
+            let prompt = &mut self.prompt;
+            match brain.answer(&talk, &mut |status| prompt.tell(&status)) {
+                // The better model may know more.
+                Ok(answer) if !of_cloud && !long && cloud.is_some() && is_unsure(&answer) => {
+                    problem = Some(Ok(answer));
+                }
+                Ok(answer) => {
+                    self.summary.level = level;
+                    return Ok(answer);
+                }
+                Err(error @ (Error::Stopped | Error::TakenOver)) => return Err(error),
+                Err(error) => {
+                    problem.get_or_insert(Err(error));
+                }
+            }
+        }
+        problem.unwrap_or_else(|| Err(Error::failed(NO_CLOUD)))
+    }
+
+    /// Forget earlier questions, for example when Private Mode changes.
+    pub fn forget_talk(&mut self) {
+        self.talk.clear();
+    }
+
+    // ----- Apps and windows -----
+
+    pub(super) fn apps(&mut self) -> Result<Arc<Vec<App>>> {
+        if let Some((time, list)) = &self.apps
+            && time.elapsed() < APPS_LIMIT
+        {
+            return Ok(Arc::clone(list));
+        }
+        let list = Arc::new(apps::list()?);
+        self.apps = Some((Instant::now(), Arc::clone(&list)));
+        Ok(list)
+    }
+
+    pub(super) fn find_app(&mut self, name: &str) -> Result<App> {
+        let list = self.apps()?;
+        match apps::choose(name, &list) {
+            Err(Error::Failed(_)) => apps::choose(&apps::plain_name(name), &list),
+            result => result,
+        }
+        .cloned()
+        .inspect_err(|error| {
+            // A model may know which app "the calculator app" is.
+            self.name_unknown = matches!(error, Error::Failed(_));
+        })
+    }
+
+    pub(super) fn close_app(&mut self, name: &str) -> Result<Outcome> {
+        let app = self.find_app(name)?;
+        let open = window::list()
+            .into_iter()
+            .find(|&id| app.owns(id) && !window::is_ours(id));
+        let Some(id) = open else {
+            return Ok(Outcome::Done(format!("{} is not open.", app.name)));
+        };
+        safety::check_window(&window::describe(id)?)?;
+        window::activate(id)?;
+        let target = self.target(Some(id))?;
+        self.change_window(&target, crate::commands::WindowChange::Close)
+    }
+
+    // ----- Files -----
+
+    pub(super) fn create_folder(&mut self, name: &str, place: Folder) -> Result<Outcome> {
+        let path = files::check_new_folder(name, place)?;
+        // The user named it. Nothing can be overwritten.
+        let cleared = Verdict::MEDIUM
+            .clear(self.was_ordered(name))
+            .ok_or_else(super::expired)?;
+        self.begin_action(cleared)?;
+        files::create_folder(&path)?;
+        self.mark_sent()?;
+        let place = format!("{place:?}");
+        Ok(if path.is_dir() {
+            Outcome::Done(format!("The folder \"{name}\" is in {place} now."))
+        } else {
+            Outcome::Unconfirmed(format!("I asked Windows to make \"{name}\" in {place}."))
+        })
+    }
+
+    pub(super) fn open_file(&mut self, name: &str, place: Option<Folder>) -> Result<Outcome> {
+        let path = files::find(name, place)?;
+        self.begin_low_risk()?;
+        apps::launch_document(&path)?;
+        self.mark_sent()?;
+        let part = |part: Option<&std::ffi::OsStr>| {
+            part.map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        let (file, stem) = (part(path.file_name()), part(path.file_stem()));
+        let stem = stem.to_lowercase();
+        let found = stop::wait_for(OPEN_LIMIT, || {
+            Ok(window::foreground().filter(|&id| window::title(id).to_lowercase().contains(&stem)))
+        })?;
+        Ok(match found {
+            Some(_) => Outcome::Done(format!("{file} is open.")),
+            None => Outcome::Unconfirmed(format!(
+                "I asked Windows to open {file}, but I cannot see it yet."
+            )),
+        })
+    }
+
+    // ----- VS Code -----
+
+    /// "Run Without Debugging" for the open project. VS Code itself asks
+    /// first if the folder is not trusted. No terminal gets a command.
+    pub(super) fn run_project(&mut self, target: Option<WindowId>) -> Result<Outcome> {
+        let is_code = |id: WindowId| {
+            window::describe(id).is_ok_and(|w| w.exe == "code.exe" && !w.title.is_empty())
+        };
+        let id = target
+            .filter(|&id| is_code(id))
+            .or_else(|| window::list().into_iter().find(|&id| is_code(id)))
+            .ok_or_else(|| {
+                Error::failed("VS Code is not open. Say: open VS Code and run my project.")
+            })?;
+        window::activate(id)?;
+        // It may still be starting.
+        let open = stop::wait_for(Duration::from_secs(12), || {
+            Ok(project_of(&window::title(id)))
+        })?;
+        let Some(project) = open else {
+            return Err(Error::failed(
+                "no project is open in VS Code. Open your project folder there first.",
+            ));
+        };
+        stop::sleep(Duration::from_millis(400))?;
+        let target = self.target(Some(id))?;
+        let keys = KeyCombo {
+            label: "Ctrl+F5".into(),
+            keys: vec![0x11, 0x74],
+            rule: KeyRule::Anywhere,
+        };
+        let action = format!("run the project \"{project}\" in VS Code");
+        // Clearly part of the command: "run my project". If a model chose
+        // this, the user is asked.
+        let named = self.was_ordered("run") || self.was_ordered("start");
+        let cleared = if named {
+            Verdict::MEDIUM.clear(true).ok_or_else(super::expired)?
+        } else {
+            self.permission(&target, Verdict::MEDIUM, action, "run")?.0
+        };
+        let before = self.screen.read(id)?;
+        self.confirm_target(&target)?;
+        self.begin_action(cleared)?;
+        input::press(&keys.keys)?;
+        self.mark_sent()?;
+        let screen = &mut self.screen;
+        let changed = stop::wait_for(SETTLE_LIMIT * 2, || {
+            if window::foreground() != Some(id) {
+                return Ok(Some(()));
+            }
+            Ok(verify::screen_changed(&before, &screen.read(id)?).then_some(()))
+        })?;
+        let asks = self.screen.focus(id)?.is_some_and(|focus| {
+            focus.control.kind == "Edit" && focus.control.class_name.contains("input")
+        });
+        Ok(match changed {
+            Some(()) if asks => Outcome::Unconfirmed(format!(
+                "VS Code asks how to run \"{project}\". Choose it there once."
+            )),
+            Some(()) => Outcome::Done(format!("\"{project}\" is running in VS Code.")),
+            None => Outcome::Unconfirmed(format!(
+                "I told VS Code to run \"{project}\", but I saw no change. Please check."
+            )),
+        })
+    }
+
+    // ----- Small facts about now -----
+
+    pub(super) fn tell(&mut self, command: &Command) -> Result<Outcome> {
+        let now = unsafe { GetLocalTime() };
+        Ok(Outcome::Answer(match command {
+            Command::Time => clock(now.wHour, now.wMinute),
+            Command::Date => calendar(now.wDayOfWeek, now.wDay, now.wMonth, now.wYear),
+            Command::Battery => {
+                let mut power = SYSTEM_POWER_STATUS::default();
+                let known = unsafe { GetSystemPowerStatus(&mut power) }.is_ok();
+                match power.BatteryLifePercent {
+                    percent @ 0..=100 if known => {
+                        let charging = if power.ACLineStatus == 1 {
+                            " The charger is connected."
+                        } else {
+                            ""
+                        };
+                        format!("The battery is at {percent} percent.{charging}")
+                    }
+                    _ => "This computer has no battery.".into(),
+                }
+            }
+            Command::Answer(text) => text.clone(),
+            _ => return Err(super::expired()),
+        }))
+    }
+}
+
+fn clock(hour: u16, minute: u16) -> String {
+    let half = if hour < 12 { "AM" } else { "PM" };
+    let shown = match hour % 12 {
+        0 => 12,
+        other => other,
+    };
+    format!("It is {shown}:{minute:02} {half}.")
+}
+
+fn calendar(weekday: u16, day: u16, month: u16, year: u16) -> String {
+    const DAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let weekday = DAYS.get(usize::from(weekday)).unwrap_or(&"");
+    let month = MONTHS
+        .get(usize::from(month).wrapping_sub(1))
+        .unwrap_or(&"");
+    format!("Today is {weekday}, {day} {month} {year}.")
+}
+
+fn is_unsure(answer: &str) -> bool {
+    let answer = answer.to_lowercase();
+    ["not sure", "don't know", "do not know", "cannot answer"]
+        .iter()
+        .any(|part| answer.contains(part))
+}
+
+/// "main.py - shop - Visual Studio Code" is the project "shop".
+fn project_of(title: &str) -> Option<String> {
+    let rest = title.split(VS_CODE).next()?.trim_end_matches([' ', '-']);
+    let project = rest.rsplit(" - ").next()?.trim();
+    let project = project.trim_start_matches(['\u{25cf}', ' ']);
+    let none = ["", "Welcome", "Get Started", "Settings"].contains(&project)
+        || !title.contains(VS_CODE)
+        || project.starts_with("Untitled");
+    (!none).then(|| project.to_string())
+}
+
+/// For the progress line.
+fn spoken(command: &Command) -> String {
+    match command {
+        Command::OpenApp(name) => format!("open {name}"),
+        Command::CloseApp(name) => format!("close {name}"),
+        Command::OpenFile { name, .. } => format!("open {name}"),
+        Command::CreateFolder { name, .. } => format!("make the folder {name}"),
+        other => other.kind().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_and_date_sound_natural() {
+        assert_eq!(clock(0, 5), "It is 12:05 AM.");
+        assert_eq!(clock(12, 0), "It is 12:00 PM.");
+        assert_eq!(clock(15, 45), "It is 3:45 PM.");
+        assert_eq!(
+            calendar(3, 30, 12, 2026),
+            "Today is Wednesday, 30 December 2026."
+        );
+    }
+
+    #[test]
+    fn the_project_comes_from_the_window_title() {
+        for (title, project) in [
+            ("main.py - shop - Visual Studio Code", Some("shop")),
+            ("\u{25cf} main.py - shop - Visual Studio Code", Some("shop")),
+            ("shop - Visual Studio Code", Some("shop")),
+            ("Welcome - Visual Studio Code", None),
+            ("Visual Studio Code", None),
+            ("\u{25cf} Untitled-1 - Visual Studio Code", None),
+            ("shop - Notepad", None),
+        ] {
+            assert_eq!(project_of(title).as_deref(), project, "{title}");
+        }
+    }
+}

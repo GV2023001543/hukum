@@ -31,6 +31,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 cpal = "0.18.2"
 sha2 = "0.11.3"
 whisper-rs = "0.16.0"
+sherpa-onnx = "2.0.4"
 
 [profile.release]
 lto = "thin"

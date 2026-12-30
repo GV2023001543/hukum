@@ -70,6 +70,14 @@ pub fn network(what: &'static str) {
     tracing::info!(target: TARGET, what, "AI service");
 }
 
+pub fn engine(what: &'static str) {
+    tracing::info!(target: TARGET, what, "local AI");
+}
+
+pub fn voice(what: &'static str) {
+    tracing::info!(target: TARGET, what, "voice");
+}
+
 pub fn answer(what: &'static str) {
     tracing::info!(target: TARGET, what, "question");
 }
@@ -96,6 +104,7 @@ pub fn outcome(outcome: &Outcome) -> &'static str {
         Outcome::Unconfirmed(_) => "not confirmed",
         Outcome::Choices { .. } => "choices shown",
         Outcome::Numbers(_) => "numbers shown",
+        Outcome::Answer(_) => "answered",
     };
     tracing::info!(target: TARGET, outcome, "outcome");
     outcome

@@ -1,0 +1,1752 @@
+//! Understands how people really speak: "could you open notepad and turn the
+//! sound down, please". Fixed rules come first. They are instant and always
+//! give the same result. Only what they do not know goes to the local AI,
+//! which chooses one label from a list. Rust checks that label again.
+
+use crate::commands::{
+    self, Command, Direction, Folder, SettingsPage, Volume, WindowChange, check_url, parse_keys,
+};
+use crate::router;
+
+/// What the local AI may answer.
+pub const LABELS: &[&str] = &[
+    "open_app",
+    "open_folder",
+    "open_settings",
+    "open_website",
+    "web_search",
+    "volume_up",
+    "volume_down",
+    "mute",
+    "scroll_up",
+    "scroll_down",
+    "minimize",
+    "maximize",
+    "close_window",
+    "save",
+    "copy",
+    "paste",
+    "undo",
+    "select_all",
+    "create_folder",
+    "run_project",
+    "on_screen",
+    "chat",
+    "fact",
+    "explain",
+    "task",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sorted {
+    pub label: String,
+    pub detail: String,
+}
+
+/// What to do with a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Plan {
+    /// Built-in commands, in this order. `sure` is false if the local AI
+    /// chose one of them.
+    Commands { list: Vec<Command>, sure: bool },
+    /// One action on something in the window.
+    OnScreen,
+    /// Small talk, or a short question for the local AI.
+    Chat,
+    /// A question that needs a better model.
+    Explain,
+    /// Work with several steps.
+    Task,
+}
+
+/// Is this app in the Start menu?
+pub type AppExists<'a> = &'a dyn Fn(&str) -> bool;
+
+const FILLERS_BEFORE: &[&str] = &[
+    "please",
+    "can you",
+    "could you",
+    "would you",
+    "will you",
+    "can u",
+    "i want you to",
+    "i need you to",
+    "i would like you to",
+    "i'd like you to",
+    "i want to",
+    "i would like to",
+    "i'd like to",
+    "i need to",
+    "kindly",
+    "just",
+    "now",
+    "okay",
+    "ok",
+    "so",
+    "um",
+    "uh",
+    "and",
+    "then",
+    "also",
+    "quickly",
+    "go ahead and",
+    "let's",
+    "help me",
+];
+const GREETINGS: &[&str] = &["hey", "hi", "hello", "yo"];
+const FILLERS_AFTER: &[&str] = &[
+    "please",
+    "for me",
+    "right now",
+    "thanks",
+    "thank you",
+    "now",
+    "a bit",
+    "a little",
+    "a little bit",
+    "quickly",
+    "if you can",
+    "real quick",
+    "okay",
+    "ok",
+];
+
+/// How people and the speech model say or spell the name.
+const NAMES: &[&str] = &[
+    "hukum", "hukam", "hookum", "hookem", "hucum", "hokum", "hukkum", "hookam", "hookim", "hukim",
+    "hoocum", "hukem", "hoo come", "who come", "hook um", "hook 'em", "hook em", "who come",
+    "hu kum", "hoo kum", "hulkum", "hoku", "huku", "ukum", "hukom", "hookom", "houkum", "hakum",
+    "hockum", "hukums", "hooka", "hookah",
+];
+
+fn is_edge(c: char) -> bool {
+    c.is_whitespace() || ",.!?;:\u{2026}-\u{2013}\u{2014}\"".contains(c)
+}
+
+/// The rest after `start`, if the text begins with these whole words.
+fn after<'a>(text: &'a str, start: &str) -> Option<&'a str> {
+    let text = text.trim_start_matches(is_edge);
+    let head = text.get(..start.len())?;
+    let rest = &text[start.len()..];
+    let whole = rest
+        .chars()
+        .next()
+        .is_none_or(|c| !c.is_alphanumeric() && c != '\'');
+    (head.eq_ignore_ascii_case(start) && whole).then_some(rest)
+}
+
+fn before<'a>(text: &'a str, end: &str) -> Option<&'a str> {
+    let text = text.trim_end_matches(is_edge);
+    let at = text.len().checked_sub(end.len())?;
+    let tail = text.get(at..)?;
+    let rest = &text[..at];
+    let whole = rest
+        .chars()
+        .next_back()
+        .is_none_or(|c| !c.is_alphanumeric());
+    (tail.eq_ignore_ascii_case(end) && whole).then_some(rest)
+}
+
+fn after_any<'a>(text: &'a str, starts: &[&str]) -> Option<&'a str> {
+    starts
+        .iter()
+        .filter_map(|s| after(text, s))
+        .min_by_key(|rest| rest.len())
+}
+
+/// Removes "Hukum" at the start. `None` if it is not there.
+pub fn without_name(text: &str) -> Option<&str> {
+    let rest = after_any(
+        text,
+        &["hey", "ok", "okay", "hi", "hello", "yo", "a", "the", "oh"],
+    )
+    .unwrap_or(text);
+    after_any(rest, NAMES)
+        .or_else(|| after_any(text, NAMES))
+        .map(|rest| rest.trim_matches(is_edge))
+}
+
+/// Without the name, politeness and the full stop. What is typed into a text
+/// box stays exactly as it is.
+pub fn clean(text: &str) -> &str {
+    let mut text = without_name(text).unwrap_or(text).trim();
+    // "hello there" is a greeting. "hello, open notepad" is more.
+    if let Some(rest) = after_any(text, GREETINGS)
+        && rest.split_whitespace().count() > 1
+    {
+        text = rest.trim_matches(is_edge);
+    }
+    loop {
+        let rest = after_any(text, FILLERS_BEFORE).map(|r| r.trim_start_matches(is_edge));
+        match rest {
+            Some(rest) if !rest.is_empty() => text = rest,
+            _ => break,
+        }
+    }
+    if after(text, "type").is_some() {
+        return text;
+    }
+    loop {
+        text = text.trim_end_matches(is_edge);
+        let rest = FILLERS_AFTER.iter().filter_map(|end| before(text, end));
+        match rest.min_by_key(|rest| rest.len()) {
+            Some(rest) if !rest.trim_matches(is_edge).is_empty() => text = rest,
+            _ => return text,
+        }
+    }
+}
+
+/// Lower case, single spaces, no marks at the edges of words.
+fn plain(text: &str) -> String {
+    text.to_lowercase()
+        .replace('\u{2019}', "'")
+        .split_whitespace()
+        .map(|word| word.trim_matches(|c: char| ",.!?;:\"".contains(c)))
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+const ARTICLES: &[&str] = &["the", "my", "a", "an", "your", "this", "that"];
+
+fn no_article(text: &str) -> &str {
+    let mut text = text.trim_matches(is_edge);
+    while let Some(rest) = after_any(text, ARTICLES) {
+        let rest = rest.trim_matches(is_edge);
+        if rest.is_empty() {
+            break;
+        }
+        text = rest;
+    }
+    text
+}
+
+fn folder(text: &str) -> Option<Folder> {
+    let text = plain(no_article(text));
+    let text = text.strip_suffix(" folder").unwrap_or(&text);
+    Some(match text {
+        "downloads" | "download" | "downloaded files" => Folder::Downloads,
+        "documents" | "document" | "docs" => Folder::Documents,
+        "desktop" => Folder::Desktop,
+        _ => return None,
+    })
+}
+
+fn settings(text: &str) -> Option<SettingsPage> {
+    let text = plain(no_article(text))
+        .replace("wi-fi", "wifi")
+        .replace("wi fi", "wifi");
+    let text = text
+        .strip_suffix(" settings")
+        .or_else(|| text.strip_suffix(" options"))
+        .unwrap_or(&text);
+    Some(match text {
+        "bluetooth" => SettingsPage::Bluetooth,
+        "wifi" | "wireless" | "network" => SettingsPage::Wifi,
+        "display" | "screen" | "monitor" | "brightness" => SettingsPage::Display,
+        _ => return None,
+    })
+}
+
+/// "wikipedia dot org" and "github.com", but not "report.txt".
+fn website(text: &str) -> Option<String> {
+    let text = no_article(text)
+        .to_lowercase()
+        .replace(" dot ", ".")
+        .replace(" slash ", "/");
+    let text = text.trim_matches(is_edge);
+    let text = text
+        .strip_suffix(" website")
+        .or_else(|| text.strip_suffix(" page"))
+        .unwrap_or(text);
+    if text.contains(char::is_whitespace) {
+        return None;
+    }
+    if text.contains("://") {
+        return check_url(text).ok();
+    }
+    let host = text.split(['/', '?', '#']).next()?;
+    let ending = host.rsplit_once('.')?.1;
+    let known = [
+        "com", "org", "net", "in", "io", "ai", "dev", "gov", "edu", "co", "uk", "us", "app", "de",
+        "fr", "info", "me", "tv", "eu",
+    ];
+    known
+        .contains(&ending)
+        .then(|| check_url(&format!("https://{text}")).ok())
+        .flatten()
+}
+
+/// A document the user names with its ending.
+fn document(text: &str) -> Option<Command> {
+    let explicit = after_any(no_article(text), &["file", "document"])
+        .map(|rest| after_any(rest, &["called", "named"]).unwrap_or(rest));
+    let name = explicit.unwrap_or(text).trim_matches(is_edge);
+    let (name, place) = split_place(name);
+    let name = no_article(name).trim_matches(is_edge);
+    if name.contains([',', ';']) || name.split_whitespace().count() > 8 {
+        return None;
+    }
+    let known = crate::files::is_document(name);
+    (known || (explicit.is_some() && !name.is_empty())).then(|| Command::OpenFile {
+        name: name.to_string(),
+        place,
+    })
+}
+
+/// "Invoices in my documents" is ("Invoices", Documents).
+fn split_place(text: &str) -> (&str, Option<Folder>) {
+    for word in ["in", "on", "inside", "to", "from", "under", "at"] {
+        let mark = format!(" {word} ");
+        let lower = text.to_ascii_lowercase();
+        if let Some(at) = lower.rfind(&mark)
+            && let Some(place) = folder(&text[at + mark.len()..])
+        {
+            return (text[..at].trim_matches(is_edge), Some(place));
+        }
+    }
+    (text, None)
+}
+
+fn create_folder(text: &str) -> Option<Command> {
+    let rest = after_any(text, &["create", "make", "add", "new", "set up"])?;
+    let rest = after(rest, "me").unwrap_or(rest);
+    let rest = no_article(rest);
+    let rest = after_any(rest, &["new", "empty"]).unwrap_or(rest);
+    let (rest, early) = match after_any(rest, &["folder", "directory"]) {
+        Some(rest) => (rest, None),
+        // "a Taxes folder on the desktop"
+        None => {
+            let lower = rest.to_ascii_lowercase();
+            let at = lower.find(" folder")?;
+            let name = rest[..at].trim_matches(is_edge);
+            if name.split_whitespace().count() > 4 {
+                return None;
+            }
+            (&rest[at + 7..], Some(name))
+        }
+    };
+    // "on my desktop named Trip" and "named Trip on my desktop"
+    let mut place = None;
+    let mut rest = rest.trim_matches(is_edge);
+    let named = ["called", "named", "with the name", "name", "titled"];
+    if let Some(at) = named
+        .iter()
+        .filter_map(|n| rest.to_ascii_lowercase().find(&format!(" {n} ")))
+        .min()
+        && let (_, Some(found)) = split_place(&format!("x {}", &rest[..at]))
+    {
+        place = Some(found);
+        rest = &rest[at..];
+    }
+    let rest = after_any(rest, &named)
+        .unwrap_or(rest)
+        .trim_matches(is_edge);
+    let (name, later) = if rest.is_empty() {
+        ("", None)
+    } else if let (_, Some(found)) = split_place(&format!("x {rest}"))
+        && after_any(rest, &["in", "on", "inside", "to", "under", "at"])
+            .is_some_and(|r| folder(r).is_some())
+    {
+        ("", Some(found))
+    } else {
+        split_place(rest)
+    };
+    let name = early.unwrap_or(name).trim_matches(is_edge);
+    Some(Command::CreateFolder {
+        name: name.to_string(),
+        place: place.or(later).unwrap_or(Folder::Desktop),
+    })
+}
+
+fn number(text: &str) -> Option<u8> {
+    const TENS: &[(&str, u8)] = &[
+        ("zero", 0),
+        ("five", 5),
+        ("ten", 10),
+        ("fifteen", 15),
+        ("twenty", 20),
+        ("twenty five", 25),
+        ("thirty", 30),
+        ("forty", 40),
+        ("fifty", 50),
+        ("sixty", 60),
+        ("seventy", 70),
+        ("seventy five", 75),
+        ("eighty", 80),
+        ("ninety", 90),
+        ("one hundred", 100),
+        ("a hundred", 100),
+        ("hundred", 100),
+        ("full", 100),
+        ("max", 100),
+        ("maximum", 100),
+        ("half", 50),
+    ];
+    let text = text.trim_end_matches('%').trim();
+    let text = text.strip_suffix(" percent").unwrap_or(text);
+    let text = text
+        .strip_suffix(" per cent")
+        .unwrap_or(text)
+        .replace('-', " ");
+    text.parse()
+        .ok()
+        .or_else(|| TENS.iter().find(|(word, _)| *word == text).map(|(_, n)| *n))
+        .filter(|n| *n <= 100)
+}
+
+fn volume(text: &str) -> Option<Volume> {
+    let words: Vec<&str> = text.split(' ').collect();
+    if words.len() > 9 {
+        return None;
+    }
+    let has = |any: &[&str]| words.iter().any(|w| any.contains(w));
+    let sound = has(&["volume", "sound", "audio"]);
+    let subject = sound
+        || has(&[
+            "it", "music", "song", "video", "speaker", "speakers", "that",
+        ]);
+    if has(&["volume"]) {
+        for mark in [" to ", " at ", "volume "] {
+            if let Some((_, level)) = text.rsplit_once(mark)
+                && let Some(level) = number(level)
+            {
+                return Some(Volume::To(level));
+            }
+        }
+    }
+    if has(&["unmute"]) || (sound && text.contains("back on")) || text == "turn the sound on" {
+        return Some(Volume::Unmute);
+    }
+    let verb = words[0];
+    if verb == "mute" || verb == "silence" || (sound && verb == "turn" && has(&["off"])) {
+        return Some(Volume::Mute);
+    }
+    let turns = ["turn", "put", "bring", "crank"].contains(&verb) && subject;
+    let up = has(&["louder"])
+        || (turns && has(&["up"]))
+        || (sound && has(&["up", "increase", "raise", "higher"]));
+    let down = has(&["quieter", "softer"])
+        || (turns && has(&["down"]))
+        || (sound && has(&["down", "decrease", "lower", "reduce"]))
+        || ["it's too loud", "it is too loud", "too loud"].contains(&text);
+    match (up, down) {
+        (true, false) => Some(Volume::Up),
+        (false, true) => Some(Volume::Down),
+        _ => None,
+    }
+}
+
+fn scroll(text: &str) -> Option<Direction> {
+    let words: Vec<&str> = text.split(' ').collect();
+    let known = [
+        "scroll", "go", "page", "move", "up", "down", "the", "this", "a", "bit", "little", "more",
+        "further", "on", "slightly", "again",
+    ];
+    let ok = (words[0] == "scroll"
+        || (words[0] == "page" && words.len() == 2)
+        || (["go", "move"].contains(&words[0]) && words.contains(&"page")))
+        && words.iter().all(|w| known.contains(w));
+    match (ok, words.contains(&"up"), words.contains(&"down")) {
+        (true, true, false) => Some(Direction::Up),
+        (true, false, true) => Some(Direction::Down),
+        _ => None,
+    }
+}
+
+/// Fixed phrases without a name in them.
+fn fixed(text: &str) -> Option<Command> {
+    let keys = |keys| parse_keys(keys).ok().map(Command::Press);
+    let without = |words: &str, small: &[&str]| -> String {
+        words
+            .split(' ')
+            .filter(|w| !small.contains(w))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let core = without(
+        text,
+        &[
+            "the", "this", "my", "that", "it", "current", "all", "of", "and", "a", "an", "active",
+        ],
+    );
+    Some(match core.as_str() {
+        "minimize" | "minimise" | "minimize window" | "minimise window" | "hide window"
+        | "shrink window" => Command::Window(WindowChange::Minimize),
+        "maximize"
+        | "maximise"
+        | "maximize window"
+        | "maximise window"
+        | "full screen"
+        | "make full screen"
+        | "make window full screen"
+        | "make window bigger"
+        | "make window full size"
+        | "enlarge window"
+        | "make window larger"
+        | "make window as big as possible" => Command::Window(WindowChange::Maximize),
+        "close window" | "shut window" | "close app" | "quit app" | "exit app"
+        | "close program" => Command::Window(WindowChange::Close),
+        "close" | "quit" | "exit" if text != core => Command::Window(WindowChange::Close),
+        "save" | "save file" | "save document" | "save changes" | "save work" | "save page" => {
+            return keys("ctrl+s");
+        }
+        "copy" | "copy text" | "copy selection" => return keys("ctrl+c"),
+        "paste" | "paste here" | "paste text" => return keys("ctrl+v"),
+        "undo" | "undo last change" | "undo last step" => return keys("ctrl+z"),
+        "redo" => return keys("ctrl+y"),
+        "select" | "select everything" | "select text"
+            if text != "select" && text != "select this" =>
+        {
+            return keys("ctrl+a");
+        }
+        "new tab" | "open new tab" => return keys("ctrl+t"),
+        "next tab" | "go to next tab" => return keys("ctrl+tab"),
+        "previous tab" | "go to previous tab" | "last tab" => return keys("ctrl+shift+tab"),
+        "go back" | "back" => return keys("alt+left"),
+        "go forward" => return keys("alt+right"),
+        "refresh" | "reload" | "refresh page" | "reload page" => return keys("f5"),
+        "show numbers" => Command::ShowNumbers,
+        "what time is" | "what's time" | "what is time" | "tell me time" | "time"
+        | "what time is now" | "what's time now" | "what is time now" => Command::Time,
+        "what day is"
+        | "what day is today"
+        | "what's date"
+        | "what is date"
+        | "what's today's date"
+        | "what is today's date"
+        | "what's date today"
+        | "what is date today"
+        | "tell me date"
+        | "today's date"
+        | "date"
+        | "what date is"
+        | "what date is today" => Command::Date,
+        "how much battery is left"
+        | "how much battery do i have"
+        | "battery"
+        | "battery level"
+        | "what's battery level"
+        | "what is battery level"
+        | "how much battery is remaining"
+        | "how much battery do i have left" => Command::Battery,
+        _ => return None,
+    })
+}
+
+const PROJECT_WORDS: &[&str] = &[
+    "project",
+    "code",
+    "program",
+    "app",
+    "application",
+    "script",
+    "server",
+    "website",
+];
+
+fn run_project(text: &str) -> bool {
+    let Some(rest) = after_any(
+        text,
+        &["run", "start", "execute", "launch", "build and run"],
+    ) else {
+        return false;
+    };
+    let rest = plain(no_article(rest));
+    let rest = rest.strip_suffix(" in vs code").unwrap_or(&rest);
+    let rest = rest.strip_suffix(" in visual studio code").unwrap_or(rest);
+    // "my python project" too, but "launch the app store" is an app.
+    let mut words = rest.split(' ').collect::<Vec<_>>();
+    let last = words.pop().unwrap_or_default();
+    PROJECT_WORDS.contains(&last) && words.len() <= 1
+}
+
+/// One built-in command, if the rules know this phrase for certain.
+pub fn phrase(text: &str, app_exists: AppExists) -> Option<Command> {
+    let text = clean(text);
+    let words = plain(text);
+    if words.is_empty() {
+        return None;
+    }
+    if let Some(command) = fixed(&words) {
+        return Some(command);
+    }
+    if let Some(answer) = sum(text) {
+        return Some(Command::Answer(answer));
+    }
+    if let Some(change) = volume(&words) {
+        return Some(Command::Volume(change));
+    }
+    if let Some(direction) = scroll(&words) {
+        return Some(Command::Scroll(direction));
+    }
+    if run_project(text) {
+        return Some(Command::RunProject);
+    }
+    if let Some(command) = create_folder(text) {
+        return Some(command);
+    }
+    if let Some(rest) = after_any(
+        text,
+        &[
+            "search for",
+            "search the web for",
+            "search google for",
+            "google",
+            "look up",
+            "search the internet for",
+            "search online for",
+            "find online",
+        ],
+    ) {
+        let rest = rest.trim_matches(is_edge);
+        let rest = before(rest, "on google")
+            .or_else(|| before(rest, "on the web"))
+            .or_else(|| before(rest, "online"))
+            .unwrap_or(rest)
+            .trim();
+        // "google chrome" is an app.
+        if !rest.is_empty() && plain(rest) != "chrome" {
+            return Some(Command::Search(rest.to_string()));
+        }
+    }
+    if let Some(rest) = after_any(text, &["close", "quit", "exit", "shut down", "kill"]) {
+        let name = no_article(rest);
+        if after(text, "close").is_some()
+            || after(text, "quit").is_some()
+            || after(text, "exit").is_some()
+        {
+            let name = before(name, "window").unwrap_or(name).trim();
+            if !name.is_empty() && app_exists(name) {
+                return Some(Command::CloseApp(name.to_string()));
+            }
+        }
+    }
+    let opens = after_any(text, &["open", "open up"]);
+    let shows = after_any(
+        text,
+        &[
+            "launch",
+            "start",
+            "start up",
+            "fire up",
+            "bring up",
+            "run",
+            "show me",
+            "show",
+            "go to",
+            "take me to",
+            "switch to",
+            "navigate to",
+            "visit",
+            "pull up",
+            "bring me to",
+            "i need",
+            "get me",
+            "give me",
+        ],
+    );
+    let target = opens.or(shows)?.trim_matches(is_edge);
+    let name = no_article(target);
+    if name.is_empty() {
+        return None;
+    }
+    if let Some(folder) = folder(target) {
+        return Some(Command::OpenFolder(folder));
+    }
+    if let Some(page) = settings(target)
+        && (opens.is_some() || plain(name).contains("settings"))
+    {
+        return Some(Command::OpenSettings(page));
+    }
+    if let Some(url) = website(target) {
+        return Some(Command::OpenUrl(url));
+    }
+    if app_exists(name) {
+        return Some(Command::OpenApp(name.to_string()));
+    }
+    if opens.is_some() {
+        return document(target);
+    }
+    None
+}
+
+/// Zero to twenty and the tens, as the speech model may write them.
+fn quantity(word: &str) -> Option<f64> {
+    const WORDS: &[&str] = &[
+        "zero",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
+        "twenty",
+    ];
+    let plain = word.replace(',', "");
+    if plain.starts_with(|c: char| c.is_ascii_digit()) || plain.starts_with('.') {
+        return plain.parse().ok();
+    }
+    WORDS
+        .iter()
+        .position(|w| *w == word)
+        .map(|n| n as f64)
+        .or_else(|| number(word).map(f64::from))
+}
+
+/// Sums are worked out here, because a small model gets them wrong.
+fn sum(text: &str) -> Option<String> {
+    let start = [
+        "what is",
+        "what's",
+        "how much is",
+        "calculate",
+        "work out",
+        "whats",
+        "compute",
+    ];
+    let asked = after_any(text, &start).unwrap_or(text);
+    let mut line = format!(" {} ", plain(asked));
+    for (from, to) in [
+        (" multiplied by ", " * "),
+        (" divided by ", " / "),
+        (" times ", " * "),
+        (" plus ", " + "),
+        (" minus ", " - "),
+        (" over ", " / "),
+        (" x ", " * "),
+        (" × ", " * "),
+        (" ÷ ", " / "),
+        (" percent of ", " % "),
+        ("% of ", " % "),
+    ] {
+        line = line.replace(from, to);
+    }
+    let shown = line.trim().to_string();
+    if let Some(rest) = line.trim().strip_prefix("the square root of ") {
+        return root(rest);
+    }
+    if let Some(rest) = line.trim().strip_prefix("square root of ") {
+        return root(rest);
+    }
+    for mark in ["+", "*", "/"] {
+        line = line.replace(mark, &format!(" {mark} "));
+    }
+    let words: Vec<&str> = line.split_whitespace().collect();
+    if words.len() < 3 || words.len() % 2 == 0 || words.len() > 15 {
+        return None;
+    }
+    let mut terms = vec![quantity(words[0])?];
+    let mut signs = Vec::new();
+    for pair in words[1..].chunks(2) {
+        let next = quantity(pair[1])?;
+        let last = terms.last_mut()?;
+        match pair[0] {
+            "*" => *last *= next,
+            "/" if next == 0.0 => return Some("Nothing can be divided by zero.".into()),
+            "/" => *last /= next,
+            "%" => *last = *last / 100.0 * next,
+            sign @ ("+" | "-") => {
+                signs.push(if sign == "+" { 1.0 } else { -1.0 });
+                terms.push(next);
+            }
+            _ => return None,
+        }
+    }
+    let rest = terms[1..]
+        .iter()
+        .zip(&signs)
+        .map(|(term, sign)| term * sign);
+    let result = terms[0] + rest.sum::<f64>();
+    let shown = shown
+        .replace(" % ", " percent of ")
+        .replace(" * ", " times ")
+        .replace(" / ", " divided by ")
+        .replace(" + ", " plus ")
+        .replace(" - ", " minus ");
+    Some(format!("{shown} is {}.", tidy_number(result)?))
+}
+
+fn root(of: &str) -> Option<String> {
+    let value = quantity(of.trim())?;
+    let result = tidy_number(value.sqrt())?;
+    Some(format!("The square root of {} is {result}.", of.trim()))
+}
+
+/// At most four digits after the point.
+fn tidy_number(value: f64) -> Option<String> {
+    if !value.is_finite() || value.abs() >= 1e15 {
+        return None;
+    }
+    let text = format!("{value:.4}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    Some(if text == "-0" { "0" } else { text }.to_string())
+}
+
+/// Where a request may be divided. Longer ones first.
+const JOINTS: &[&str] = &[
+    ", and then ",
+    " and then ",
+    ", then ",
+    " then ",
+    ", and ",
+    " and also ",
+    " and ",
+    ". ",
+    ", ",
+    "; ",
+    "? ",
+    "! ",
+];
+
+/// The parts, each with the joint before it.
+fn split(text: &str) -> Vec<(&str, &str)> {
+    let mut parts = Vec::new();
+    let (mut start, mut joint) = (0, "");
+    let lower = text.to_ascii_lowercase();
+    let mut at = 0;
+    while at < text.len() {
+        let found = JOINTS.iter().find(|j| lower[at..].starts_with(**j));
+        match found {
+            Some(found) => {
+                parts.push((joint, &text[start..at]));
+                joint = &text[at..at + found.len()];
+                at += found.len();
+                start = at;
+            }
+            None => at += text[at..].chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    parts.push((joint, &text[start..]));
+    parts
+}
+
+/// "click on the Save button" is Save.
+fn click(text: &str) -> Option<Command> {
+    const KEYS: &[&str] = &[
+        "win", "windows", "alt", "ctrl", "control", "shift", "cmd", "command", "fn", "super",
+        "option", "key", "keys", "delete", "del", "power",
+    ];
+    let clicks = after_any(text, &["click", "click on", "tap", "tap on"]);
+    let presses = after_any(text, &["press", "press on", "hit", "push"]);
+    let rest = clicks.or(presses)?;
+    let words = plain(rest);
+    let is_key = |w: &str| {
+        KEYS.contains(&w) || (w.starts_with('f') && w[1..].parse::<u8>().is_ok()) || w.contains('+')
+    };
+    if clicks.is_none() {
+        if let Ok(keys) = parse_keys(&words) {
+            return Some(Command::Press(keys));
+        }
+        if words.split(' ').any(is_key) {
+            return None;
+        }
+    }
+    let mut name = after(rest, "the").unwrap_or(rest).trim_matches(is_edge);
+    for end in [
+        "in this window",
+        "in the window",
+        "on the screen",
+        "on this page",
+        "here",
+    ] {
+        name = before(name, end).map_or(name, |n| n.trim_matches(is_edge));
+    }
+    for end in ["button", "link", "icon", "tab", "checkbox"] {
+        name = before(name, end).map_or(name, |n| n.trim_matches(is_edge));
+    }
+    let words = name.split_whitespace().count();
+    if name.is_empty() || words > 4 || has_second_verb(name) {
+        return None;
+    }
+    match name.parse() {
+        Ok(number) => Some(Command::ClickNumber(number)),
+        Err(_) => Some(Command::Click(name.to_string())),
+    }
+}
+
+const VERBS: &[&str] = &[
+    "write", "type", "put", "send", "email", "reply", "add", "fill", "edit", "change", "rename",
+    "move", "delete", "remove", "sort", "buy", "order", "book", "join", "attach", "find",
+    "compare", "check", "open", "close", "save", "click", "press", "select", "choose", "copy",
+    "paste", "go", "scroll", "tell", "show", "create", "make", "search", "run", "start", "stop",
+    "submit", "read", "download", "upload", "share", "post", "print", "enter", "play", "pick",
+];
+
+/// Is there more than one thing to do? "terms and conditions" is one.
+fn has_second_verb(text: &str) -> bool {
+    split(text).iter().skip(1).any(|(_, part)| {
+        let part = plain(clean(part));
+        VERBS.contains(&part.split(' ').next().unwrap_or_default())
+    })
+}
+
+/// "type Pune in the city field" is about a place on the screen.
+fn names_a_box(text: &str) -> bool {
+    let text = plain(text);
+    [" box", " field", " bar", " column", " cell"]
+        .iter()
+        .any(|end| text.ends_with(end))
+        && [" in ", " into "].iter().any(|word| text.contains(word))
+}
+
+/// The exact commands of the PRD, and the phrases above.
+fn known(text: &str, app_exists: AppExists) -> Option<Command> {
+    let words = clean(text);
+    if let Some(command) = click(words) {
+        return Some(command);
+    }
+    if after(words, "type").is_some() && names_a_box(words) {
+        return None;
+    }
+    let exact = commands::parse(clean(text)).ok();
+    match exact {
+        // The phrases know more about names.
+        Some(Command::OpenApp(name)) => phrase(text, app_exists)
+            .or_else(|| (!router::has_several_steps(&name)).then_some(Command::OpenApp(name))),
+        Some(Command::Search(words)) => phrase(text, app_exists).or(Some(Command::Search(words))),
+        Some(command) => Some(command),
+        None => phrase(text, app_exists),
+    }
+}
+
+/// Takes all the text that follows, whatever it says.
+fn is_open_ended(command: &Command) -> bool {
+    matches!(command, Command::Type(_) | Command::Search(_))
+}
+
+/// Several commands in one sentence. `None` unless every part is one.
+fn sequence(text: &str, one: &mut dyn FnMut(&str) -> Option<Command>) -> Option<Vec<Command>> {
+    let parts = split(text);
+    if parts.len() < 2 {
+        return None;
+    }
+    let mut list: Vec<Command> = Vec::new();
+    for (joint, part) in parts {
+        if part.trim_matches(is_edge).is_empty() {
+            continue;
+        }
+        if let Some(command) = one(part) {
+            list.push(command);
+            continue;
+        }
+        // "type milk and bread": the rest belongs to the text.
+        match list.last_mut() {
+            Some(Command::Type(words) | Command::Search(words)) => {
+                words.push_str(joint);
+                words.push_str(part);
+            }
+            _ => return None,
+        }
+    }
+    (list.len() > 1).then_some(list)
+}
+
+/// "I want to write something, open Notepad": first a reason, then an order.
+fn after_reason(text: &str, app_exists: AppExists) -> Option<Command> {
+    let text = without_name(text).unwrap_or(text);
+    let parts = split(text);
+    let (last, reasons) = parts.split_last()?;
+    let is_reason = |text: &str| {
+        let starts = [
+            "i want",
+            "i need",
+            "i have to",
+            "i'd like",
+            "i would like",
+            "i feel",
+            "what",
+            "i am",
+            "i'm",
+            "let me",
+            "it's",
+            "it is",
+            "my",
+            "this",
+            "that",
+            "there is",
+            "i can't",
+            "i cannot",
+        ];
+        after_any(text, &starts).is_some()
+    };
+    let all = reasons.iter().all(|(_, part)| is_reason(part));
+    if reasons.is_empty() || !all || last.0.contains("and") {
+        return None;
+    }
+    known(last.1, app_exists).filter(|command| match command {
+        Command::OpenApp(name) => app_exists(name),
+        Command::OpenFolder(_)
+        | Command::OpenSettings(_)
+        | Command::OpenUrl(_)
+        | Command::Volume(_)
+        | Command::Window(_) => true,
+        _ => false,
+    })
+}
+
+/// The commands the fixed rules are sure about.
+pub fn sure(text: &str, app_exists: AppExists) -> Option<Vec<Command>> {
+    if let Some(command) = after_reason(text, app_exists) {
+        return Some(vec![command]);
+    }
+    let text = clean(text);
+    let whole = known(text, app_exists);
+    // "type a, then b" is one command.
+    if whole
+        .as_ref()
+        .is_some_and(|c| matches!(c, Command::Type(_)))
+    {
+        return whole.map(|command| vec![command]);
+    }
+    let list = sequence(text, &mut |part| {
+        known(part, app_exists).filter(|c| match c {
+            // An unknown name in the middle is not a sure thing.
+            Command::OpenApp(name) => app_exists(name),
+            _ => true,
+        })
+    });
+    if let Some(list) = list {
+        // "search cats and dogs" has one command.
+        let useful = whole
+            .as_ref()
+            .is_none_or(|w| !is_open_ended(w) || list.len() > 1);
+        if useful {
+            return Some(list);
+        }
+    }
+    whole
+        .filter(|command| match command {
+            Command::OpenApp(name) => !router::has_several_steps(name) || app_exists(name),
+            // "Save and close" can be the name of a button.
+            Command::Click(name) => {
+                let name = name.to_lowercase();
+                ![", ", " then ", "; "]
+                    .iter()
+                    .any(|joint| name.contains(joint))
+            }
+            _ => true,
+        })
+        .map(|command| vec![command])
+}
+
+/// Words that must be in the request before a label with an effect counts.
+fn is_backed(label: &str, text: &str) -> bool {
+    let text = format!(" {} ", plain(text));
+    let any = |words: &[&str]| words.iter().any(|w| text.contains(&format!(" {w}")));
+    match label {
+        "close_window" => any(&["close", "shut", "exit", "quit", "get rid", "end this"]),
+        "save" => any(&["save", "store", "keep"]),
+        "paste" => any(&["paste", "insert", "put"]) && any(&["paste", "clipboard", "copied"]),
+        "undo" => any(&[
+            "undo",
+            "revert",
+            "take back",
+            "take that back",
+            "bring back",
+            "go back a",
+            "reverse",
+        ]),
+        "select_all" => any(&["select", "mark", "highlight"]) && any(&["all", "every", "whole"]),
+        "copy" => any(&["copy", "clipboard"]),
+        "mute" => any(&[
+            "mute", "silen", "sound", "quiet", "audio", "volume", "noise", "shut up", "hush",
+        ]),
+        "volume_up" | "volume_down" => any(&[
+            "volume", "sound", "loud", "quiet", "audio", "hear", "music", "noise", "soft", "song",
+        ]),
+        "scroll_up" | "scroll_down" => any(&[
+            "scroll", "page", "up", "down", "further", "top", "bottom", "lower", "higher",
+        ]),
+        "minimize" => {
+            any(&[
+                "minimi", "hide", "shrink", "out of", "away", "small", "down",
+            ]) && any(&["window", "this", "it", "app", "everything"])
+        }
+        "maximize" => any(&["maximi", "full", "big", "large", "whole screen"]),
+        "create_folder" => any(&["folder", "directory"]),
+        "run_project" => {
+            any(&["run", "start", "launch", "execute", "fire", "boot", "try"])
+                && any(PROJECT_WORDS)
+                && !any(&["test", "command", "install"])
+        }
+        _ => true,
+    }
+}
+
+/// Verbs that are about writing, sending or changing something.
+fn is_work(text: &str) -> bool {
+    let first = plain(text);
+    let first = first.split(' ').next().unwrap_or_default();
+    [
+        "write",
+        "type",
+        "put",
+        "send",
+        "email",
+        "message",
+        "reply",
+        "text",
+        "call",
+        "add",
+        "fill",
+        "edit",
+        "change",
+        "rename",
+        "move",
+        "delete",
+        "remove",
+        "sort",
+        "organize",
+        "organise",
+        "buy",
+        "order",
+        "book",
+        "join",
+        "attach",
+        "forward",
+        "compose",
+        "draft",
+        "translate",
+        "summarize",
+        "summarise",
+        "find",
+        "compare",
+        "check",
+    ]
+    .contains(&first)
+}
+
+/// Turn a label into a command, if the request really says that.
+fn labelled(sorted: &Sorted, text: &str, app_exists: AppExists) -> Option<Command> {
+    let label = sorted.label.as_str();
+    if !is_backed(label, text) || text.split_whitespace().count() > 14 {
+        return None;
+    }
+    let detail = no_article(sorted.detail.trim());
+    let said = || !detail.is_empty() && router::mentions(text, detail);
+    let command = match label {
+        "open_app" => {
+            // "vscode" for "vs code" is fine. A different app is not.
+            let squeeze = |t: &str| t.to_lowercase().replace([' ', '-', '.'], "");
+            let same = said() || squeeze(text).contains(&squeeze(detail));
+            if detail.is_empty() || !same || is_work(text) || !app_exists(detail) {
+                return None;
+            }
+            Command::OpenApp(detail.to_string())
+        }
+        "open_folder" => {
+            let place = folder(detail)?;
+            let named = plain(text);
+            let word = format!("{place:?}").to_lowercase();
+            if is_work(text) || !named.contains(word.trim_end_matches('s')) {
+                return None;
+            }
+            Command::OpenFolder(place)
+        }
+        "open_settings" => Command::OpenSettings(settings(detail)?),
+        "open_website" => {
+            let url = website(detail).or_else(|| website(&format!("{detail}.com")))?;
+            let host = url::Url::parse(&url).ok()?.host_str()?.to_string();
+            let name = host
+                .trim_start_matches("www.")
+                .split('.')
+                .next()?
+                .to_string();
+            let words = plain(text);
+            let goes = [
+                "go to", "open", "visit", "site", "take me", "bring", "show", "page",
+            ]
+            .iter()
+            .any(|word| words.contains(word));
+            if is_work(text) || !goes || !router::mentions(text, &name) {
+                return None;
+            }
+            // Only the front page: a longer address was not said.
+            Command::OpenUrl(format!("https://{host}/"))
+        }
+        "web_search" => Command::Search(if said() {
+            detail.to_string()
+        } else {
+            clean(text).to_string()
+        }),
+        "volume_up" => Command::Volume(Volume::Up),
+        "volume_down" => Command::Volume(Volume::Down),
+        "mute" => Command::Volume(Volume::Mute),
+        "scroll_up" => Command::Scroll(Direction::Up),
+        "scroll_down" => Command::Scroll(Direction::Down),
+        "minimize" => Command::Window(WindowChange::Minimize),
+        "maximize" => Command::Window(WindowChange::Maximize),
+        "close_window" => Command::Window(WindowChange::Close),
+        "save" => Command::Press(parse_keys("ctrl+s").ok()?),
+        "copy" => Command::Press(parse_keys("ctrl+c").ok()?),
+        "paste" => Command::Press(parse_keys("ctrl+v").ok()?),
+        "undo" => Command::Press(parse_keys("ctrl+z").ok()?),
+        "select_all" => Command::Press(parse_keys("ctrl+a").ok()?),
+        "create_folder" => create_folder(&format!("create folder {detail}"))
+            .filter(|_| router::mentions(text, split_place(detail).0))?,
+        "run_project" => Command::RunProject,
+        _ => return None,
+    };
+    Some(command)
+}
+
+/// Is it about something in the window? "tick the box", "the second one".
+fn points_at_screen(text: &str) -> bool {
+    let text = format!(" {} ", plain(text));
+    let first = text
+        .trim_start()
+        .split(' ')
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    let verbs = [
+        "select", "choose", "pick", "tick", "untick", "click", "press", "hit", "tap", "toggle",
+    ];
+    if verbs.contains(&first.as_str()) {
+        return true;
+    }
+    [
+        " click ",
+        " press ",
+        " tick ",
+        " untick ",
+        " check the ",
+        " select the ",
+        " choose ",
+        " button",
+        " box",
+        " field",
+        " checkbox",
+        " link",
+        " menu",
+        " icon",
+        " tab ",
+    ]
+    .iter()
+    .any(|w| text.contains(w))
+}
+
+fn is_question(text: &str) -> bool {
+    let text = plain(text);
+    let first = text.split(' ').next().unwrap_or_default();
+    [
+        "what", "what's", "why", "how", "who", "who's", "when", "where", "which", "is", "are",
+        "does", "do", "did", "can", "should", "explain", "tell", "describe", "define", "whats",
+    ]
+    .contains(&first)
+}
+
+/// Things that change, so an answer from memory would be wrong.
+fn is_about_now(text: &str) -> bool {
+    let text = format!(" {} ", plain(text));
+    [
+        "weather",
+        "news",
+        "price",
+        "cost",
+        "score",
+        "today",
+        "tonight",
+        "tomorrow",
+        "yesterday",
+        "latest",
+        "current",
+        "now",
+        "who won",
+        "stock",
+        "near me",
+        "buy",
+        "cheap",
+        "offer",
+        "traffic",
+        "exchange rate",
+        "this week",
+        "this year",
+        "recent",
+        "release",
+        "live",
+        "schedule",
+        "how much is",
+        "bitcoin",
+        "forecast",
+        "rain",
+        "match",
+    ]
+    .iter()
+    .any(|word| text.contains(&format!(" {word}")))
+}
+
+/// Sort a request. `ask` is the local AI. It gives `None` if it cannot help.
+pub fn plan(
+    text: &str,
+    app_exists: AppExists,
+    ask: &mut dyn FnMut(&str) -> Option<Sorted>,
+) -> Plan {
+    if let Some(list) = sure(text, app_exists) {
+        return Plan::Commands { list, sure: true };
+    }
+    let text = clean(text);
+    let Some(whole) = ask(text) else {
+        // Without the local AI: a careful guess from the words.
+        return if points_at_screen(text) && !has_second_verb(text) {
+            Plan::OnScreen
+        } else if is_question(text) {
+            Plan::Explain
+        } else if has_second_verb(text) {
+            Plan::Task
+        } else {
+            Plan::OnScreen
+        };
+    };
+
+    // Several commands, and the local AI understands each part.
+    let is_talk = matches!(
+        whole.label.as_str(),
+        "explain" | "fact" | "chat" | "web_search"
+    );
+    let mut sure = true;
+    if !is_talk && !is_question(text) {
+        let list = sequence(text, &mut |part| {
+            known(part, app_exists)
+                .filter(|c| !matches!(c, Command::OpenApp(name) if !app_exists(name)))
+                .or_else(|| {
+                    sure = false;
+                    ask(clean(part)).and_then(|sorted| {
+                        let ok = sorted.label != "web_search";
+                        ok.then(|| labelled(&sorted, part, app_exists)).flatten()
+                    })
+                })
+        });
+        if let Some(list) = list {
+            return Plan::Commands { list, sure };
+        }
+    }
+
+    let several = has_second_verb(text);
+    let from_memory = is_question(text) && whole.label == "web_search" && !is_about_now(text);
+    if !several
+        && !from_memory
+        && let Some(command) = labelled(&whole, text, app_exists)
+        && !(is_question(text) && !matches!(command, Command::Search(_)))
+    {
+        return Plan::Commands {
+            list: vec![command],
+            sure: false,
+        };
+    }
+    let words = text.split_whitespace().count();
+    let small = (is_question(text) && words <= 8 && router::mentions(text, "your"))
+        || (words <= 14 && after_any(text, &["how do you say", "translate"]).is_some());
+    match whole.label.as_str() {
+        "chat" => Plan::Chat,
+        _ if small => Plan::Chat,
+        "fact" | "web_search" if words <= 16 && !several => Plan::Chat,
+        "fact" | "explain" => Plan::Explain,
+        "on_screen" if !several => Plan::OnScreen,
+        _ if points_at_screen(text) && !several => Plan::OnScreen,
+        _ if is_question(text) => Plan::Explain,
+        _ => Plan::Task,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exists(name: &str) -> bool {
+        [
+            "notepad",
+            "calculator",
+            "vs code",
+            "visual studio code",
+            "chrome",
+            "google chrome",
+            "spotify",
+            "paint",
+            "whatsapp",
+            "word",
+            "excel",
+            "snipping tool",
+            "calculator app",
+        ]
+        .contains(&plain(name).as_str())
+    }
+
+    fn commands(text: &str) -> Vec<Command> {
+        sure(text, &exists).unwrap_or_default()
+    }
+
+    fn app(name: &str) -> Command {
+        Command::OpenApp(name.into())
+    }
+
+    #[test]
+    fn the_name_is_found_and_removed() {
+        for text in [
+            "Hukum, open Notepad.",
+            "hey Hukum open Notepad",
+            "Hookum. open Notepad",
+            "Okay, Hukum: open Notepad!",
+            "Hook 'em, open Notepad",
+        ] {
+            assert_eq!(without_name(text), Some("open Notepad"), "{text}");
+        }
+        assert_eq!(without_name("Hukum."), Some(""));
+        for text in [
+            "open Notepad",
+            "",
+            "Hukumat is a word",
+            "hook the lamp",
+            "him",
+        ] {
+            assert_eq!(without_name(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn politeness_is_removed_but_typed_text_is_not_touched() {
+        assert_eq!(
+            clean("Hukum, could you please open Notepad for me, please?"),
+            "open Notepad"
+        );
+        assert_eq!(clean("type thank you."), "type thank you.");
+        assert_eq!(clean("please"), "please");
+        assert_eq!(
+            commands("type Hello, and then bye"),
+            [Command::Type("Hello, and then bye".into())]
+        );
+    }
+
+    #[test]
+    fn everyday_phrases() {
+        let press = |keys| Command::Press(parse_keys(keys).unwrap());
+        let cases = [
+            ("Launch the calculator for me.", app("calculator")),
+            ("Bring up Chrome", app("Chrome")),
+            (
+                "open my downloads folder",
+                Command::OpenFolder(Folder::Downloads),
+            ),
+            (
+                "take me to the documents folder",
+                Command::OpenFolder(Folder::Documents),
+            ),
+            (
+                "open Bluetooth",
+                Command::OpenSettings(SettingsPage::Bluetooth),
+            ),
+            (
+                "open the Wi-Fi settings",
+                Command::OpenSettings(SettingsPage::Wifi),
+            ),
+            (
+                "go to github.com",
+                Command::OpenUrl("https://github.com".into()),
+            ),
+            (
+                "open wikipedia dot org",
+                Command::OpenUrl("https://wikipedia.org".into()),
+            ),
+            ("turn the volume up", Command::Volume(Volume::Up)),
+            ("turn it down a bit", Command::Volume(Volume::Down)),
+            ("make it louder", Command::Volume(Volume::Up)),
+            (
+                "set the volume to 30 percent",
+                Command::Volume(Volume::To(30)),
+            ),
+            ("set the volume to thirty", Command::Volume(Volume::To(30))),
+            ("volume 45%", Command::Volume(Volume::To(45))),
+            ("mute", Command::Volume(Volume::Mute)),
+            ("turn the sound off", Command::Volume(Volume::Mute)),
+            ("unmute", Command::Volume(Volume::Unmute)),
+            ("scroll down a little", Command::Scroll(Direction::Down)),
+            ("go up the page", Command::Scroll(Direction::Up)),
+            (
+                "minimize this window",
+                Command::Window(WindowChange::Minimize),
+            ),
+            ("close it", Command::Window(WindowChange::Close)),
+            ("close Notepad", Command::CloseApp("Notepad".into())),
+            ("save this file", press("ctrl+s")),
+            ("undo that", press("ctrl+z")),
+            ("select everything", press("ctrl+a")),
+            ("open a new tab", press("ctrl+t")),
+            (
+                "search for cheap flights to Goa",
+                Command::Search("cheap flights to Goa".into()),
+            ),
+            (
+                "google the score of the India match",
+                Command::Search("the score of the India match".into()),
+            ),
+            ("what time is it?", Command::Time),
+            ("What's the time?", Command::Time),
+            ("what's today's date", Command::Date),
+            ("how much battery is left", Command::Battery),
+            ("run my project", Command::RunProject),
+            ("start the python project", Command::RunProject),
+            ("run the code", Command::RunProject),
+            (
+                "open report.pdf",
+                Command::OpenFile {
+                    name: "report.pdf".into(),
+                    place: None,
+                },
+            ),
+            (
+                "open the file budget in downloads",
+                Command::OpenFile {
+                    name: "budget".into(),
+                    place: Some(Folder::Downloads),
+                },
+            ),
+        ];
+        for (text, want) in cases {
+            assert_eq!(commands(text), [want], "{text}");
+        }
+    }
+
+    #[test]
+    fn a_reason_before_the_order_is_skipped() {
+        for (text, want) in [
+            ("I want to write something, open Notepad", app("Notepad")),
+            (
+                "i need to connect my headphones, open bluetooth",
+                Command::OpenSettings(SettingsPage::Bluetooth),
+            ),
+            (
+                "What networks are there? Open wifi settings.",
+                Command::OpenSettings(SettingsPage::Wifi),
+            ),
+        ] {
+            assert_eq!(commands(text), [want], "{text}");
+        }
+        assert_eq!(commands("write a letter, open notepad"), []);
+    }
+
+    #[test]
+    fn clicks_are_understood_and_keys_stay_keys() {
+        for (text, name) in [
+            ("click on the Save button", "Save"),
+            ("press the Alpha button for me", "Alpha"),
+            ("press next", "next"),
+            ("press the save button in this window", "save"),
+            ("click Save and close", "Save and close"),
+            ("click Save As", "Save As"),
+        ] {
+            assert_eq!(commands(text), [Command::Click(name.into())], "{text}");
+        }
+        assert_eq!(commands("click 12"), [Command::ClickNumber(12)]);
+        assert_eq!(
+            commands("press enter"),
+            [Command::Press(parse_keys("enter").unwrap())]
+        );
+        for text in [
+            "press win r",
+            "press win+x",
+            "press the windows key",
+            "press alt f4",
+            "hit f12",
+            "type Ravi in the name field",
+        ] {
+            assert_eq!(commands(text), [], "{text}");
+        }
+    }
+
+    #[test]
+    fn sums_are_exact() {
+        for (text, result) in [
+            ("what is 17 times 6?", "102"),
+            ("What's 15 percent of 240", "36"),
+            ("what is 15% of 240", "36"),
+            ("144 divided by 12", "12"),
+            ("how much is 2 plus 3 times 4", "14"),
+            ("1,000 minus 0.5", "999.5"),
+            ("10 / 4", "2.5"),
+            ("two plus two", "4"),
+            ("what is the square root of 81", "9"),
+            ("what is 0.1 plus 0.2", "0.3"),
+        ] {
+            let Some(Command::Answer(answer)) = commands(text).pop() else {
+                panic!("{text}");
+            };
+            assert!(
+                answer.ends_with(&format!(" is {result}.")),
+                "{text}: {answer}"
+            );
+        }
+        for text in [
+            "what is love",
+            "what is 5",
+            "7 up",
+            "what is my name plus yours",
+        ] {
+            assert_eq!(commands(text), [], "{text}");
+        }
+    }
+
+    #[test]
+    fn folders_are_created_with_the_right_name_and_place() {
+        for (text, name, place) in [
+            (
+                "create a folder called Invoices in documents",
+                "Invoices",
+                Folder::Documents,
+            ),
+            (
+                "make a new folder on my desktop named Trip Photos",
+                "Trip Photos",
+                Folder::Desktop,
+            ),
+            ("create a new folder named Work", "Work", Folder::Desktop),
+            (
+                "make me a Taxes folder in my downloads",
+                "Taxes",
+                Folder::Downloads,
+            ),
+            (
+                "create folder Bits and Bobs in downloads",
+                "Bits and Bobs",
+                Folder::Downloads,
+            ),
+            ("create a folder in documents", "", Folder::Documents),
+        ] {
+            let want = Command::CreateFolder {
+                name: name.into(),
+                place,
+            };
+            assert_eq!(commands(text), [want], "{text}");
+        }
+    }
+
+    #[test]
+    fn several_commands_in_one_sentence() {
+        assert_eq!(
+            commands("Hukum, open VS Code and run my project."),
+            [app("VS Code"), Command::RunProject]
+        );
+        assert_eq!(
+            commands("open notepad, then type milk, eggs and bread"),
+            [app("notepad"), Command::Type("milk, eggs and bread".into())]
+        );
+        assert_eq!(
+            commands("open Spotify and make it louder"),
+            [app("Spotify"), Command::Volume(Volume::Up)]
+        );
+        assert_eq!(
+            commands("Open Notepad. Turn the volume down."),
+            [app("Notepad"), Command::Volume(Volume::Down)]
+        );
+        assert_eq!(
+            commands("search cats and dogs"),
+            [Command::Search("cats and dogs".into())]
+        );
+    }
+
+    #[test]
+    fn real_work_is_never_a_sure_command() {
+        for text in [
+            "open excel, make a budget table for january and save it as budget.xlsx",
+            "open wikipedia, find the population of france and write it in notepad",
+            "who wrote romeo and juliet",
+            "write a python script that scrapes a website and saves it to csv",
+            "run the tests and fix them",
+            "click the blue submit button and then tell me what happened",
+            "close the deal with ravi",
+            "start a new life",
+            "show me how to cook rice",
+            "",
+            "Hukum",
+        ] {
+            assert_eq!(commands(text), [], "{text}");
+        }
+    }
+
+    #[test]
+    fn labels_of_the_local_ai_are_checked() {
+        let label = |label: &str, detail: &str, text: &str| {
+            let sorted = Sorted {
+                label: label.into(),
+                detail: detail.into(),
+            };
+            plan(text, &exists, &mut |_| Some(sorted.clone()))
+        };
+        let command = |plan: Plan| match plan {
+            Plan::Commands { list, sure: false } => list.into_iter().next(),
+            _ => None,
+        };
+        assert_eq!(
+            command(label("mute", "", "make the noise stop")),
+            Some(Command::Volume(Volume::Mute))
+        );
+        assert_eq!(
+            command(label("open_app", "paint", "i feel like using paint")),
+            Some(app("paint"))
+        );
+        // It invents an app, closes for no reason, or opens when asked to write.
+        assert_eq!(
+            command(label("open_app", "excel", "i feel like drawing")),
+            None
+        );
+        assert_eq!(
+            command(label("close_window", "", "i am done with ravi")),
+            None
+        );
+        assert_eq!(
+            command(label("open_app", "notepad", "write it in notepad")),
+            None
+        );
+        assert_eq!(command(label("run_project", "", "launch the rocket")), None);
+        assert_eq!(
+            command(label("open_website", "evil.com", "show me something nice")),
+            None
+        );
+        assert_eq!(
+            command(label(
+                "create_folder",
+                "Evil in desktop",
+                "a folder for school"
+            )),
+            None
+        );
+        assert_eq!(label("fact", "", "who wrote romeo and juliet"), Plan::Chat);
+        assert_eq!(
+            label("save", "", "who wrote romeo and juliet"),
+            Plan::Explain
+        );
+        assert_eq!(
+            label(
+                "open_app",
+                "notepad",
+                "open wikipedia, find the population and write it in notepad"
+            ),
+            Plan::Task
+        );
+    }
+
+    #[test]
+    fn it_still_works_without_the_local_ai() {
+        let alone = |text: &str| plan(text, &exists, &mut |_| None);
+        assert_eq!(alone("tick the box about news"), Plan::OnScreen);
+        assert_eq!(alone("why is the sky blue"), Plan::Explain);
+        assert_eq!(alone("find the biggest file and rename it"), Plan::Task);
+        assert!(matches!(
+            alone("open notepad"),
+            Plan::Commands { sure: true, .. }
+        ));
+    }
+}

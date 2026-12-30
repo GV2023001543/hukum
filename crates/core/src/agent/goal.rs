@@ -13,7 +13,7 @@ use crate::history::{Level, Summary};
 use crate::input;
 use crate::log;
 use crate::prompt::{Question, Request, Status};
-use crate::router::{self, Route};
+use crate::router;
 use crate::safety::{self, Verdict};
 use crate::stop;
 use crate::types::{
@@ -30,9 +30,8 @@ const FEW_CONTROLS: usize = 5;
 const MAX_KEYBOARD_TEXT: usize = 500;
 
 const TAKEN_OVER: &str = "you used the mouse or keyboard. The last action may already be done.";
-const NO_CLOUD: &str = "This needs the cloud AI, which is not set up. Save a key and turn off \
-    Private Mode in Settings, or use one simple command, such as: open notepad. In a terminal: \
-    hukum-cli key set, then hukum-cli private off.";
+pub(super) const NO_CLOUD: &str = "This needs the cloud AI, which is not set up. Save a key and turn \
+    off Private Mode in Settings, or use one simple command, such as: open notepad.";
 
 /// The models Hukum may ask, if they are set up.
 #[derive(Default)]
@@ -42,7 +41,7 @@ pub struct Brains<'a> {
 }
 
 impl Brains<'_> {
-    fn any_ready(&self) -> bool {
+    pub(super) fn any_ready(&self) -> bool {
         self.local.as_ref().is_some_and(|b| b.ready().is_ok())
             || self.cloud.as_ref().is_some_and(|b| b.ready().is_ok())
     }
@@ -89,40 +88,6 @@ struct Look {
 }
 
 impl Agent {
-    /// Choose the simplest way to do what the user wrote (PRD section 7).
-    pub fn handle(
-        &mut self,
-        text: &str,
-        target: Option<WindowId>,
-        brains: Brains,
-    ) -> Result<Outcome> {
-        let target = target.or_else(window::foreground);
-        let one_step = match router::route(text)? {
-            Route::Steps => false,
-            Route::OneStep => true,
-            Route::Rust(command) => {
-                let is_goal = match &command {
-                    Command::OpenApp(name) if router::has_several_steps(name) => matches!(
-                        apps::choose(name, &apps::list()?),
-                        Err(Error::Failed(_) | Error::Paused(_))
-                    ),
-                    _ => false,
-                };
-                if !is_goal {
-                    self.name_unknown = false;
-                    let result = self.run(&command, target);
-                    // Nothing has this name, so nothing was clicked. A model
-                    // may still know what the user means.
-                    if !self.name_unknown || !brains.any_ready() {
-                        return result;
-                    }
-                }
-                !is_goal
-            }
-        };
-        self.with_brains(text, target, brains, one_step)
-    }
-
     /// Work on a goal with one model until it is done, refused, stopped or
     /// out of limits.
     pub fn run_goal(
@@ -138,7 +103,7 @@ impl Agent {
         self.with_brains(text, target, brains, false)
     }
 
-    fn with_brains(
+    pub(super) fn with_brains(
         &mut self,
         text: &str,
         target: Option<WindowId>,
@@ -392,7 +357,7 @@ impl Agent {
     }
 
     /// From any finished action back to planning.
-    fn plan_again(&mut self) -> Result<()> {
+    pub(super) fn plan_again(&mut self) -> Result<()> {
         if self.state == TaskState::Acting {
             self.set_state(TaskState::Verifying)?;
         }

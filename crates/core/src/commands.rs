@@ -19,6 +19,24 @@ pub enum Command {
     Window(WindowChange),
     Search(String),
     ShowNumbers,
+    /// Another window than the one in front, by its app.
+    CloseApp(String),
+    /// A document in Downloads, Documents or Desktop.
+    OpenFile {
+        name: String,
+        place: Option<Folder>,
+    },
+    CreateFolder {
+        name: String,
+        place: Folder,
+    },
+    /// The project that is open in VS Code.
+    RunProject,
+    Time,
+    Date,
+    Battery,
+    /// Hukum worked this out itself, such as a sum.
+    Answer(String),
 }
 
 impl Command {
@@ -37,6 +55,14 @@ impl Command {
             Self::Window(_) => "window",
             Self::Search(_) => "search",
             Self::ShowNumbers => "show numbers",
+            Self::CloseApp(_) => "close app",
+            Self::OpenFile { .. } => "open file",
+            Self::CreateFolder { .. } => "create folder",
+            Self::RunProject => "run project",
+            Self::Time => "time",
+            Self::Date => "date",
+            Self::Battery => "battery",
+            Self::Answer(_) => "sum",
         }
     }
 }
@@ -83,6 +109,9 @@ pub enum Volume {
     Up,
     Down,
     Mute,
+    Unmute,
+    /// 0 to 100 percent.
+    To(u8),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

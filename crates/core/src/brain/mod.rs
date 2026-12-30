@@ -2,8 +2,8 @@
 //! text. Everything it says is checked here before Hukum looks at it.
 
 pub mod holo;
-mod net;
-pub mod qwen;
+pub mod local;
+pub(crate) mod net;
 
 use std::collections::HashSet;
 
@@ -12,6 +12,7 @@ use serde_json::json;
 
 use crate::capture::Shot;
 use crate::commands::{self, Command, Direction, KeyCombo, check_url, parse_keys};
+use crate::intent::Sorted;
 use crate::prompt::Status;
 use crate::types::{Control, ControlId, Error, Result, plain};
 
@@ -26,6 +27,26 @@ pub trait Brain: Send {
 
     /// Suggest one action, as JSON text.
     fn next(&mut self, view: &View, tell: &mut dyn FnMut(Status)) -> Result<String>;
+
+    /// Choose a label for a request. Only the local AI does this.
+    fn sort(&mut self, _text: &str) -> Result<Sorted> {
+        Err(Error::failed("this AI does not sort requests."))
+    }
+
+    /// Answer a question in words. The screen is not part of it.
+    fn answer(&mut self, _talk: &Talk, _tell: &mut dyn FnMut(Status)) -> Result<String> {
+        Err(Error::failed("this AI does not answer questions."))
+    }
+}
+
+/// A question, and what was said before it.
+#[derive(Clone, Default)]
+pub struct Talk {
+    pub question: String,
+    /// Questions with their answers, oldest first.
+    pub before: Vec<(String, String)>,
+    /// More than one or two sentences are fine.
+    pub long: bool,
 }
 
 pub const SYSTEM_PROMPT: &str = "\
