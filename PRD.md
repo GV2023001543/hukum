@@ -447,3 +447,42 @@ Report real numbers, test conditions and every failure.
 ## 21. Version 1 is complete when
 Every Must works, all safety tests pass, targets are met or honestly
 reported, and it installs on a second Windows 11 laptop.
+
+## 22. Version 2
+Asked for by the user on 30 December 2026. Where this section and an earlier
+one differ, this one counts. Sections 13, 14 and 15 (agent loop, safety,
+privacy) stay as they are.
+
+### What changes
+| Before | Now |
+|---|---|
+| One bar, opened with the hotkey | Floating glass: a pill at the top, a command bar at the bottom. It can be full, small or hidden |
+| Microphone button, read the text, press Enter | Say "Hukum" and the request. Its end is noticed, and it runs without Enter |
+| Ollama and qwen3-vl, set up by hand | Own engine (llama.cpp) inside the installer. Hukum starts, watches and restarts it |
+| Holo for everything unclear | The local AI sorts each request. Only long questions and tasks with several steps use Holo |
+| Results on the screen | On the screen, and spoken |
+| Models by hand | A set-up window downloads them, with progress, continue and repair |
+
+### Rules
+- The name is found on this PC. Sound never leaves it, and is never saved.
+- Nothing is shown until the name is confirmed. A similar word does nothing.
+- While the PC is locked, voices are ignored.
+- An approval always needs a click on the screen. A voice cannot allow a
+  High action, because anyone in the room could say it.
+- A local AI answer says that it can be wrong.
+- The local AI only picks a command from a fixed list. Rust checks the
+  command and sets its risk, as for any other model.
+- "Run my project" presses Ctrl+F5 in VS Code. It never uses a terminal of its
+  own. VS Code's own question about trusted folders stays.
+- With under 11 GB of memory the smaller model is used.
+
+### Parts
+| Part | Choice |
+|---|---|
+| Local AI | llama.cpp with Vulkan, Qwen3.5 2B (or 0.8B), 4 bit |
+| Speech or not | Silero VAD |
+| Noise | GTCRN |
+| Name | sherpa-onnx keyword spotter, on the raw and the cleaned sound |
+| Speech to text | Whisper base.en |
+| Speaking | Voices of Windows |
+| Glass | Windows composition behind the page |

@@ -1371,6 +1371,17 @@ fn is_about_now(text: &str) -> bool {
     .any(|word| text.contains(&format!(" {word}")))
 }
 
+/// "turn this photo into black and white in paint": something that is open,
+/// and the app to do it in. That is work, not a question.
+fn works_in_an_app(text: &str, app_exists: AppExists) -> bool {
+    let text = plain(text);
+    !is_question(&text)
+        && text.split(' ').any(|w| w == "this")
+        && text
+            .rsplit_once(" in ")
+            .is_some_and(|(_, app)| app_exists(app))
+}
+
 /// Sort a request. `ask` is the local AI. It gives `None` if it cannot help.
 pub fn plan(
     text: &str,
@@ -1431,10 +1442,12 @@ pub fn plan(
     }
     let words = text.split_whitespace().count();
     let small = (is_question(text) && words <= 8 && router::mentions(text, "your"))
-        || (words <= 14 && after_any(text, &["how do you say", "translate"]).is_some());
+        || (words <= 14 && after_any(text, &["how do you say", "translate"]).is_some())
+        || (is_question(text) && words <= 8 && router::mentions(text, "stand for"));
     match whole.label.as_str() {
         "chat" => Plan::Chat,
         _ if small => Plan::Chat,
+        "explain" if works_in_an_app(text, app_exists) => Plan::Task,
         "fact" | "web_search" if words <= 16 && !several => Plan::Chat,
         "fact" | "explain" => Plan::Explain,
         "on_screen" if !several => Plan::OnScreen,
@@ -1830,6 +1843,15 @@ mod tests {
             None
         );
         assert_eq!(label("fact", "", "who wrote romeo and juliet"), Plan::Chat);
+        assert_eq!(label("explain", "", "what does cpu stand for"), Plan::Chat);
+        assert_eq!(
+            label("explain", "", "make this text shorter in notepad"),
+            Plan::Task
+        );
+        assert_eq!(
+            label("explain", "", "write a poem about rain in notepad style"),
+            Plan::Explain
+        );
         assert_eq!(
             label("save", "", "who wrote romeo and juliet"),
             Plan::Explain

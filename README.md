@@ -2,23 +2,41 @@
 
 You say it. Your PC does it. See [PRD.md](PRD.md) for the full plan.
 
-Status: all parts are built. The 10 tasks of the PRD were run with the real cloud
-AI. On the current code 9 of 10 pass. Task 4 fails often: the AI changes the word
-"Hukum" into another one, and Hukum then asks before typing it.
-Not tested yet: a second laptop, and two screens with different scaling.
+Say "Hukum, open Notepad". Nothing else is needed: no button, no Enter.
 
 ## Install
 
-Run `target\release\bundle\nsis\Hukum_0.1.0_x64-setup.exe` (see Build). It
+Run `target\release\bundle\nsis\Hukum_0.2.0_x64-setup.exe` (see Build). It
 installs for your user only and needs no administrator. It is not signed yet,
 so Windows may warn you.
 
-Press Ctrl+Alt+Space in any app, type a command and press Enter. Hukum also
-has an icon next to the clock: Open, Private Mode, Settings, Quit.
+The first start opens a set-up window. It downloads the speech model (148 MB)
+and the local AI (1.3 GB, or a smaller one on a PC with less than 11 GB of
+memory), checks them and starts them. You can stop, continue later, or repair
+and delete them in Settings. Simple commands work without any download.
 
-Uninstalling keeps your settings, history and the speech model in
+Hukum also opens with Ctrl+Alt+Space, and has an icon next to the clock.
+
+Uninstalling keeps your settings, history and models in
 `%LOCALAPPDATA%\Hukum`, and your cloud key. To remove them too, first use the
 delete buttons in Settings.
+
+## Use it
+
+| You say | What does it |
+|---|---|
+| "Hukum, open Notepad and type hello" | Rust, without any AI |
+| "Hukum, open VS Code and run my project" | Rust. It presses Ctrl+F5 in VS Code |
+| "Hukum, silence the PC", "which planet is the biggest" | The local AI |
+| Long questions, tasks with several steps | The cloud AI, if you allowed it |
+| "Hukum, stop" | Stops the task. Esc does too |
+
+- The bar works for typing too. "Hukum" is not needed there.
+- Buttons in the pill at the top make Hukum small, hide it or open the menu.
+- If something is risky, Hukum asks on the screen. Only a click allows it.
+- While the PC is locked, Hukum ignores all voices.
+- Settings turn off the name, the voice or the microphone.
+- Answers of the local AI can be wrong.
 
 ## Build
 
@@ -26,6 +44,8 @@ Needs Rust stable, the Microsoft C++ Build Tools and Node.js. Voice also needs
 CMake and libclang:
 
 ```powershell
+powershell -ExecutionPolicy Bypass -File app\get-parts.ps1   # once: engine and voice files
+
 uv tool install cmake
 uv venv "$env:LOCALAPPDATA\hukum-build-tools"
 uv pip install --python "$env:LOCALAPPDATA\hukum-build-tools" libclang==18.1.1
@@ -62,22 +82,14 @@ High-risk or unknown buttons ask first. Type `yes` and press Enter to allow
 one action. Anything else means no, and the question expires after 60 seconds.
 If you click or type in another window while Hukum works, it pauses and asks.
 
-## Local AI
+## Local AI and voice
 
-Optional. It does one step that is not an exact command, such as "tick the
-checkbox please". It works without internet and in Private Mode.
+Everything here runs on this computer, also in Private Mode. Hukum starts the
+local AI in the background, on the graphics card if there is one, and starts it
+again if it crashes. It uses about 1.7 GB of memory.
 
-```powershell
-winget install Ollama.Ollama
-ollama pull qwen3-vl:2b-instruct      # about 2 GB
-hukum-cli local                       # is it ready?
-```
-
-## Voice
-
-English. Download the speech model (148 MB) in Settings, then use the
-microphone button. It is recognized on this computer, and nothing runs until
-you have read the text and pressed Enter.
+Listening costs 0.3 % of one processor core in silence and about 12 % while
+somebody talks. Sound is never saved. Voice understands English.
 
 ## Cloud AI
 
@@ -101,7 +113,7 @@ before text, buttons or web pages that you did not name in your command.
 ## What uses the internet
 
 - The cloud AI, only with your consent and never in Private Mode.
-- The speech model download, once, when you click it.
+- The two model downloads, once, when you click the button.
 - Websites and apps that you ask Hukum to open.
 - Microsoft's WebView2, which draws the windows, sometimes asks Microsoft for
   its own configuration. Hukum gives it no data and cannot switch this off.
@@ -124,9 +136,11 @@ The live tests take over the screen for a few seconds each, so do not touch
 the mouse or keyboard. Names: calculator, settings, explorer, notepad, chrome,
 esc, frozen, opening, approval, takeover, goal_calculator, goal_notepad,
 goal_safety, goal_picture. These use a scripted model, never the cloud.
-`local_ai` uses the real local model.
 
-The voice test speaks 10 commands with the voices of Windows, silently:
+These use the real local AI: `local_ai` (takes over the screen), `requests`
+(sorts 156 requests, runs none) and `engine_life` (start, crash, restart).
+
+The voice tests use the voices of Windows with added noise. They make no sound:
 
 ```powershell
 cargo test --release -p hukum-core --features voice --test voice -- --ignored --nocapture
