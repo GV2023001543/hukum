@@ -5,11 +5,19 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# Voice input. It needs a C++ compiler and CMake to build.
+voice = ["dep:cpal", "dep:sha2", "dep:whisper-rs"]
+
 [dependencies]
+cpal = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+whisper-rs = { workspace = true, optional = true }
 base64.workspace = true
 jpeg-encoder.workspace = true
 keyring.workspace = true
 reqwest.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 strsim.workspace = true
@@ -45,3 +53,7 @@ windows = { workspace = true, features = [
 
 [dev-dependencies]
 windows = { workspace = true, features = ["Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+
+[[test]]
+name = "voice"
+required-features = ["voice"]

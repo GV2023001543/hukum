@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, RETRY_AFTER};
 use serde_json::{Value, json};
 
+use super::net::Net;
 use super::{Brain, SYSTEM_PROMPT, View, schema};
 use crate::keys::Key;
 use crate::log;
@@ -24,7 +24,6 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RETRIES: u32 = 3;
 /// Longer waits are the user's decision.
 const MAX_WAIT: Duration = Duration::from_secs(60);
-const MAX_REPLY_BYTES: usize = 1_000_000;
 const MAX_TOKENS: u32 = 4096;
 
 /// Both are tested with real tasks (PRD section 12).
@@ -45,20 +44,12 @@ impl Default for Tuning {
 }
 
 pub struct Holo {
-    gate: Arc<Gate>,
+    net: Net,
     key: Key,
     base: String,
-    client: reqwest::Client,
-    runtime: tokio::runtime::Runtime,
     pub tuning: Tuning,
     /// The first wait after a "too many requests" without a time.
     pub first_wait: Duration,
-}
-
-struct Answer {
-    status: u16,
-    retry_after: Option<u64>,
-    body: String,
 }
 
 impl Holo {
@@ -68,24 +59,16 @@ impl Holo {
 
     /// Another address, for tests. The gate still checks every request.
     pub fn at(base: &str, gate: Arc<Gate>, key: Key) -> Result<Self> {
-        let failed = || Error::failed("the network part of Hukum did not start. Restart Hukum.");
-        let client = reqwest::Client::builder()
-            // A redirect would skip the gate.
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .timeout(TIMEOUT)
-            .build()
-            .map_err(|_| failed())?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| failed())?;
-        Ok(Self {
+        let net = Net::new(
             gate,
+            TIMEOUT,
+            "the AI service",
+            "I could not reach the AI service. Check your internet connection and try again.",
+        )?;
+        Ok(Self {
+            net,
             key,
             base: base.into(),
-            client,
-            runtime,
             tuning: Tuning::default(),
             first_wait: Duration::from_secs(2),
         })
@@ -94,7 +77,7 @@ impl Holo {
     /// Ask which models this key may use. Nothing about the user is sent.
     pub fn test_key(&self, tell: &mut dyn FnMut(Status)) -> Result<()> {
         let body = self.request("models", None, tell)?;
-        let value: Value = serde_json::from_str(&body).map_err(|_| odd_answer())?;
+        let value: Value = serde_json::from_str(&body).map_err(|_| self.net.odd_answer())?;
         let found = value["data"]
             .as_array()
             .is_some_and(|models| models.iter().any(|m| m["id"] == MODEL));
@@ -141,7 +124,7 @@ impl Holo {
         let address = format!("{}{path}", self.base);
         let mut wait = self.first_wait;
         for tries in 0..=MAX_RETRIES {
-            let answer = self.send(&address, body, tell)?;
+            let answer = self.net.send(&address, body, Some(&self.key), tell)?;
             let error = match answer.status {
                 200 => return Ok(answer.body),
                 429 => {
@@ -151,8 +134,8 @@ impl Holo {
                 500..=599 => "the AI service has a problem right now. Try again later.",
                 401 => {
                     return Err(Error::failed(
-                        "the AI service did not accept the API key. Save it again: \
-                         hukum-cli key set",
+                        "the AI service did not accept the API key. Save it again \
+                         in Settings or with: hukum-cli key set",
                     ));
                 }
                 402 | 403 => {
@@ -170,7 +153,7 @@ impl Holo {
                         "the AI service tried to send Hukum to another address.",
                     ));
                 }
-                _ => return Err(odd_answer()),
+                _ => return Err(self.net.odd_answer()),
             };
             let pause = answer.retry_after.map_or(wait, Duration::from_secs);
             if tries == MAX_RETRIES || pause > MAX_WAIT {
@@ -181,83 +164,13 @@ impl Holo {
             tell(Status::Waiting(pause));
             stop::sleep(pause)?;
         }
-        Err(odd_answer())
-    }
-
-    /// Esc and takeover end the request at once.
-    fn send(
-        &self,
-        address: &str,
-        body: Option<&Value>,
-        tell: &mut dyn FnMut(Status),
-    ) -> Result<Answer> {
-        stop::check()?;
-        let permit = self.gate.permit(address)?;
-        if permit.is_cloud() {
-            tell(Status::Sending);
-        }
-        log::network("request");
-        let mut key = HeaderValue::from_str(&format!("Bearer {}", self.key.expose()))
-            .map_err(|_| Error::failed("the saved API key is damaged. Save it again."))?;
-        key.set_sensitive(true);
-        let url = permit.into_url();
-        let request = match body {
-            Some(body) => self
-                .client
-                .post(url)
-                .header(CONTENT_TYPE, "application/json")
-                .body(body.to_string()),
-            None => self.client.get(url),
-        }
-        .header(AUTHORIZATION, key);
-
-        let work = async {
-            let mut response = request.send().await.map_err(network_error)?;
-            let status = response.status().as_u16();
-            let retry_after = response
-                .headers()
-                .get(RETRY_AFTER)
-                .and_then(|v| v.to_str().ok()?.trim().parse().ok());
-            let mut bytes = Vec::new();
-            while let Some(part) = response.chunk().await.map_err(network_error)? {
-                if bytes.len() + part.len() > MAX_REPLY_BYTES {
-                    return Err(odd_answer());
-                }
-                bytes.extend_from_slice(&part);
-            }
-            Ok(Answer {
-                status,
-                retry_after,
-                body: String::from_utf8_lossy(&bytes).into_owned(),
-            })
-        };
-        let stopped = async {
-            loop {
-                if let Err(error) = stop::check() {
-                    return error;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        let result = self.runtime.block_on(async {
-            tokio::select! {
-                answer = work => answer,
-                error = stopped => Err(error),
-            }
-        });
-        log::network(match &result {
-            Ok(answer) if answer.status == 200 => "answer",
-            Ok(_) => "refused by the service",
-            Err(Error::Stopped | Error::TakenOver) => "cancelled",
-            Err(_) => "failed",
-        });
-        result
+        Err(self.net.odd_answer())
     }
 }
 
 impl Brain for Holo {
     fn ready(&self) -> Result<()> {
-        self.gate.permit(&self.base).map(drop)
+        self.net.is_allowed(&self.base)
     }
 
     fn next(&mut self, view: &View, tell: &mut dyn FnMut(Status)) -> Result<String> {
@@ -269,81 +182,14 @@ impl Brain for Holo {
     }
 }
 
-fn odd_answer() -> Error {
-    Error::failed("the AI service gave an answer I do not understand. Try again later.")
-}
-
-/// Never pass on the library's text: it can contain addresses.
-fn network_error(error: reqwest::Error) -> Error {
-    Error::failed(if error.is_timeout() {
-        "the AI service did not answer within 30 seconds. Try again."
-    } else {
-        "I could not reach the AI service. Check your internet connection and try again."
-    })
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::net::testing::{Fake, fake, http};
     use super::*;
-    use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::Mutex;
     use std::time::Instant;
 
     const KEY: &str = "not-a-real-key";
-
-    /// A tiny provider on this computer that gives fixed answers.
-    struct Fake {
-        address: String,
-        requests: Arc<Mutex<Vec<String>>>,
-    }
-
-    fn fake(answers: &[&str]) -> Fake {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = format!("http://{}/v1/", listener.local_addr().unwrap());
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&requests);
-        let answers: Vec<String> = answers.iter().map(|a| a.to_string()).collect();
-        std::thread::spawn(move || {
-            for answer in answers {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut request = Vec::new();
-                let mut part = [0; 4096];
-                loop {
-                    let n = stream.read(&mut part).unwrap_or(0);
-                    request.extend_from_slice(&part[..n]);
-                    let text = String::from_utf8_lossy(&request).into_owned();
-                    let done = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
-                        let length = head
-                            .lines()
-                            .find_map(|l| {
-                                l.to_lowercase()
-                                    .strip_prefix("content-length:")
-                                    .map(|n| n.trim().parse::<usize>().unwrap())
-                            })
-                            .unwrap_or(0);
-                        body.len() >= length
-                    });
-                    if done || n == 0 {
-                        seen.lock().unwrap().push(text);
-                        break;
-                    }
-                }
-                if answer == "silence" {
-                    std::thread::sleep(Duration::from_secs(5));
-                }
-                let _ = stream.write_all(answer.as_bytes());
-            }
-        });
-        Fake { address, requests }
-    }
-
-    fn http(status: &str, headers: &str, body: &str) -> String {
-        format!(
-            "HTTP/1.1 {status}\r\n{headers}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )
-    }
 
     fn good(content: &str) -> String {
         let body = json!({"choices": [{"message": {"content": content}}]});
@@ -371,7 +217,7 @@ mod tests {
         let (reply, _) = ask(&mut holo(&fake));
         assert_eq!(reply.unwrap(), "{\"action\":\"wait\"}");
         let requests = fake.requests.lock().unwrap();
-        assert!(requests[0].starts_with("POST /v1/chat/completions "));
+        assert!(requests[0].starts_with("POST /chat/completions "));
         assert!(requests[0].contains(MODEL) && requests[0].contains("json_schema"));
     }
 
@@ -395,7 +241,7 @@ mod tests {
     #[test]
     fn it_gives_up_after_three_retries() {
         let busy = http("429 Too Many Requests", "", "{}");
-        let fake = fake(&[&busy; 6].map(|b| b.as_str()));
+        let fake = fake(&[&busy; 6]);
         let (reply, waits) = ask(&mut holo(&fake));
         assert!(matches!(reply, Err(Error::Failed(_))));
         assert_eq!((waits, fake.requests.lock().unwrap().len()), (3, 4));
@@ -449,7 +295,7 @@ mod tests {
     #[test]
     fn no_internet_is_a_clear_error() {
         let free = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = format!("http://{}/v1/", free.local_addr().unwrap());
+        let address = format!("http://{}/", free.local_addr().unwrap());
         drop(free);
         let gate = Arc::new(Gate::default());
         let mut holo = Holo::at(&address, gate, Key::new(KEY).unwrap()).unwrap();
@@ -476,7 +322,7 @@ mod tests {
     #[test]
     fn the_picture_and_the_settings_are_sent() {
         let mut holo = holo(&Fake {
-            address: "http://127.0.0.1:9/v1/".into(),
+            address: "http://127.0.0.1:9/".into(),
             requests: Arc::default(),
         });
         let view = View {

@@ -2,6 +2,8 @@
 //! text. Everything it says is checked here before Hukum looks at it.
 
 pub mod holo;
+mod net;
+pub mod qwen;
 
 use std::collections::HashSet;
 

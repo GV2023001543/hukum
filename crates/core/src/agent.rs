@@ -3,6 +3,7 @@
 //! Goals with several steps are in goal.rs and use the same parts.
 
 mod goal;
+pub use goal::Brains;
 
 use std::time::{Duration, Instant};
 
@@ -10,6 +11,7 @@ use crate::apps;
 use crate::commands::{
     Command, Direction, KeyCombo, SettingsPage, Volume, WindowChange, search_url,
 };
+use crate::history::Summary;
 use crate::input;
 use crate::limits::Budget;
 use crate::log;
@@ -66,6 +68,8 @@ pub struct Agent {
     orders: Option<String>,
     /// The user said no, or did not answer.
     declined: bool,
+    /// What the last task did, for the history.
+    pub summary: Summary,
     /// Nothing on the screen had the name in the last click command.
     name_unknown: bool,
     state: TaskState,
@@ -95,6 +99,7 @@ impl Agent {
             prompt,
             orders: None,
             declined: false,
+            summary: Summary::default(),
             name_unknown: false,
             state: TaskState::Idle,
             budget: Budget::start(Instant::now()),
@@ -106,11 +111,15 @@ impl Agent {
     /// window in front. Call `stop::begin_task` first so that Esc works.
     pub fn run(&mut self, command: &Command, target: Option<WindowId>) -> Result<Outcome> {
         log::command(command.kind());
+        self.summary = Summary {
+            kinds: vec![command.kind()],
+            ..Summary::default()
+        };
         // Fix the target now. After a pause another window may be in front.
         let target = target.or_else(window::foreground);
         let result = self.task(|agent| agent.dispatch(command, target));
         if let Ok(outcome) = &result {
-            log::outcome(outcome);
+            self.summary.result = log::outcome(outcome);
         }
         result
     }
@@ -122,6 +131,10 @@ impl Agent {
     /// Click a control the user picked from a numbered list.
     pub fn click_listed(&mut self, snapshot: &Snapshot, control: &Control) -> Result<Outcome> {
         log::command("click number");
+        self.summary = Summary {
+            kinds: vec!["click"],
+            ..Summary::default()
+        };
         self.task(|agent| {
             // The user was typing in Hukum's own window, so go back first.
             safety::check_click(&snapshot.window, control)?;
@@ -185,6 +198,7 @@ impl Agent {
             Err(Error::Paused(_) | Error::TakenOver) => TaskState::Paused,
             Err(_) => TaskState::Failed,
         })?;
+        self.summary.result = log::word(&result);
         log::result(&result, self.timing.act, self.timing.check);
         result
     }
@@ -316,7 +330,7 @@ impl Agent {
         self.budget.wait_for_user(Instant::now());
         // The user is meant to click and type now.
         stop::watch_user(false);
-        let own = self.prompt.window().filter(|&id| window::exists(id));
+        let own = self.prompt.window().filter(|&id| window::is_open(id));
         if let Some(own) = own {
             // If this fails the question is still visible in its window.
             let _ = window::activate(own);
@@ -420,6 +434,11 @@ impl Agent {
         })?;
         let info = window::describe(id)?;
         safety::check_window(&info)?;
+        if window::is_ours(id) {
+            return Err(Error::failed(
+                "click the window you want to use first, then open Hukum again.",
+            ));
+        }
         Ok(info)
     }
 
@@ -460,6 +479,7 @@ impl Agent {
                      \"{name}\". Nothing was clicked."
                 ),
                 controls: vec![snapshot.controls[i].clone()],
+                snapshot: Box::new(snapshot),
             }),
             Match::One(i) => {
                 let control = snapshot.controls[i].clone();
@@ -471,6 +491,7 @@ impl Agent {
                     .into_iter()
                     .map(|i| snapshot.controls[i].clone())
                     .collect(),
+                snapshot: Box::new(snapshot),
             }),
             Match::None => {
                 self.name_unknown = true;
@@ -837,7 +858,14 @@ impl Agent {
 
     fn open_app(&mut self, name: &str) -> Result<Outcome> {
         let apps = apps::list()?;
-        let app = apps::choose(name, &apps)?;
+        let app = match apps::choose(name, &apps) {
+            Err(Error::Failed(_)) => apps::choose(&apps::plain_name(name), &apps),
+            result => result,
+        }
+        .inspect_err(|error| {
+            // A model may know which app "the calculator app" is.
+            self.name_unknown = matches!(error, Error::Failed(_));
+        })?;
         if let Some(open) = window::list().into_iter().find(|&id| app.owns(id)) {
             self.begin_low_risk()?;
             window::activate(open)?;

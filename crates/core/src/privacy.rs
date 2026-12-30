@@ -53,12 +53,18 @@ impl Permit {
     }
 }
 
-/// The two choices that are kept between runs. A missing or damaged file
+/// The choices that are kept between runs. A missing or damaged file
 /// means private.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choices {
     pub private_mode: bool,
     pub cloud_consent: bool,
+    #[serde(default = "default_hotkey")]
+    pub hotkey: String,
+}
+
+fn default_hotkey() -> String {
+    "Ctrl+Alt+Space".into()
 }
 
 impl Default for Choices {
@@ -66,6 +72,7 @@ impl Default for Choices {
         Self {
             private_mode: true,
             cloud_consent: false,
+            hotkey: default_hotkey(),
         }
     }
 }
@@ -141,7 +148,7 @@ impl Gate {
         }
         if self.private_mode() {
             return blocked(
-                "this needs the cloud AI, but Private Mode is on. To allow it: hukum-cli private off.",
+                "this needs the cloud AI, but Private Mode is on. You can turn it off in Settings or with: hukum-cli private off.",
             );
         }
         if !self.cloud_consent.load(SeqCst) {
@@ -155,6 +162,17 @@ impl Gate {
         }
         Ok(Permit { url, cloud: true })
     }
+}
+
+/// The speech model is a public file. Getting it sends nothing about the
+/// user, so it is allowed in Private Mode, but only after they click Download.
+#[cfg(feature = "voice")]
+pub(crate) fn may_download(url: &Url) -> bool {
+    let known = |host: &str| host == "huggingface.co" || host.ends_with(".hf.co");
+    url.scheme() == "https"
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.host_str().is_some_and(known)
 }
 
 #[cfg(test)]
@@ -213,6 +231,7 @@ mod tests {
         let open = Choices {
             private_mode: false,
             cloud_consent: true,
+            hotkey: "F9".into(),
         };
         open.save(&path).unwrap();
         assert_eq!(Choices::load(&path), open);

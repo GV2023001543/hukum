@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Hukum Settings</title>
+    <link rel="stylesheet" href="style.css" />
+    <script type="module" src="settings.js"></script>
+  </head>
+  <body class="settings" data-window="settings">
+    <main>
+      <p class="notice" id="notice" role="alert" hidden></p>
+      <section>
+        <h2>Hotkey</h2>
+        <p class="soft">Opens the command bar from any app. Click the box and press the keys you want.</p>
+        <div class="row">
+          <input id="hotkey" readonly aria-label="Hotkey" />
+          <button id="hotkey-save">Save hotkey</button>
+        </div>
+        <p class="result" id="hotkey-result" role="status"></p>
+      </section>
+      <section id="private-section">
+        <h2>Private Mode</h2>
+        <p class="soft">While this is on, nothing is sent to the cloud AI. Websites and apps that you ask Hukum to open still use the internet.</p>
+        <label class="switch"><input type="checkbox" id="private" /> Private Mode</label>
+        <div class="consent" id="consent" hidden>
+          <p id="consent-text"></p>
+          <div class="row">
+            <button id="consent-yes">Agree and turn off Private Mode</button>
+            <button class="main" id="consent-no">Keep Private Mode on</button>
+          </div>
+        </div>
+        <p class="result" id="private-result" role="status"></p>
+      </section>
+      <section>
+        <h2>Cloud AI key</h2>
+        <p class="soft">Tasks with several steps use H Company's Holo. Get a key at platform.hcompany.ai. Windows Credential Manager keeps it, and Hukum never shows it again.</p>
+        <form class="row" id="key-form">
+          <input id="key" type="password" autocomplete="off" aria-label="H Company API key" />
+          <button>Save key</button>
+          <button type="button" id="key-test">Test key</button>
+          <button type="button" id="key-delete">Delete key</button>
+        </form>
+        <p class="result" id="key-result" role="status"></p>
+      </section>
+      <section>
+        <h2>Local AI</h2>
+        <p class="soft">Does single steps on this PC. It needs Ollama and works without internet.</p>
+        <div class="row"><button id="local-check">Check again</button></div>
+        <p class="result" id="local-result" role="status"></p>
+      </section>
+      <section>
+        <h2>Voice</h2>
+        <p class="soft">Speak English commands with the microphone button in the command bar. Your voice is recognized on this PC and never sent or saved. This needs one download: a 148 MB speech model from huggingface.co. The download sends nothing about you, and it also works in Private Mode.</p>
+        <div class="row">
+          <button id="voice-get">Download speech model</button>
+          <button id="voice-cancel" hidden>Cancel</button>
+          <button id="voice-delete" hidden>Delete speech model</button>
+        </div>
+        <p class="result" id="voice-result" role="status"></p>
+      </section>
+      <section>
+        <h2>History</h2>
+        <p class="soft">Hukum keeps the time, the kinds of actions and the result. It never keeps your commands or typed text.</p>
+        <div class="row"><button id="history-clear">Delete all history</button></div>
+        <p class="result" id="history-result" role="status"></p>
+        <table id="history" hidden>
+          <thead><tr><th>Time</th><th>Done by</th><th>Actions</th><th>Result</th><th></th></tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </section>
+    </main>
+  </body>
+</html>

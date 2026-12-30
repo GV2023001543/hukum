@@ -1015,9 +1015,11 @@ fn goal_notepad() {
     live.check("No ends it", matches!(result, Err(Error::Refused(_))));
     let text = std::fs::read_to_string(&file).unwrap_or_default();
     live.check("the old file is still there", text == "Hello from Hukum");
-    // Close the two dialogs, then save so that closing asks nothing.
-    for _ in 0..2 {
-        let _ = live.agent.run(&parse("press esc").unwrap(), None);
+    // Close the two dialogs, then save so that closing asks nothing. Windows
+    // ignores Esc in the first one.
+    for close in ["click No", "click Cancel"] {
+        live.user(|u| u.yes_to = vec!["No", "Cancel"]);
+        let _ = live.agent.run(&parse(close).unwrap(), None);
         std::thread::sleep(Duration::from_millis(500));
     }
     let _ = live.run("press ctrl+s");
@@ -1326,4 +1328,74 @@ fn show_desktop() {
     let desktop = unsafe { FindWindowW(windows::core::w!("Progman"), None) }.unwrap();
     let _ = window::activate(desktop.0 as WindowId);
     std::thread::sleep(Duration::from_millis(500));
+}
+
+/// One unclear action with the real local model. Private Mode stays on, so
+/// nothing can leave this computer.
+#[test]
+#[ignore = "takes over the screen and needs Ollama"]
+fn local_ai() {
+    use hukum_core::Brains;
+    use hukum_core::brain::qwen::Qwen;
+    use hukum_core::privacy::Gate;
+
+    let mut qwen = Qwen::new(Arc::new(Gate::default())).unwrap();
+    qwen.warm_up().unwrap();
+    let mut live = chrome_window();
+    live.user(|u| u.yes_to = vec!["Alpha", "Beta", "Tick me"]);
+    let mut times = Vec::new();
+    for (text, want) in [
+        ("tick the checkbox please", "tick"),
+        ("press the Alpha button for me", "Clicked Alpha"),
+        ("now hit the button named Beta", "Clicked Beta"),
+        ("put the cursor in the city box", "city"),
+        ("write Pune in the city field", "Pune"),
+        ("move further down this page", "scroll"),
+        ("scroll to the top of it", "scroll"),
+        ("go to the jump link", "jump"),
+        ("open the calculator app for me", "Calculator"),
+    ] {
+        window::activate(live.id).unwrap();
+        let before = live.snapshot();
+        let tick = |s: &Snapshot| {
+            s.controls
+                .iter()
+                .find(|c| c.kind == "CheckBox")
+                .map(|c| c.state.clone())
+        };
+        let start = Instant::now();
+        let brains = Brains {
+            local: Some(&mut qwen),
+            cloud: None,
+        };
+        let result = live.agent.handle(text, Some(live.id), brains);
+        let took = start.elapsed();
+        times.push(took);
+        let after = live.snapshot();
+        let city = after
+            .controls
+            .iter()
+            .find(|c| c.name == "City" && c.kind == "Edit");
+        let ok = match want {
+            "tick" => tick(&before) != tick(&after),
+            "city" => city.is_some_and(|c| c.focused),
+            "jump" => window::title(live.id).contains("Hukum") && result.is_ok(),
+            "scroll" => format!("{result:?}").to_lowercase().contains("scroll"),
+            "Pune" => {
+                let mut screen = hukum_core::screen::Screen::new().unwrap();
+                screen.focused_text(live.id).unwrap().as_deref() == Some("Pune")
+            }
+            "Calculator" => window::foreground().is_some_and(|w| window::title(w) == want),
+            text => after.controls.iter().any(|c| c.name.contains(text)),
+        };
+        println!("  {} ms  {text}\n     {result:?}", took.as_millis());
+        live.check(text, ok);
+    }
+    times.sort();
+    println!(
+        "  median {} ms, slowest {} ms",
+        times[times.len() / 2].as_millis(),
+        times.last().unwrap().as_millis()
+    );
+    live.finish();
 }

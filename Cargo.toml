@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/cli"]
+members = ["crates/core", "crates/cli", "app/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
@@ -24,9 +24,13 @@ serde_json = "1.0.157"
 base64 = "0.23.1"
 keyring = "4.2.0"
 windows-capture = "2.0.1"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 jpeg-encoder = "0.7.1"
 rpassword = "8.0.0"
 clap = { version = "4.6.10", features = ["derive"] }
+cpal = "0.18.2"
+sha2 = "0.11.3"
+whisper-rs = "0.16.0"
 
 [profile.release]
 lto = "thin"

@@ -6,12 +6,13 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use hukum_core::brain::{Brain, holo::Holo};
+use hukum_core::brain::{Brain, holo::Holo, qwen::Qwen};
 use hukum_core::commands::{self, Command};
+use hukum_core::history::History;
 use hukum_core::keys::{self, Key};
 use hukum_core::privacy::{CONSENT, Choices};
 use hukum_core::types::{Control, Error, Outcome, Result, Snapshot};
-use hukum_core::{Agent, log, stop};
+use hukum_core::{Agent, Brains, log, stop};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -46,6 +47,8 @@ enum Action {
     },
     /// Turn Private Mode on or off. While it is on, nothing goes to the cloud
     Private { change: Switch },
+    /// Check the AI on this computer, or show how to set it up
+    Local,
     /// The H Company API key, kept in Windows Credential Manager
     Key { change: KeyChange },
     /// Run any command or goal, such as "open downloads"
@@ -99,6 +102,11 @@ fn start(cli: Cli) -> Result<ExitCode> {
     let (command, wait) = match cli.action {
         Action::Private { change } => return private(change),
         Action::Key { change } => return key(change),
+        Action::Local => {
+            Qwen::new(Arc::new(choices().1.gate()))?.warm_up()?;
+            println!("Done. The local AI is ready. It works without the internet.");
+            return Ok(ExitCode::SUCCESS);
+        }
         Action::Run { command, wait } => return run(&command, wait),
         Action::List { wait } => (None, wait),
         Action::Click { name, wait } => (Some(commands::parse(&format!("click {name}"))?), wait),
@@ -120,20 +128,38 @@ fn start(cli: Cli) -> Result<ExitCode> {
 fn run(text: &str, wait: Wait) -> Result<ExitCode> {
     // Find mistakes in the command before the countdown.
     hukum_core::router::route(text)?;
+    let gate = Arc::new(choices().1.gate());
+    let mut qwen = Qwen::new(Arc::clone(&gate))?;
     let mut holo = match keys::load()? {
-        Some(key) => Some(Holo::new(Arc::new(choices().1.gate()), key)?),
+        Some(key) => Some(Holo::new(Arc::clone(&gate), key)?),
         None => None,
     };
     let mut agent = Agent::with_prompt(Box::new(TerminalPrompt))?;
     let _task = stop::begin_task()?;
     countdown(wait.delay)?;
-    let brain = holo.as_mut().map(|h| h as &mut dyn Brain);
-    let outcome = agent.handle(text, None, brain)?;
+    let brains = Brains {
+        local: Some(&mut qwen),
+        cloud: holo.as_mut().map(|h| h as &mut dyn Brain),
+    };
+    let result = agent.handle(text, None, brains);
+    save_history(&agent);
+    let outcome = result?;
     if let Outcome::Numbers(snapshot) = &outcome {
         print_snapshot(snapshot);
         return pick(&mut agent, snapshot);
     }
     Ok(report(&agent, &outcome))
+}
+
+/// The task itself is over, so a problem here only gets a note.
+fn save_history(agent: &Agent) {
+    let saved = History::default_path()
+        .ok_or(())
+        .and_then(|path| History::open(&path).map_err(drop))
+        .and_then(|history| history.add(&agent.summary).map_err(drop));
+    if saved.is_err() {
+        println!("(The history could not be saved.)");
+    }
 }
 
 fn choices() -> (Option<PathBuf>, Choices) {
@@ -233,7 +259,9 @@ fn report(agent: &Agent, outcome: &Outcome) -> ExitCode {
             println!("Not confirmed. {message}");
             2
         }
-        Outcome::Choices { message, controls } => {
+        Outcome::Choices {
+            message, controls, ..
+        } => {
             println!("{message}");
             for (i, control) in controls.iter().enumerate() {
                 print_control(i + 1, control);

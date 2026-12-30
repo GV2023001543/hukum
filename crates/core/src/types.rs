@@ -110,6 +110,8 @@ pub enum Outcome {
     Choices {
         message: String,
         controls: Vec<Control>,
+        /// The screen they belong to, so the user can pick one.
+        snapshot: Box<Snapshot>,
     },
     /// Numbered controls for "show numbers".
     Numbers(Snapshot),

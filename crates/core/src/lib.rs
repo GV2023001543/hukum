@@ -9,6 +9,7 @@ pub mod apps;
 pub mod brain;
 pub mod capture;
 pub mod commands;
+pub mod history;
 pub mod input;
 pub mod keys;
 pub mod limits;
@@ -21,7 +22,9 @@ pub mod screen;
 pub mod stop;
 pub mod types;
 pub mod verify;
+#[cfg(feature = "voice")]
+pub mod voice;
 pub mod window;
 
-pub use agent::Agent;
+pub use agent::{Agent, Brains};
 pub use types::{Error, Outcome, Result};

@@ -85,6 +85,14 @@ pub fn check_esc() -> Result<()> {
     }
 }
 
+/// The Stop button. The same as pressing Esc.
+pub fn stop_now() {
+    if ACTIVE.load(SeqCst) {
+        STOPPED.store(true, SeqCst);
+        tell_thread(RELEASE_KEYS);
+    }
+}
+
 /// Turn takeover watching on or off. Both forget an earlier takeover.
 pub fn watch_user(on: bool) {
     WATCHING.store(false, SeqCst);

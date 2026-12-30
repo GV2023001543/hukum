@@ -1,0 +1,18 @@
+{
+  "identifier": "bar",
+  "description": "The command bar",
+  "windows": ["bar"],
+  "permissions": [
+    "core:event:allow-listen",
+    "allow-bar-state",
+    "allow-run",
+    "allow-pick",
+    "allow-stop",
+    "allow-hide-bar",
+    "allow-open-settings",
+    "allow-set-private",
+    "allow-voice-ready",
+    "allow-voice-finish",
+    "allow-listen"
+  ]
+}

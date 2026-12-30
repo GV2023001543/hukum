@@ -39,7 +39,7 @@ fn load_from(name: &str) -> Result<Option<Key>> {
         Ok(text) => Key::new(&text).map(Some),
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(_) => Err(Error::failed(
-            "Windows Credential Manager did not return the key. Save it again: hukum-cli key set",
+            "Windows Credential Manager did not return the key. Save it again in Settings or with: hukum-cli key set",
         )),
     }
 }

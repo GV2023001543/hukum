@@ -1,4 +1,4 @@
-//! Routing and name matching (PRD section 7). Qwen is added here in M4.
+//! Routing and name matching (PRD section 7).
 
 use crate::commands::{self, Command};
 use crate::types::{Control, Error, Result};
@@ -86,8 +86,10 @@ fn one_or_many(mut found: Vec<usize>) -> Match {
 pub enum Route {
     /// An exact built-in command.
     Rust(Command),
-    /// Several steps, or something only a model can understand.
-    Model,
+    /// One action that needs a model to understand it.
+    OneStep,
+    /// Several actions or apps.
+    Steps,
 }
 
 /// Built-in commands always win. Refused ones never reach a model.
@@ -95,7 +97,13 @@ pub fn route(text: &str) -> Result<Route> {
     match commands::parse(text) {
         Ok(command) => Ok(Route::Rust(command)),
         // One word, or a command without its object, is not a goal.
-        Err(Error::Failed(_)) if text.split_whitespace().count() > 1 => Ok(Route::Model),
+        Err(Error::Failed(_)) if text.split_whitespace().count() > 1 => {
+            Ok(if has_several_steps(text) {
+                Route::Steps
+            } else {
+                Route::OneStep
+            })
+        }
         Err(error) => Err(error),
     }
 }
@@ -165,7 +173,10 @@ pub fn match_control(query: &str, controls: &[Control]) -> Match {
             Match::One(n) => return Match::One(pool[n]),
             Match::Many(found) => {
                 let found: Vec<usize> = found.into_iter().map(|n| pool[n]).collect();
-                return match same_control(&found, controls) {
+                // One thing with a poor score is still not clear.
+                let clear =
+                    |i: &usize| match_name(query, &[controls[*i].name.as_str()]) == Match::One(0);
+                return match same_control(&found, controls).filter(clear) {
                     Some(only) => Match::One(only),
                     None => Match::Many(found),
                 };
@@ -211,12 +222,13 @@ mod tests {
         ] {
             assert!(matches!(route(text), Ok(Route::Rust(_))), "{text}");
         }
+        assert_eq!(route("tick the box about news"), Ok(Route::OneStep));
         for text in [
-            "work out 25 x 4 in the calculator",
+            "work out 25 x 4, then copy it",
             "Chrome: open a new tab and search for \"weather\"",
-            "show me the biggest file",
+            "find the biggest file and rename it",
         ] {
-            assert_eq!(route(text), Ok(Route::Model), "{text}");
+            assert_eq!(route(text), Ok(Route::Steps), "{text}");
         }
         for text in ["", "open", "click", "dance", "press win+r"] {
             assert!(route(text).is_err(), "{text}");
@@ -344,6 +356,29 @@ mod tests {
         assert_eq!(match_control("home", &controls), Match::One(0));
         controls[1].parent = None;
         assert_eq!(match_control("home", &controls), Match::Many(vec![0, 2]));
+    }
+
+    #[test]
+    fn pressing_a_button_on_the_screen_is_not_a_key() {
+        for text in ["press the Alpha button for me", "press the Jump link"] {
+            assert_eq!(route(text), Ok(Route::OneStep), "{text}");
+        }
+        for text in ["press win+r button", "press win r", "press win+x"] {
+            assert!(matches!(route(text), Err(Error::Refused(_))), "{text}");
+        }
+        assert!(matches!(route("press tab"), Ok(Route::Rust(_))));
+    }
+
+    /// Seen in VS Code: "click Delete" chose its nested "remote" controls.
+    #[test]
+    fn nested_controls_with_a_poor_score_stay_unclear() {
+        let mut controls = vec![
+            control(0, "Button", "remote"),
+            control(1, "Button", "remote"),
+        ];
+        controls[1].parent = Some(0);
+        assert_eq!(match_control("Delete", &controls), Match::Many(vec![0, 1]));
+        assert_eq!(match_control("Remote", &controls), Match::One(0));
     }
 
     #[test]

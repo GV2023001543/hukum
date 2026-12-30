@@ -82,6 +82,24 @@ impl App {
     }
 }
 
+/// "the calculator app for me, please" is "calculator".
+pub fn plain_name(name: &str) -> String {
+    let mut words: Vec<&str> = name
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|word| !word.is_empty())
+        .collect();
+    let is = |word: Option<&&str>, any: &[&str]| {
+        word.is_some_and(|w| any.contains(&w.to_lowercase().as_str()))
+    };
+    while words.len() > 1 && is(words.last(), &["app", "application", "please", "me", "for"]) {
+        words.pop();
+    }
+    while words.len() > 1 && is(words.first(), &["the", "my"]) {
+        words.remove(0);
+    }
+    words.join(" ")
+}
+
 /// Choose one app by name, or explain why not.
 pub fn choose<'a>(query: &str, apps: &'a [App]) -> Result<&'a App> {
     let plain = router::normalize(query);
@@ -261,6 +279,16 @@ pub fn launch_folder(folder: Folder) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extra_words_around_an_app_name_are_dropped() {
+        assert_eq!(
+            plain_name("the calculator app for me, please"),
+            "calculator"
+        );
+        assert_eq!(plain_name("Notepad"), "Notepad");
+        assert_eq!(plain_name("the powershell app"), "powershell");
+    }
 
     fn app(name: &str, id: &str, target: Option<&str>) -> App {
         App {

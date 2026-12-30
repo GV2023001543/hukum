@@ -285,6 +285,8 @@ pub fn parse(text: &str) -> Result<Command> {
         // Keep the user's own spaces inside and at the end of the text.
         ("type", _) => Command::Type(rest.to_string()),
         ("press", "") => return Err(need("press ctrl+s")),
+        // "press the Save button" is about the screen, not the keyboard.
+        ("press", _) if names_a_control(arg) => return Err(need("click Save")),
         ("press", _) => Command::Press(parse_keys(arg)?),
         ("scroll", "up") => Command::Scroll(Direction::Up),
         ("scroll", "down") => Command::Scroll(Direction::Down),
@@ -305,6 +307,15 @@ pub fn parse(text: &str) -> Result<Command> {
             )));
         }
     })
+}
+
+fn names_a_control(text: &str) -> bool {
+    !text.contains('+')
+        && text.split_whitespace().count() > 1
+        && text
+            .split_whitespace()
+            .any(|word| ["button", "link", "checkbox", "tab"].contains(&word))
+        && parse_keys(text).is_err()
 }
 
 #[cfg(test)]

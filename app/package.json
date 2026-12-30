@@ -1,0 +1,13 @@
+{
+  "name": "hukum-app",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "build": "tsc && node copy.mjs",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1",
+    "typescript": "7.1.2"
+  }
+}

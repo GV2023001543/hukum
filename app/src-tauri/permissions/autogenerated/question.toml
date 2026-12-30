@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-question"
+description = "Enables the question command without any pre-configured scope."
+commands.allow = ["question"]
+
+[[permission]]
+identifier = "deny-question"
+description = "Denies the question command without any pre-configured scope."
+commands.deny = ["question"]

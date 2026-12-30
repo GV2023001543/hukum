@@ -1,0 +1,23 @@
+{
+  "identifier": "settings",
+  "description": "Settings and history",
+  "windows": ["settings"],
+  "permissions": [
+    "core:event:allow-listen",
+    "allow-settings",
+    "allow-set-hotkey",
+    "allow-save-key",
+    "allow-test-key",
+    "allow-delete-key",
+    "allow-local-status",
+    "allow-set-private",
+    "allow-give-consent",
+    "allow-history",
+    "allow-history-delete",
+    "allow-history-clear",
+    "allow-voice-ready",
+    "allow-voice-download",
+    "allow-voice-delete",
+    "allow-voice-finish"
+  ]
+}

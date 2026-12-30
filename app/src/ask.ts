@@ -1,0 +1,59 @@
+import { find, invoke, listen } from "./common.js";
+
+interface Question { id: number; kind: "approve" | "resume" | "text"; app: string; window: string; action: string; why: string }
+
+const yes = find<HTMLButtonElement>("yes");
+const no = find<HTMLButtonElement>("no");
+const text = find<HTMLInputElement>("text");
+let now: Question | null = null;
+let ends = 0;
+
+async function show(): Promise<void> {
+  now = await invoke<Question | null>("question");
+  if (!now) {
+    for (const id of ["title", "action", "app", "window", "why"]) find(id).textContent = "";
+    yes.disabled = true;
+    return;
+  }
+  const { kind } = now;
+  find("title").textContent =
+    kind === "approve" ? "Allow this one action?" : kind === "resume" ? "Hukum paused. Continue?" : "Hukum has a question";
+  find("action").textContent = kind === "approve" ? now.action : now.why;
+  find("where").hidden = kind !== "approve";
+  find("app").textContent = now.app;
+  find("window").textContent = now.window;
+  find("why").textContent = now.why;
+  text.hidden = kind !== "text";
+  text.value = "";
+  yes.textContent = kind === "approve" ? "Allow once" : kind === "resume" ? "Continue" : "Answer";
+  no.textContent = kind === "approve" ? "No" : "Stop";
+  ends = Date.now() + 60_000;
+  // A click meant for another window must not land on Allow.
+  yes.disabled = true;
+  setTimeout(() => (yes.disabled = false), 700);
+  (kind === "text" ? text : no).focus();
+  tick();
+}
+
+function tick(): void {
+  const left = Math.max(0, Math.ceil((ends - Date.now()) / 1000));
+  find("time").textContent = now ? `No answer in ${left} s means No` : "";
+}
+
+function reply(agree: boolean): void {
+  if (!now) return;
+  const { id, kind } = now;
+  if (kind === "text" && agree && !text.value.trim()) return text.focus();
+  now = null;
+  if (kind === "text" && agree) void invoke("answer_text", { id, text: text.value });
+  else void invoke("answer", { id, yes: agree });
+}
+
+yes.addEventListener("click", () => reply(true));
+no.addEventListener("click", () => reply(false));
+text.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !yes.disabled) reply(true);
+});
+setInterval(tick, 500);
+listen("question", () => void show());
+void show();

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-give-consent"
+description = "Enables the give_consent command without any pre-configured scope."
+commands.allow = ["give_consent"]
+
+[[permission]]
+identifier = "deny-give-consent"
+description = "Denies the give_consent command without any pre-configured scope."
+commands.deny = ["give_consent"]

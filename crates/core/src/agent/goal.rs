@@ -9,6 +9,7 @@ use crate::apps;
 use crate::brain::{self, Brain, Step, View};
 use crate::capture::{self, Shot};
 use crate::commands::Command;
+use crate::history::{Level, Summary};
 use crate::input;
 use crate::log;
 use crate::prompt::{Question, Request, Status};
@@ -28,6 +29,25 @@ const MAX_FAILURES: u32 = 3;
 const FEW_CONTROLS: usize = 5;
 const MAX_KEYBOARD_TEXT: usize = 500;
 
+const TAKEN_OVER: &str = "you used the mouse or keyboard. The last action may already be done.";
+const NO_CLOUD: &str = "This needs the cloud AI, which is not set up. Save a key and turn off \
+    Private Mode in Settings, or use one simple command, such as: open notepad. In a terminal: \
+    hukum-cli key set, then hukum-cli private off.";
+
+/// The models Hukum may ask, if they are set up.
+#[derive(Default)]
+pub struct Brains<'a> {
+    pub local: Option<&'a mut dyn Brain>,
+    pub cloud: Option<&'a mut dyn Brain>,
+}
+
+impl Brains<'_> {
+    fn any_ready(&self) -> bool {
+        self.local.as_ref().is_some_and(|b| b.ready().is_ok())
+            || self.cloud.as_ref().is_some_and(|b| b.ready().is_ok())
+    }
+}
+
 struct Home {
     info: WindowInfo,
     app_id: Option<String>,
@@ -45,6 +65,10 @@ struct Goal {
     correction: Option<String>,
     /// "done" was already questioned once.
     doubted: bool,
+    /// Actions that were sent.
+    done: u32,
+    /// The model said it is done.
+    finished: bool,
 }
 
 impl Goal {
@@ -70,46 +94,80 @@ impl Agent {
         &mut self,
         text: &str,
         target: Option<WindowId>,
-        brain: Option<&mut dyn Brain>,
+        brains: Brains,
     ) -> Result<Outcome> {
         let target = target.or_else(window::foreground);
-        if let Route::Rust(command) = router::route(text)? {
-            let is_goal = match &command {
-                Command::OpenApp(name) if router::has_several_steps(name) => matches!(
-                    apps::choose(name, &apps::list()?),
-                    Err(Error::Failed(_) | Error::Paused(_))
-                ),
-                _ => false,
-            };
-            if !is_goal {
-                self.name_unknown = false;
-                let result = self.run(&command, target);
-                return match brain {
-                    // Nothing has this name, so nothing was clicked.
-                    Some(brain) if self.name_unknown && brain.ready().is_ok() => {
-                        self.run_goal(text, target, brain)
-                    }
-                    _ => result,
+        let one_step = match router::route(text)? {
+            Route::Steps => false,
+            Route::OneStep => true,
+            Route::Rust(command) => {
+                let is_goal = match &command {
+                    Command::OpenApp(name) if router::has_several_steps(name) => matches!(
+                        apps::choose(name, &apps::list()?),
+                        Err(Error::Failed(_) | Error::Paused(_))
+                    ),
+                    _ => false,
                 };
+                if !is_goal {
+                    self.name_unknown = false;
+                    let result = self.run(&command, target);
+                    // Nothing has this name, so nothing was clicked. A model
+                    // may still know what the user means.
+                    if !self.name_unknown || !brains.any_ready() {
+                        return result;
+                    }
+                }
+                !is_goal
             }
-        }
-        let brain = brain.ok_or_else(|| {
-            Error::failed(
-                "this needs the cloud AI, which is not set up. Save your key with \
-                 \"hukum-cli key set\", or use one simple command, such as: open notepad.",
-            )
-        })?;
-        self.run_goal(text, target, brain)
+        };
+        self.with_brains(text, target, brains, one_step)
     }
 
-    /// Work on a goal until it is done, refused, stopped or out of limits.
+    /// Work on a goal with one model until it is done, refused, stopped or
+    /// out of limits.
     pub fn run_goal(
         &mut self,
         text: &str,
         target: Option<WindowId>,
         brain: &mut dyn Brain,
     ) -> Result<Outcome> {
-        brain.ready()?;
+        let brains = Brains {
+            local: None,
+            cloud: Some(brain),
+        };
+        self.with_brains(text, target, brains, false)
+    }
+
+    fn with_brains(
+        &mut self,
+        text: &str,
+        target: Option<WindowId>,
+        brains: Brains,
+        one_step: bool,
+    ) -> Result<Outcome> {
+        // The small local model is only good enough for one action.
+        let mut problem = None;
+        let mut local = brains
+            .local
+            .filter(|b| one_step && b.ready().map_err(|error| problem = Some(error)).is_ok());
+        let mut cloud = brains.cloud;
+        let cloud_ready = match &cloud {
+            Some(brain) => brain.ready(),
+            None => Err(Error::failed(NO_CLOUD)),
+        };
+        if local.is_none()
+            && let Err(error) = &cloud_ready
+        {
+            return Err(match problem {
+                Some(Error::Failed(help)) => {
+                    Error::Failed(format!("this needs AI to understand. {help}\n{NO_CLOUD}"))
+                }
+                _ => error.clone(),
+            });
+        }
+        if cloud_ready.is_err() {
+            cloud = None;
+        }
         log::command("goal");
         let own = self.prompt.window();
         let home = target
@@ -125,14 +183,77 @@ impl Agent {
             failures: 0,
             correction: None,
             doubted: false,
+            done: 0,
+            finished: false,
         };
         self.orders = Some(goal.text.clone());
-        let result = self.task(|agent| agent.work_on(&mut goal, brain));
+        self.summary = Summary::default();
+        let result = self.task(|agent| {
+            if let Some(brain) = local.as_deref_mut() {
+                agent.summary.level = Level::Local;
+                let result = agent.work_once(&mut goal, brain);
+                let Some(brain) = cloud.as_deref_mut() else {
+                    return result;
+                };
+                // Not blindly again: the goal remembers what was done, and
+                // the cloud model gets a new look at the screen.
+                let give_up = match &result {
+                    Ok(Outcome::Unconfirmed(_)) => goal.finished,
+                    Err(Error::Failed(_)) => agent.declined,
+                    Err(Error::Refused(_)) => agent.declined,
+                    _ => true,
+                };
+                if give_up {
+                    return result;
+                }
+                goal.correction = None;
+                goal.failures = 0;
+                agent.summary.level = Level::Cloud;
+                return agent.work_on(&mut goal, brain);
+            }
+            match cloud.as_deref_mut() {
+                Some(brain) => {
+                    agent.summary.level = Level::Cloud;
+                    agent.work_on(&mut goal, brain)
+                }
+                None => Err(Error::failed(NO_CLOUD)),
+            }
+        });
         self.orders = None;
         if let Ok(outcome) = &result {
-            log::outcome(outcome);
+            self.summary.result = log::outcome(outcome);
         }
         result
+    }
+
+    /// One action, for the local model.
+    fn work_once(&mut self, goal: &mut Goal, brain: &mut dyn Brain) -> Result<Outcome> {
+        loop {
+            let actions = goal.done;
+            match self.one_step(goal, brain) {
+                Ok(Some(outcome)) => {
+                    goal.finished = true;
+                    return Ok(outcome);
+                }
+                Ok(None) if goal.done > actions => {
+                    let text = goal.history.last().cloned().unwrap_or_default();
+                    return Ok(match &goal.last {
+                        Some((_, true)) => Outcome::Done(text),
+                        _ => Outcome::Unconfirmed(text),
+                    });
+                }
+                // It did not work. One new look, then someone else's turn.
+                Ok(None) if goal.failures > 0 => {
+                    return Err(Error::failed(
+                        goal.history.last().cloned().unwrap_or_default(),
+                    ));
+                }
+                Ok(None) => {}
+                Err(Error::TakenOver) => self.pause_goal(goal, TAKEN_OVER.into())?,
+                Err(Error::Paused(why)) => self.pause_goal(goal, why)?,
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     fn work_on(&mut self, goal: &mut Goal, brain: &mut dyn Brain) -> Result<Outcome> {
@@ -140,9 +261,7 @@ impl Agent {
             let why = match self.one_step(goal, brain) {
                 Ok(Some(outcome)) => return Ok(outcome),
                 Ok(None) => continue,
-                Err(Error::TakenOver) => {
-                    "you used the mouse or keyboard. The last action may already be done.".into()
-                }
+                Err(Error::TakenOver) => TAKEN_OVER.into(),
                 Err(Error::Paused(why)) => why,
                 Err(error) => return Err(error),
             };
@@ -234,6 +353,9 @@ impl Agent {
         let actions = self.budget.actions();
         let result = self.perform(goal, &step, &look);
         let acted = self.budget.actions() > actions;
+        if acted {
+            self.summary.kinds.push(kind(&step));
+        }
         match result {
             Ok(outcome) => {
                 let (confirmed, text) = match outcome {
@@ -246,6 +368,7 @@ impl Agent {
                 }
                 goal.note(format!("{what}: {text}"));
                 goal.last = Some((what, confirmed));
+                goal.done += 1;
                 Ok(None)
             }
             Err(error) => {
@@ -608,7 +731,9 @@ fn changed() -> Error {
 /// A window the task may start in. Not a terminal, the desktop or Hukum.
 fn usable(id: WindowId) -> Option<Home> {
     let info = window::describe(id).ok()?;
-    (safety::check_window(&info).is_ok() && !safety::is_launcher(&info)).then(|| Home {
+    let ok =
+        safety::check_window(&info).is_ok() && !safety::is_launcher(&info) && !window::is_ours(id);
+    ok.then(|| Home {
         app_id: window::app_id(id),
         info,
     })
@@ -649,7 +774,21 @@ fn at_place(snapshot: &Snapshot, x: i32, y: i32) -> Vec<&Control> {
     found
 }
 
-/// For the user, the history and noticing repeats.
+/// For the saved history: a fixed word, never what it was about.
+fn kind(step: &Step) -> &'static str {
+    match step {
+        Step::Click(_) | Step::ClickAt(..) => "click",
+        Step::Type { .. } => "type",
+        Step::Press(_) => "press",
+        Step::Scroll { .. } => "scroll",
+        Step::Open(command) => command.kind(),
+        Step::Wait => "wait",
+        Step::AskUser(_) => "question",
+        Step::Done(_) => "done",
+    }
+}
+
+/// For the user, the model and noticing repeats.
 fn describe(step: &Step, snapshot: Option<&Snapshot>) -> String {
     let name = |id: &ControlId| {
         snapshot

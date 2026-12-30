@@ -268,9 +268,15 @@ pub fn terminal() -> Option<WindowId> {
     Some(owner.0 as WindowId).filter(|&id| is_open(id))
 }
 
-/// Does this window belong to the Hukum process?
+/// Does this window belong to the Hukum process? The web view inside a Hukum
+/// window has its own process, so look at the outer window.
 pub fn is_ours(id: WindowId) -> bool {
-    process_id(id) == std::process::id()
+    let root = unsafe { GetAncestor(hwnd(id), GA_ROOT) };
+    process_id(if root.is_invalid() {
+        id
+    } else {
+        root.0 as WindowId
+    }) == std::process::id()
 }
 
 /// The Start menu identity of the app that owns this window, if it has one.

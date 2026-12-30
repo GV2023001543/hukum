@@ -74,19 +74,23 @@ pub fn answer(what: &'static str) {
     tracing::info!(target: TARGET, what, "question");
 }
 
-pub fn result<T>(result: &Result<T, Error>, act: Duration, check: Duration) {
-    let result = match result {
+pub fn word<T>(result: &Result<T, Error>) -> &'static str {
+    match result {
         Ok(_) => "finished",
         Err(Error::Stopped) => "stopped",
         Err(Error::TakenOver | Error::Paused(_)) => "paused",
         Err(Error::Refused(_)) => "refused",
         Err(Error::Failed(_)) => "failed",
-    };
+    }
+}
+
+pub fn result<T>(result: &Result<T, Error>, act: Duration, check: Duration) {
+    let result = word(result);
     let (act_ms, check_ms) = (act.as_millis() as u64, check.as_millis() as u64);
     tracing::info!(target: TARGET, result, act_ms, check_ms, "result");
 }
 
-pub fn outcome(outcome: &Outcome) {
+pub fn outcome(outcome: &Outcome) -> &'static str {
     let outcome = match outcome {
         Outcome::Done(_) => "done",
         Outcome::Unconfirmed(_) => "not confirmed",
@@ -94,6 +98,7 @@ pub fn outcome(outcome: &Outcome) {
         Outcome::Numbers(_) => "numbers shown",
     };
     tracing::info!(target: TARGET, outcome, "outcome");
+    outcome
 }
 
 #[cfg(test)]
