@@ -574,14 +574,16 @@ fn typing_new_tab() {
         println!("  {text:?}");
         right += usize::from(text == TEXT);
         // An empty tab closes without a question.
-        live.user(|u| u.yes = vec!["press delete".into()]);
+        live.user(|u| u.yes_to = vec!["press delete"]);
         let _ = live.run("press ctrl+a");
         let _ = live.run("press delete");
-        if window::title(live.id)
-            .trim_start_matches('*')
-            .starts_with("Untitled")
+        std::thread::sleep(Duration::from_millis(400));
+        if window::in_front(live.id)
+            && window::title(live.id)
+                .trim_start_matches('*')
+                .starts_with("Untitled")
         {
-            let _ = live.run("press ctrl+w");
+            tap_ctrl_w();
         }
         std::thread::sleep(Duration::from_millis(300));
     }
@@ -589,6 +591,7 @@ fn typing_new_tab() {
     live.check("every letter arrived", right == rounds);
     live.finish();
 }
+
 #[test]
 #[ignore = "takes over the screen"]
 fn chrome() {
