@@ -12,13 +12,13 @@ use crate::commands::{
     Command, Direction, KeyCombo, SettingsPage, Volume, WindowChange, search_url,
 };
 use crate::history::Summary;
-use crate::input;
+use crate::input::{self, Moment};
 use crate::limits::Budget;
 use crate::log;
 use crate::prompt::{APPROVAL_LIMIT, NobodyToAsk, Prompt, Question, Request};
 use crate::router::{self, Match};
 use crate::safety::{self, Cleared, Risk, Verdict};
-use crate::screen::{Clicked, Screen, Scrolled};
+use crate::screen::{BEFORE_CARET, Clicked, Screen, Scrolled};
 use crate::stop;
 use crate::types::{
     Ability, Control, Error, Focus, Outcome, Result, Snapshot, TaskState, WindowId, WindowInfo,
@@ -30,6 +30,10 @@ use std::sync::mpsc::Receiver;
 
 /// Wait up to this long for the expected change.
 const SETTLE_LIMIT: Duration = Duration::from_secs(3);
+/// How long a typed letter may take to appear, and the very first one. An app
+/// that never shows the first one is typed into without waiting.
+const ECHO_LIMIT: Duration = Duration::from_secs(5);
+const FIRST_ECHO_LIMIT: Duration = Duration::from_secs(1);
 /// Keep looking this long for a control that is not there yet.
 const LOOK_AGAIN_LIMIT: Duration = Duration::from_millis(700);
 /// Starting an app is slower than clicking.
@@ -661,10 +665,23 @@ impl Agent {
         let id = target.id;
         let text: Vec<char> = text.replace("\r\n", "\n").chars().collect();
         let mut typed = 0;
+        // Chrome handles key presses in order, and shows them here much later.
+        let mut echo = (focus.control.framework != "Chrome").then(Echo::default);
         loop {
             let (budget, screen) = (&self.budget, &mut self.screen);
-            let result = input::type_text(&text, &mut typed, || {
+            if let Some(echo) = &mut echo {
+                echo.last = None;
+            }
+            let result = input::type_text(&text, &mut typed, |moment| {
                 budget.check_time(Instant::now())?;
+                if let Some(echo) = &mut echo
+                    && (moment == Moment::Down || echo.last.is_none())
+                {
+                    echo.wait(|| screen.text_before_caret(id))?;
+                }
+                if moment == Moment::Down {
+                    return Ok(());
+                }
                 // Look before every character: a page can move the keyboard
                 // to a password field at any moment.
                 if window::in_front(id) && screen.focus(id)?.is_some_and(|f| same_place(&f, focus))
@@ -998,6 +1015,63 @@ fn expired() -> Error {
     Error::paused("the window changed, so the approval no longer counts. Try again.")
 }
 
+/// Waits until the app shows the last letter. An app that has fallen behind
+/// (seen in Notepad) loses or mixes up letters that are sent too early.
+#[derive(Default)]
+struct Echo {
+    /// The text before the typing mark when the last letter was sent.
+    last: Option<String>,
+    /// This app has shown a letter before, so the next ones must appear too.
+    works: bool,
+    off: bool,
+}
+
+impl Echo {
+    /// Call it once before typing, then after every letter. `read` gives the
+    /// text before the mark.
+    fn wait(&mut self, mut read: impl FnMut() -> Result<Option<String>>) -> Result<()> {
+        if self.off {
+            return Ok(());
+        }
+        let limit = if self.works {
+            ECHO_LIMIT
+        } else {
+            FIRST_ECHO_LIMIT
+        };
+        let end = Instant::now() + limit;
+        loop {
+            stop::check()?;
+            let now = read()?;
+            let Some(last) = &self.last else {
+                self.off = now.is_none() && !self.works;
+                self.last = now;
+                return Ok(());
+            };
+            // A long row of the same letter looks the same after one more.
+            let same_letter = || {
+                last.chars().count() >= BEFORE_CARET as usize
+                    && last.chars().all(|c| last.starts_with(c))
+            };
+            if now.as_ref() != Some(last) || same_letter() {
+                self.works |= now.is_some() && !same_letter();
+                self.last = now;
+                return Ok(());
+            }
+            if Instant::now() >= end {
+                if self.works {
+                    return Err(Error::paused(
+                        "the app stopped showing what I type, so I stopped typing. \
+                         Part of the text may be there.",
+                    ));
+                }
+                self.off = true;
+                return Ok(());
+            }
+            stop::sleep(Duration::from_millis(2))?;
+        }
+    }
+}
+
 /// Is the keyboard still in the same control?
 fn same_place(a: &Focus, b: &Focus) -> bool {
     // File Explorer's rename box and Chrome's address bar change their size
@@ -1028,6 +1102,39 @@ fn unconfirmed_click(name: &str) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typing_waits_until_the_app_shows_each_letter() {
+        let answers = |list: &[Option<&str>]| {
+            let mut list: Vec<_> = list.iter().map(|t| t.map(String::from)).collect();
+            list.reverse();
+            move || Ok(list.pop().expect("asked too often"))
+        };
+        // A slow app: "H" appears at the third look.
+        let mut echo = Echo::default();
+        echo.wait(answers(&[Some("")])).unwrap();
+        echo.wait(answers(&[Some(""), Some(""), Some("H")]))
+            .unwrap();
+        assert!(echo.works);
+        assert_eq!(echo.last.as_deref(), Some("H"));
+
+        // A long row of one letter always looks the same.
+        let row = "-".repeat(BEFORE_CARET as usize);
+        let mut echo = Echo::default();
+        echo.wait(answers(&[Some(&row)])).unwrap();
+        echo.wait(answers(&[Some(&row)])).unwrap();
+
+        // An app that cannot say is not asked again.
+        let mut echo = Echo::default();
+        echo.wait(answers(&[None])).unwrap();
+        echo.wait(answers(&[])).unwrap();
+
+        // An app that never shows the first letter is not waited for.
+        let mut echo = Echo::default();
+        echo.wait(|| Ok(Some(String::new()))).unwrap();
+        echo.wait(|| Ok(Some(String::new()))).unwrap();
+        assert!(echo.off);
+    }
 
     #[test]
     fn a_text_box_may_change_size_only_if_it_is_the_same_one() {

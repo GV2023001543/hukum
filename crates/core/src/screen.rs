@@ -11,7 +11,9 @@ use uiautomation::patterns::{
     UIExpandCollapsePattern, UIInvokePattern, UIScrollPattern, UISelectionItemPattern,
     UISelectionPattern, UITextPattern, UITogglePattern, UIValuePattern,
 };
-use uiautomation::types::{ExpandCollapseState, ScrollAmount, TreeScope, UIProperty};
+use uiautomation::types::{
+    ExpandCollapseState, ScrollAmount, TextPatternRangeEndpoint, TextUnit, TreeScope, UIProperty,
+};
 use uiautomation::{UIAutomation, UIElement};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{
@@ -35,6 +37,8 @@ const GRACE: Duration = Duration::from_millis(150);
 const ACT_LIMIT: Duration = Duration::from_secs(3);
 const MAX_CONTROLS: usize = 5000;
 const MAX_TEXT: i32 = 200_000;
+/// How many characters `text_before_caret` looks at.
+pub const BEFORE_CARET: i32 = 64;
 
 type UiaResult<T> = uiautomation::Result<T>;
 type Job = Box<dyn FnOnce(&mut Worker) + Send>;
@@ -145,6 +149,15 @@ impl Screen {
         Ok(self
             .run(READ_LIMIT, move |worker| {
                 worker.focused_text(target).ok().flatten()
+            })?
+            .flatten())
+    }
+
+    /// The text just before the typing mark, if the app shows it.
+    pub fn text_before_caret(&mut self, target: WindowId) -> Result<Option<String>> {
+        Ok(self
+            .run(READ_LIMIT, move |worker| {
+                worker.text_before_caret(target).ok().flatten()
             })?
             .flatten())
     }
@@ -577,6 +590,26 @@ impl Worker {
             .get_document_range()?
             .get_text(MAX_TEXT)?;
         Ok(Some(text))
+    }
+
+    fn text_before_caret(&self, target: WindowId) -> UiaResult<Option<String>> {
+        let Some((element, _)) = self.focused_in(target)? else {
+            return Ok(None);
+        };
+        // If Windows cannot say, treat it as a password field.
+        if element.is_password().unwrap_or(true) {
+            return Ok(None);
+        }
+        let selected = element.get_pattern::<UITextPattern>()?.get_selection()?;
+        let Some(range) = selected.first() else {
+            return Ok(None);
+        };
+        range.move_endpoint_by_unit(
+            TextPatternRangeEndpoint::Start,
+            TextUnit::Character,
+            -BEFORE_CARET,
+        )?;
+        Ok(Some(range.get_text(MAX_TEXT)?))
     }
 
     fn values(&self, ids: &[ControlId]) -> HashMap<ControlId, String> {

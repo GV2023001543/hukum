@@ -27,8 +27,8 @@ pub const OWN_INPUT: usize = 0x4855_4B55;
 
 const ENTER: u16 = 0x0D;
 
-/// Windows 11 Notepad mixes up letters that arrive faster than about 10 ms
-/// apart. Measured: 0 of 3 correct at 5 ms, 3 of 3 at 10 ms and above.
+/// The shortest time between two events. It is not enough for an app that has
+/// fallen behind: the agent also waits until each letter can be seen.
 const KEY_GAP: Duration = Duration::from_millis(8);
 
 /// Keys that are down right now because of Hukum. `None` is the mouse button.
@@ -124,27 +124,42 @@ pub fn press(keys: &[u16]) -> Result<()> {
     result
 }
 
-/// Type one character at a time. `still_safe` runs before every character.
-/// `typed` counts finished characters, so typing can go on after a pause.
+/// When `type_text` asks the caller.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Moment {
+    /// Before a character. An error means it is not sent.
+    Before,
+    /// The key is down. An app that has fallen behind loses the letter if the
+    /// key goes up too early, so wait here until the letter can be seen.
+    Down,
+}
+
+/// Type one character at a time. `typed` counts sent characters, so typing
+/// can go on after a pause.
 pub fn type_text(
     text: &[char],
     typed: &mut usize,
-    mut still_safe: impl FnMut() -> Result<()>,
+    mut check: impl FnMut(Moment) -> Result<()>,
 ) -> Result<()> {
     while let Some(&c) = text.get(*typed) {
         stop::check()?;
-        still_safe()?;
-        if c == '\n' || c == '\r' {
+        check(Moment::Before)?;
+        let shown = if c == '\n' || c == '\r' {
             press(&[ENTER])?;
+            check(Moment::Down)
         } else {
             let mut units = [0u16; 2];
             let units = c.encode_utf16(&mut units);
             let batch = |flags| units.iter().map(|&u| key(0, u, flags)).collect::<Vec<_>>();
             send(&batch(KEYEVENTF_UNICODE))?;
             std::thread::sleep(KEY_GAP);
+            // The key goes up in any case.
+            let shown = check(Moment::Down);
             send(&batch(KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))?;
-        }
+            shown
+        };
         *typed += 1;
+        shown?;
         std::thread::sleep(KEY_GAP);
     }
     Ok(())

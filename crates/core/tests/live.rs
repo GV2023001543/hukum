@@ -349,8 +349,12 @@ fn explorer_window() -> Live {
 }
 
 fn notepad_window() -> Live {
+    notepad_window_with("")
+}
+
+fn notepad_window_with(text: &str) -> Live {
     let file = temp().join("hukum-live.txt");
-    std::fs::write(&file, "").unwrap();
+    std::fs::write(&file, text).unwrap();
     Live::open(
         || {
             Process::new("notepad.exe").arg(&file).spawn().unwrap();
@@ -509,6 +513,82 @@ fn notepad() {
     live.finish();
 }
 
+/// A very long text makes Notepad slow, and Notepad then drops the first letter
+/// after a space, even with real keys. Hukum must not go on with a hole in the
+/// text: either all of it arrives, or it stops and says so.
+#[test]
+#[ignore = "takes over the screen"]
+fn typing_slow_app() {
+    const LINE: &str = "The quick brown fox jumps over the lazy dog 1234567890.";
+    let size: usize = std::env::var("TYPING_MB").map_or(4, |v| v.parse().unwrap());
+    let filler = "Some words to fill the page. ".repeat(40) + "\r\n";
+    let filler = filler.repeat(size * 1_000_000 / filler.len());
+    let mut live = notepad_window_with(&format!("\r\n{filler}"));
+    assert!(
+        window::title(live.id).contains("hukum-live"),
+        "the wrong Notepad tab is open"
+    );
+    std::thread::sleep(Duration::from_secs(3));
+    let result = live.run(&format!("type {LINE}"));
+    std::thread::sleep(Duration::from_secs(2));
+    let _ = live.run("press ctrl+s");
+    std::thread::sleep(Duration::from_secs(3));
+    let text = std::fs::read_to_string(temp().join("hukum-live.txt")).unwrap();
+    let first = text.lines().next().unwrap_or_default();
+    println!("  {first:?}");
+    live.check(
+        "all of it, or a clear stop",
+        first == LINE || LINE.starts_with(first) && matches!(result, Err(Error::Paused(_))),
+    );
+    if window::title(live.id).contains("hukum-live") {
+        let _ = live.run("click Close Tab");
+    }
+    live.finish();
+}
+
+/// Every letter must arrive, also in a new tab, which is slow at first.
+#[test]
+#[ignore = "takes over the screen"]
+fn typing_new_tab() {
+    const TEXT: &str = "First line\nSecond line\nThird line";
+    let mut live = notepad_window();
+    assert!(
+        window::title(live.id).contains("hukum-live"),
+        "the wrong Notepad tab is open"
+    );
+    let mut right = 0;
+    let rounds = 10;
+    for _ in 0..rounds {
+        live.done("click Add New Tab");
+        let title = window::title(live.id);
+        assert!(title.starts_with("Untitled"), "not an empty tab: {title}");
+        let _ = live.run(&format!("type {TEXT}"));
+        std::thread::sleep(Duration::from_millis(500));
+        let text = hukum_core::screen::Screen::new()
+            .unwrap()
+            .focused_text(live.id)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .replace('\r', "\n");
+        println!("  {text:?}");
+        right += usize::from(text == TEXT);
+        // An empty tab closes without a question.
+        live.user(|u| u.yes = vec!["press delete".into()]);
+        let _ = live.run("press ctrl+a");
+        let _ = live.run("press delete");
+        if window::title(live.id)
+            .trim_start_matches('*')
+            .starts_with("Untitled")
+        {
+            let _ = live.run("press ctrl+w");
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    println!("  {right} of {rounds} right");
+    live.check("every letter arrived", right == rounds);
+    live.finish();
+}
 #[test]
 #[ignore = "takes over the screen"]
 fn chrome() {
