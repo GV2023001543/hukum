@@ -245,6 +245,7 @@ pub fn shape(page: WebviewWindow, parts: Vec<Part>) {
     };
     let inside: Vec<Shape> = parts.iter().map(|part| make(part, 0.0)).collect();
     let outside: Vec<Shape> = parts.iter().map(|part| make(part, LIGHT)).collect();
+    window::never_paint_frame(id);
     glass::set(id, &inside);
     window::set_shapes(id, &outside);
 }
@@ -268,8 +269,9 @@ pub fn expand(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn open_settings(app: AppHandle) {
-    open_page(&app, "settings");
+pub fn open_settings(app: AppHandle, consent: Option<bool>) {
+    let note = if consent == Some(true) { "consent" } else { "" };
+    crate::show_settings(&app, note);
 }
 
 #[tauri::command]

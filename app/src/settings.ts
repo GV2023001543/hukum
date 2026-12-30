@@ -30,22 +30,23 @@ async function attempt(place: string, waiting: string, done: string, job: () => 
 async function refresh(): Promise<void> {
   const now = await invoke<Settings>("settings");
   hotkey.value = now.hotkey;
-  showSwitches(now);
+  showNow(now);
   showKey(now.has_key);
-  if (now.note === "consent") void askConsent();
-  else if (now.note) {
-    find("notice").textContent = now.note;
-    find("notice").hidden = false;
-  }
   await showHistory();
 }
 
-function showSwitches(now: Settings): void {
+/** Reading the settings also takes the note, so it must be shown each time. */
+function showNow(now: Settings): void {
   privateBox.checked = now.private;
   find<HTMLInputElement>("wake").checked = now.wake;
   find<HTMLInputElement>("speak").checked = now.speak;
   find("mic-line").hidden = !now.mic_problem;
   find("mic-why").textContent = now.mic_problem;
+  if (now.note === "consent") void askConsent();
+  else if (now.note) {
+    find("notice").textContent = now.note;
+    find("notice").hidden = false;
+  }
 }
 
 function showKey(saved: boolean): void {
@@ -94,7 +95,7 @@ find("consent-no").addEventListener("click", () => {
   find("consent").hidden = true;
   privateBox.focus();
 });
-listen("changed", () => void invoke<Settings>("settings").then(showSwitches));
+listen("changed", () => void invoke<Settings>("settings").then(showNow));
 
 // ----- Key -----
 find("key-form").addEventListener("submit", (e) => {

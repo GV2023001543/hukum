@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
@@ -16,8 +16,8 @@ use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Console::GetConsoleWindow;
 use windows::Win32::System::RemoteDesktop::{
-    WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTSFreeMemory, WTSINFOEXW,
-    WTSQuerySessionInformationW, WTSSessionInfoEx,
+    ProcessIdToSessionId, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTSEnumerateProcessesW,
+    WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx,
 };
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, GetUserObjectInformationW,
@@ -32,13 +32,15 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_SYSTEM_FOREGROUND, EnumWindows, GA_ROOT, GA_ROOTOWNER, GW_OWNER, GetAncestor,
-    GetClassNameW, GetForegroundWindow, GetWindow, GetWindowRect, GetWindowTextW,
+    DefWindowProcW, EVENT_SYSTEM_FOREGROUND, EnumWindows, GA_ROOT, GA_ROOTOWNER, GW_OWNER,
+    GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, HWND_TOP, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible,
     IsZoomed, PostMessageW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_ASYNCWINDOWPOS,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
-    SetWindowPos, ShowWindow, ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WM_CLOSE, WindowFromPoint,
+    SetWindowPos, ShowWindow, ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_NCACTIVATE,
+    WM_NCPAINT, WindowFromPoint,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -272,8 +274,7 @@ pub fn is_at_point(target: WindowId, x: i32, y: i32) -> bool {
 }
 
 /// Is the PC locked, or does Windows show a secure screen? Then nobody may
-/// be there, and a voice must not be obeyed. A sleeping screen has no front
-/// window either and counts as locked.
+/// be there, and a voice must not be obeyed.
 pub fn is_locked() -> bool {
     if says_locked() || !has_normal_desktop() {
         return true;
@@ -289,7 +290,36 @@ pub fn is_locked() -> bool {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    true
+    // After closing an app, Windows can stay without a front window. Only the
+    // locked PC also runs this program.
+    has_password_screen()
+}
+
+/// Is LogonUI running for this user? If nobody can tell, say yes.
+fn has_password_screen() -> bool {
+    let mut own = 0;
+    let mut list = std::ptr::null_mut();
+    let mut count = 0;
+    unsafe {
+        if ProcessIdToSessionId(std::process::id(), &mut own).is_err()
+            || WTSEnumerateProcessesW(None, 0, 1, &mut list, &mut count).is_err()
+            || list.is_null()
+        {
+            return true;
+        }
+        let found = std::slice::from_raw_parts(list, count as usize)
+            .iter()
+            .any(|process| {
+                process.SessionId == own
+                    && !process.pProcessName.is_null()
+                    && process
+                        .pProcessName
+                        .to_string()
+                        .is_ok_and(|name| name.eq_ignore_ascii_case("LogonUI.exe"))
+            });
+        WTSFreeMemory(list.cast());
+        found
+    }
 }
 
 fn says_locked() -> bool {
@@ -333,6 +363,28 @@ fn has_normal_desktop() -> bool {
         let _ = CloseDesktop(desktop);
         read.is_ok() && String::from_utf16_lossy(&name).starts_with("Default\0")
     }
+}
+
+/// A window with its own shape gets an old title bar painted by Windows, each
+/// time it gets or loses the keyboard. Call this on the thread of the window.
+/// More than once is fine.
+pub fn never_paint_frame(id: WindowId) {
+    unsafe extern "system" fn answer(
+        window: HWND,
+        message: u32,
+        wide: WPARAM,
+        long: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        match message {
+            WM_NCPAINT => LRESULT(0),
+            // -1 means: change the state, but paint nothing.
+            WM_NCACTIVATE => unsafe { DefWindowProcW(window, message, wide, LPARAM(-1)) },
+            _ => unsafe { DefSubclassProc(window, message, wide, long) },
+        }
+    }
+    let _ = unsafe { SetWindowSubclass(hwnd(id), Some(answer), 1, 0) };
 }
 
 static ON_FRONT: OnceLock<fn(WindowId)> = OnceLock::new();
@@ -572,7 +624,7 @@ pub fn request(id: WindowId, change: WindowChange) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::app_name;
+    use super::{app_name, has_password_screen};
 
     #[test]
     fn the_app_is_the_last_part_of_a_title() {
@@ -589,5 +641,13 @@ mod tests {
         ] {
             assert_eq!(app_name(title), name, "{title}");
         }
+    }
+
+    /// Say with HUKUM_LOCKED=1 that the PC is locked now.
+    #[test]
+    #[ignore = "looks at the real lock screen"]
+    fn only_a_locked_pc_has_a_password_screen() {
+        let wanted = std::env::var_os("HUKUM_LOCKED").is_some();
+        assert_eq!(has_password_screen(), wanted);
     }
 }

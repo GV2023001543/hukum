@@ -1743,3 +1743,85 @@ fn a_locked_pc_is_noticed() {
     let wanted = std::env::var_os("HUKUM_LOCKED").is_some();
     assert_eq!(hukum_core::window::is_locked(), wanted);
 }
+
+/// "Hukum, open VS Code and run my project", with a VS Code of its own, so
+/// that no window of the user is used.
+#[test]
+#[ignore = "takes over the screen"]
+fn vscode() {
+    let folder = temp().join("hukum-live-project");
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(folder.join(".vscode")).unwrap();
+    let mark = folder.join("it-ran.txt");
+    std::fs::write(
+        folder.join("main.js"),
+        "require('fs').writeFileSync(__dirname + '/it-ran.txt', 'yes');\n\
+         setTimeout(() => {}, 4000);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        folder.join(".vscode").join("launch.json"),
+        r#"{"version":"0.2.0","configurations":[{"type":"node","request":"launch",
+        "name":"Run","program":"${workspaceFolder}/main.js"}]}"#,
+    )
+    .unwrap();
+    let code = std::env::var("LOCALAPPDATA").unwrap() + r"\Programs\Microsoft VS Code\Code.exe";
+    let own = temp().join("vscode");
+    let mut program = None;
+    let mut live = Live::open(
+        || {
+            program = Some(
+                Process::new(code)
+                    // Set if this test runs in the terminal of VS Code.
+                    .env_remove("ELECTRON_RUN_AS_NODE")
+                    .arg(format!("--user-data-dir={}", own.join("data").display()))
+                    .arg(format!("--extensions-dir={}", own.join("ext").display()))
+                    .args([
+                        "--disable-workspace-trust",
+                        "--skip-welcome",
+                        "--skip-release-notes",
+                        "--new-window",
+                    ])
+                    .arg(&folder)
+                    .arg(folder.join("main.js"))
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+        },
+        |w| w.exe == "code.exe" && w.title.contains("hukum-live-project"),
+    );
+    std::thread::sleep(Duration::from_secs(4));
+    window::activate(live.id).unwrap();
+    // Never press a key in a VS Code of the user.
+    let first = window::list()
+        .into_iter()
+        .find(|&id| window::describe(id).is_ok_and(|w| w.exe == "code.exe"));
+    let is_ours = first == Some(live.id) && window::in_front(live.id);
+    live.check("the VS Code of the test is in front", is_ours);
+    if is_ours {
+        let start = Instant::now();
+        let text = "Hukum, open VS Code and run my project.";
+        let brains = hukum_core::Brains {
+            local: None,
+            cloud: None,
+        };
+        let result = live.agent.handle(text, Some(live.id), brains);
+        println!("  {} ms  {result:?}", start.elapsed().as_millis());
+        live.check("it says so", matches!(result, Ok(Outcome::Done(_))));
+        let ran = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            mark.exists()
+        });
+        live.check("the project really ran", ran);
+        live.check("nothing was asked", live.asked().is_empty());
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    if let Some(mut program) = program {
+        let _ = window::request(live.id, WindowChange::Close);
+        std::thread::sleep(Duration::from_secs(2));
+        let _ = program.kill();
+    }
+    live.finish();
+}

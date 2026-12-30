@@ -66,7 +66,7 @@ async function attempt(command: string, box: HTMLInputElement): Promise<void> {
     const consent = await invoke<string | null>(command, { on: box.checked });
     if (consent) {
       box.checked = true;
-      void invoke("open_settings");
+      void invoke("open_settings", { consent: true });
     }
   } catch (error) {
     box.checked = !box.checked;
