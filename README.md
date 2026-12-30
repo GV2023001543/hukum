@@ -3,8 +3,9 @@
 You say it. Your PC does it. See [PRD.md](PRD.md) for the full plan.
 
 Status: all parts are built. The 10 tasks of the PRD were run with the real cloud
-AI: 7 of 10 passed in the first complete run, and each one has passed at least
-once. Not tested yet: a second laptop, and two screens with different scaling.
+AI. On the current code 9 of 10 pass. Task 4 fails often: the AI changes the word
+"Hukum" into another one, and Hukum then asks before typing it.
+Not tested yet: a second laptop, and two screens with different scaling.
 
 ## Install
 
