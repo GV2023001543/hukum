@@ -115,8 +115,69 @@ const FILLERS_AFTER: &[&str] = &[
 const NAMES: &[&str] = &[
     "hukum", "hukam", "hookum", "hookem", "hucum", "hokum", "hukkum", "hookam", "hookim", "hukim",
     "hoocum", "hukem", "hoo come", "who come", "hook um", "hook 'em", "hook em", "who come",
-    "hu kum", "hoo kum", "hulkum", "hoku", "huku", "ukum", "hukom", "hookom", "houkum", "hakum",
-    "hockum", "hukums", "hooka", "hookah",
+    "hu kum", "hoo kum", "hulkum", "ukum", "hukom", "hookom", "houkum", "hakum", "hockum",
+    "hukums", "hooka", "hookah",
+];
+
+/// What the speech model writes when it does not know the word "Hukum". These
+/// are also normal words, so a clear request has to follow.
+const NEARLY: &[&str] = &[
+    "look", "luke", "click", "hook", "book", "cook", "become", "huku", "hoku", "huck", "hug",
+    "hockey", "hoop", "lookum",
+];
+const NEARLY_ENDS: &[&str] = &[
+    "whom", "him", "come", "um", "them", "on", "up", "who", "hm", "ham", "am", "in",
+];
+const STARTS: &[&str] = &[
+    "open",
+    "close",
+    "start",
+    "launch",
+    "run",
+    "stop",
+    "cancel",
+    "what",
+    "what's",
+    "who",
+    "when",
+    "where",
+    "why",
+    "how",
+    "search",
+    "find",
+    "set",
+    "turn",
+    "volume",
+    "mute",
+    "unmute",
+    "type",
+    "write",
+    "click",
+    "press",
+    "scroll",
+    "show",
+    "hide",
+    "minimize",
+    "maximize",
+    "create",
+    "make",
+    "tell me",
+    "explain",
+    "play",
+    "pause",
+    "switch",
+    "go to",
+    "take",
+    "can you",
+    "could you",
+    "please",
+    "is it",
+    "do",
+    "summarize",
+    "translate",
+    "read",
+    "send",
+    "help",
 ];
 
 fn is_edge(c: char) -> bool {
@@ -164,6 +225,26 @@ pub fn without_name(text: &str) -> Option<&str> {
     after_any(rest, NAMES)
         .or_else(|| after_any(text, NAMES))
         .map(|rest| rest.trim_matches(is_edge))
+}
+
+/// For speech in which the sound of the name was already found: the text of
+/// the name may be a little wrong if a clear request follows.
+pub fn after_heard_name(text: &str) -> Option<&str> {
+    if let Some(rest) = without_name(text) {
+        return Some(rest);
+    }
+    let mut rest = after_any(text, NEARLY)?;
+    let mut found = None;
+    for _ in 0..4 {
+        if after_any(rest, STARTS).is_some() {
+            found = Some(rest.trim_matches(is_edge));
+        }
+        match after_any(rest, NEARLY_ENDS) {
+            Some(shorter) => rest = shorter,
+            None => break,
+        }
+    }
+    found
 }
 
 /// Without the name, politeness and the full stop. What is typed into a text
@@ -1366,6 +1447,31 @@ pub fn plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_misheard_name_needs_a_clear_request() {
+        for (text, rest) in [
+            ("Hukum, open Notepad", "open Notepad"),
+            ("Look whom, open Notepad", "open Notepad"),
+            ("Look who him. Open Notepad", "Open Notepad"),
+            ("Click on Open Notepad", "Open Notepad"),
+            ("Look up. What time is it", "What time is it"),
+            ("Look come set the volume to 30%", "set the volume to 30%"),
+            ("Huku, can you open Excel", "can you open Excel"),
+        ] {
+            assert_eq!(after_heard_name(text), Some(rest), "{text}");
+        }
+        for text in [
+            "Huku can come to the meeting tomorrow afternoon",
+            "Look, um, I think we should talk about the budget",
+            "Took him to the airport",
+            "Book him a ticket for the next train please",
+            "Look",
+            "Open the window",
+        ] {
+            assert_eq!(after_heard_name(text), None, "{text}");
+        }
+    }
 
     fn exists(name: &str) -> bool {
         [
