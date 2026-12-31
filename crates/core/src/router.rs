@@ -164,6 +164,32 @@ pub fn says_click(orders: &str, name: &str) -> bool {
         })
 }
 
+/// "Click next three times", "delete all of them": the same action again is
+/// what the user wants.
+pub fn wants_repeats(orders: &str) -> bool {
+    const MANY: [&str; 21] = [
+        "times", "twice", "thrice", "again", "until", "till", "every", "all", "each", "both",
+        "more", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "repeat",
+    ];
+    spoken(orders)
+        .split_whitespace()
+        .any(|word| MANY.contains(&word) || word.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Do the user's words have the whole name of a button, such as "skip to the
+/// next song" for "Next song"? A single word can be there by chance.
+pub fn says_name(orders: &str, name: &str) -> bool {
+    const SMALL: [&str; 20] = [
+        "the", "a", "an", "this", "that", "it", "on", "in", "to", "of", "for", "and", "my", "me",
+        "is", "page", "window", "screen", "app", "please",
+    ];
+    let words = spoken(name);
+    let telling = words
+        .split_whitespace()
+        .filter(|word| !SMALL.contains(word));
+    telling.count() >= 2 && mentions(orders, name)
+}
+
 /// Did the user ask Hukum to find the words itself?
 pub fn asks_to_write(orders: &str) -> bool {
     let orders = spoken(orders);
@@ -292,6 +318,14 @@ mod tests {
         }
         assert!(!says_click("click on the first one", ""));
         assert!(says_click("click the link settings", "Link settings"));
+
+        assert!(wants_repeats("click next 3 times") && wants_repeats("skip two songs"));
+        assert!(!wants_repeats("skip to the next song"));
+
+        assert!(says_name("skip to the next song", "Next song"));
+        assert!(!says_name("play the song", "Play"), "by chance");
+        assert!(!says_name("what is on this page", "This page"));
+        assert!(!says_name("skip to the next song", "Next song and pay"));
         assert!(asks_to_write("open Notepad and write a poem"));
         assert!(!asks_to_write("type hello and rewrite nothing"));
     }

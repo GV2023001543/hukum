@@ -4,10 +4,13 @@ export interface Model {
   id: number; title: string; drive: string; free: number; needs: number; size: number; received: number; ready: boolean; busy: boolean; checking: boolean; problem: string;
 }
 /** The program that runs the file. */
-export interface Local { text: string; ready: boolean; memory: number; on_graphics_card: boolean; restarts: number; problem: boolean }
+export interface Local {
+  text: string; ready: boolean; title: string; sees: boolean; memory: number; on_graphics_card: boolean; restarts: number; problem: boolean;
+}
 
 const ABOUT: [name: string, text: string][] = [
-  ["AI on this PC", "Understands what you want and answers simple questions. It works without internet."],
+  ["AI on this PC", "Understands you and answers simple questions, also without internet."],
+  ["Its eyes", "Let it see what is on the screen, also in apps that do not say what they show."],
 ];
 const mb = (bytes: number): string =>
   bytes >= 1e10 ? `${Math.round(bytes / 1e9)} GB` : bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${Math.round(bytes / 1e6)} MB`;
@@ -29,7 +32,7 @@ function space(model: Model): string {
   return `Needs ${mb(model.size)} on drive ${drive}. ${mb(model.free)} is free.`;
 }
 
-/** The file with its progress, and with buttons if `full`. */
+/** The files with their progress, and with buttons if `full`. */
 export function showModels(place: string, full: boolean, changed: (models: Model[]) => void): void {
   const show = (models: Model[]): void => {
     find(place).replaceChildren(...models.map((model) => one(model, full)));

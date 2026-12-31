@@ -12,6 +12,7 @@ const say = find("say");
 const said = find("words");
 const input = find<HTMLInputElement>("text");
 const sending = find("sending");
+const looking = find("looking");
 const card = find("card");
 const scroll = find("scroll");
 const list = find("list");
@@ -96,6 +97,7 @@ function show({ kind, text }: Phase): void {
   document.body.dataset.phase = kind;
   orb.set(kind);
   sending.toggleAttribute("hidden", true);
+  looking.toggleAttribute("hidden", true);
   if (kind === "idle") {
     if (text) result({ state: "", message: text, choices: [], level: "", by: null });
     else if (before === "listening" || before === "recognizing" || before === "speaking") {
@@ -123,6 +125,8 @@ listen<string>("said", (text) => {
 });
 listen<{ kind: string; text: string }>("status", ({ kind, text }) => {
   sending.toggleAttribute("hidden", kind !== "sending");
+  // From the first picture until the end of the task, as long as the frame.
+  if (kind === "looking") looking.toggleAttribute("hidden", false);
   if (text) tell(text);
 });
 listen<number>("level", (level) => orb.hear(level));

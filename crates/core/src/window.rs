@@ -5,11 +5,14 @@ use std::time::Duration;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmFlush, DwmGetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetWindowRgn, HRGN,
-    MONITOR_DEFAULTTONEAREST, MonitorFromWindow, RGN_DIFF, RGN_OR, SetWindowRgn,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CombineRgn, CreateCompatibleBitmap,
+    CreateCompatibleDC, CreateRectRgn, CreateRoundRectRgn, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+    GetDC, GetDIBits, GetMonitorInfoW, GetWindowRgn, HALFTONE, HDC, HMONITOR, HRGN,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, RGN_DIFF, RGN_OR, ReleaseDC, SRCCOPY,
+    SelectObject, SetStretchBltMode, SetWindowRgn, StretchBlt,
 };
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
@@ -37,11 +40,12 @@ use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, EVENT_SYSTEM_FOREGROUND, EnumWindows, GA_ROOT, GA_ROOTOWNER, GW_OWNER,
     GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindow,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_TOP, HWND_TOPMOST, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SM_SWAPBUTTON, SW_HIDE, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_NCACTIVATE, WM_NCPAINT, WindowFromPoint,
+    GetWindowDisplayAffinity, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_TOP,
+    HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SM_SWAPBUTTON,
+    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
+    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, ShowWindowAsync, WDA_EXCLUDEFROMCAPTURE,
+    WDA_NONE, WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_NCACTIVATE, WM_NCPAINT, WindowFromPoint,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -226,6 +230,12 @@ pub fn describe(id: WindowId) -> Result<WindowInfo> {
 
 /// Visible top-level windows, front to back.
 pub fn list() -> Vec<WindowId> {
+    let mut all = top_windows();
+    all.retain(|&id| is_open(id));
+    all
+}
+
+fn top_windows() -> Vec<WindowId> {
     unsafe extern "system" fn add(window: HWND, list: LPARAM) -> BOOL {
         let list = unsafe { &mut *(list.0 as *mut Vec<WindowId>) };
         list.push(window.0 as WindowId);
@@ -233,7 +243,6 @@ pub fn list() -> Vec<WindowId> {
     }
     let mut all: Vec<WindowId> = Vec::new();
     let _ = unsafe { EnumWindows(Some(add), LPARAM(&raw mut all as isize)) };
-    all.retain(|&id| is_open(id));
     all
 }
 
@@ -660,48 +669,103 @@ pub fn request(id: WindowId, change: WindowChange) -> Result<()> {
     }
 }
 
-/// How bright these parts of the screen are on average, from 0 to 1.
-pub fn brightness(places: &[Bounds]) -> Option<f32> {
-    use windows::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
-        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HALFTONE, ReleaseDC, SRCCOPY,
-        SelectObject, SetStretchBltMode, StretchBlt,
+/// The part of the desk that one screen shows.
+pub fn screen_bounds(monitor: isize) -> Option<Bounds> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
     };
-    const SIDE: i32 = 8;
-    let count = i32::try_from(places.len())
-        .ok()
-        .filter(|n| (1..=16).contains(n))?;
-    let (width, height) = (SIDE, SIDE * count);
-    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    unsafe { GetMonitorInfoW(HMONITOR(monitor as *mut _), &mut info) }
+        .as_bool()
+        .then_some(Bounds {
+            left: info.rcMonitor.left,
+            top: info.rcMonitor.top,
+            right: info.rcMonitor.right,
+            bottom: info.rcMonitor.bottom,
+        })
+}
+
+/// While this lives, Hukum's own windows are not in pictures of the screen.
+/// The user still sees them.
+pub struct Unseen(Vec<WindowId>);
+
+impl Unseen {
+    pub fn ours() -> Self {
+        // The frame around the window is never in a picture anyway, and it
+        // has to stay like that.
+        let is_shown = |id: WindowId| {
+            let mut now = 0;
+            unsafe { GetWindowDisplayAffinity(hwnd(id), &mut now) }.is_ok() && now == WDA_NONE.0
+        };
+        let ours: Vec<WindowId> = top_windows()
+            .into_iter()
+            .filter(|&id| is_visible(id) && is_ours(id) && is_shown(id))
+            .filter(|&id| {
+                unsafe { SetWindowDisplayAffinity(hwnd(id), WDA_EXCLUDEFROMCAPTURE) }.is_ok()
+            })
+            .collect();
+        if !ours.is_empty() {
+            // It counts from the next picture that Windows puts together.
+            let _ = unsafe { DwmFlush() };
+            let _ = unsafe { DwmFlush() };
+        }
+        Self(ours)
+    }
+}
+
+impl Drop for Unseen {
+    fn drop(&mut self) {
+        for &id in &self.0 {
+            let _ = unsafe { SetWindowDisplayAffinity(hwnd(id), WDA_NONE) };
+        }
+    }
+}
+
+/// The pixels of a part of the screen as red, green, blue and nothing.
+pub fn copy_screen(place: Bounds) -> Option<Vec<u8>> {
+    let (width, height) = (place.right - place.left, place.bottom - place.top);
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let mut pixels = read_screen(width, height, |memory, screen| {
+        unsafe {
+            BitBlt(
+                memory,
+                0,
+                0,
+                width,
+                height,
+                Some(screen),
+                place.left,
+                place.top,
+                SRCCOPY,
+            )
+        }
+        .is_ok()
+    })?;
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Some(pixels)
+}
+
+/// Copy from the screen into a picture of this size, from the top down. Its
+/// pixels have the order blue, green, red, nothing.
+fn read_screen(width: i32, height: i32, copy: impl FnOnce(HDC, HDC) -> bool) -> Option<Vec<u8>> {
+    let mut pixels = vec![0u8; width as usize * height as usize * 4];
     let read = unsafe {
         let screen = GetDC(None);
         let memory = CreateCompatibleDC(Some(screen));
         let picture = CreateCompatibleBitmap(screen, width, height);
         let old = SelectObject(memory, picture.into());
-        SetStretchBltMode(memory, HALFTONE);
-        let mut good = true;
-        for (at, place) in places.iter().enumerate() {
-            good &= StretchBlt(
-                memory,
-                0,
-                at as i32 * SIDE,
-                SIDE,
-                SIDE,
-                Some(screen),
-                place.left,
-                place.top,
-                place.right - place.left,
-                place.bottom - place.top,
-                SRCCOPY,
-            )
-            .as_bool();
-        }
+        let good = copy(memory, screen);
         SelectObject(memory, old);
         let mut info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: width,
-                biHeight: height,
+                // From the top down.
+                biHeight: -height,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -723,7 +787,37 @@ pub fn brightness(places: &[Bounds]) -> Option<f32> {
         ReleaseDC(None, screen);
         good && lines == height
     };
-    read.then(|| average(&pixels))
+    read.then_some(pixels)
+}
+
+/// How bright these parts of the screen are on average, from 0 to 1.
+pub fn brightness(places: &[Bounds]) -> Option<f32> {
+    const SIDE: i32 = 8;
+    let count = i32::try_from(places.len())
+        .ok()
+        .filter(|n| (1..=16).contains(n))?;
+    let pixels = read_screen(SIDE, SIDE * count, |memory, screen| {
+        unsafe { SetStretchBltMode(memory, HALFTONE) };
+        (0..).zip(places).all(|(at, place)| {
+            unsafe {
+                StretchBlt(
+                    memory,
+                    0,
+                    at * SIDE,
+                    SIDE,
+                    SIDE,
+                    Some(screen),
+                    place.left,
+                    place.top,
+                    place.right - place.left,
+                    place.bottom - place.top,
+                    SRCCOPY,
+                )
+            }
+            .as_bool()
+        })
+    })?;
+    Some(average(&pixels))
 }
 
 /// Of pixels in the order blue, green, red, nothing.

@@ -3,8 +3,10 @@ Hukum contains or downloads the work of others. Thank you.
 In the program:
   TinyASR, by Danila Karaush  Apache License 2.0      tinyasr.txt
     Turns speech into text. The program was changed a little for Hukum.
-    Its model for English learned mostly from YODAS v3, a collection of
-    videos under the Creative Commons Attribution 3.0 licence.
+    Its models for English, Hindi and Telugu learned mostly from YODAS v3,
+    a collection of videos under the Creative Commons Attribution 3.0
+    licence. The part that finds the language contains a part of
+    Whisper, by OpenAI        MIT License             whisper.txt
   openWakeWord                Apache License 2.0      openwakeword.txt
   hukum.onnx, made for Hukum  learned from            wake-word.txt
   Silero VAD                  MIT License             silero-vad.txt

@@ -5,6 +5,7 @@
 mod assist;
 mod goal;
 mod here;
+mod see;
 pub use goal::Brains;
 
 use std::sync::Arc;
@@ -12,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 use crate::apps;
+use crate::capture::Watch;
 use crate::commands::{
     Command, Direction, KeyCombo, SettingsPage, Volume, WindowChange, search_url,
 };
@@ -25,9 +27,10 @@ use crate::router::{self, Match};
 use crate::safety::{self, Cleared, Risk, Verdict};
 use crate::screen::{BEFORE_CARET, Clicked, Screen, Scrolled};
 use crate::stop;
+use crate::tongue;
 use crate::types::{
-    Ability, Control, Error, Focus, Outcome, Result, Snapshot, TaskState, WindowId, WindowInfo,
-    plain,
+    Ability, Bounds, Control, Error, Focus, Outcome, Result, Snapshot, TaskState, WindowId,
+    WindowInfo, plain,
 };
 use crate::verify;
 use crate::window;
@@ -75,6 +78,9 @@ pub struct Agent {
     /// The user's own words during a goal. `None` for a built-in command,
     /// which names its one action itself.
     orders: Option<String>,
+    /// What the user said, if the local AI had to translate it. The English
+    /// request is then not in the user's own words.
+    said: Option<String>,
     /// The user said no, or did not answer.
     declined: bool,
     /// What the last task did, for the history.
@@ -83,17 +89,23 @@ pub struct Agent {
     name_unknown: bool,
     /// The user was asked about another AI service just now.
     switched: bool,
+    /// The last question to an AI got no answer.
+    unanswered: bool,
     /// The request was spoken, so words of other people can be in it.
     pub by_voice: bool,
     /// The user decided in Settings that nothing needs a question. What is
     /// blocked stays blocked.
     pub never_ask: Arc<AtomicBool>,
+    /// Pictures of the screen are allowed. The controls alone are always read.
+    pub may_look: Arc<AtomicBool>,
+    /// This task uses pictures, because the window tells too little.
+    watches: bool,
+    /// The user named this, but no control has the name.
+    unknown: Option<String>,
     state: TaskState,
     budget: Budget,
     /// How long an approval question stays open. Tests make it shorter.
     pub approval_limit: Duration,
-    /// The Start menu, for a short time.
-    apps: Option<(Instant, Arc<Vec<apps::App>>)>,
     /// The last questions with their answers. Only in memory.
     talk: Vec<assist::Turn>,
     /// The window that Hukum opened last, and when.
@@ -122,16 +134,20 @@ impl Agent {
             timing: Timing::default(),
             prompt,
             orders: None,
+            said: None,
             declined: false,
             summary: Summary::default(),
             name_unknown: false,
             switched: false,
+            unanswered: false,
             by_voice: false,
             never_ask: Arc::default(),
+            may_look: Arc::new(AtomicBool::new(true)),
+            watches: false,
+            unknown: None,
             state: TaskState::Idle,
             budget: Budget::start(Instant::now()),
             approval_limit: APPROVAL_LIMIT,
-            apps: None,
             talk: Vec::new(),
             recent: None,
             watched: here::Watched::default(),
@@ -193,6 +209,7 @@ impl Agent {
         self.set_state(TaskState::Planning)?;
         self.started = Instant::now();
         self.budget = Budget::start(self.started);
+        self.watches = false;
         stop::watch_user(true);
         let result = loop {
             self.sent = None;
@@ -291,6 +308,7 @@ impl Agent {
                 Risk::Medium => "You did not say this in your command. The AI chose it.",
                 _ => verdict.reason,
             },
+            always_asked: verdict.allowed_by_setting().is_none(),
         };
         let dialogs = window::owned_by(target.id).len();
         let unchanged = || {
@@ -308,7 +326,7 @@ impl Agent {
 
     fn standing_permission(&self, verdict: Verdict) -> Option<Cleared> {
         let given = self.never_ask.load(SeqCst);
-        given.then(|| verdict.approved_by_user()).flatten()
+        given.then(|| verdict.allowed_by_setting()).flatten()
     }
 
     /// Ask, and give permission only for a clear yes.
@@ -342,16 +360,22 @@ impl Agent {
 
     /// The user named exactly this button.
     fn said_to_click(&self, name: &str) -> bool {
-        self.orders
-            .as_ref()
-            .is_none_or(|orders| router::says_click(orders, name))
+        let says =
+            |orders: &String| router::says_click(orders, name) || router::says_name(orders, name);
+        self.really_said(name) && self.orders.as_ref().is_none_or(says)
+    }
+
+    /// A translation can be wrong, so a name in it also has to be in what the
+    /// user said.
+    fn really_said(&self, name: &str) -> bool {
+        let said = self.said.as_ref();
+        said.is_none_or(|said| tongue::says(said, name))
     }
 
     /// Did the user's own words ask for this? The AI cannot change them.
     fn was_ordered(&self, subject: &str) -> bool {
-        self.orders
-            .as_ref()
-            .is_none_or(|orders| router::mentions(orders, subject))
+        let orders = self.orders.as_ref();
+        self.really_said(subject) && orders.is_none_or(|orders| router::mentions(orders, subject))
     }
 
     fn ask(
@@ -570,7 +594,11 @@ impl Agent {
                 snapshot: Box::new(snapshot),
             }),
             Match::None => {
+                if let Some(outcome) = self.click_drawn(target, name)? {
+                    return Ok(outcome);
+                }
                 self.name_unknown = true;
+                self.unknown = Some(name.to_string());
                 Err(Error::failed(format!(
                     "I cannot see \"{name}\" in \"{}\". Use \"show numbers\" to see what is there.",
                     target.title
@@ -581,6 +609,11 @@ impl Agent {
 
     fn click_control(&mut self, mut before: Snapshot, mut control: Control) -> Result<Outcome> {
         let mut verdict = safety::check_click(&before.window, &control)?;
+        if safety::is_answer(&control.name) {
+            let (x, y) = control.bounds.center();
+            let question = see::question_at(&before, &[], x, y);
+            verdict = safety::with_question(verdict, &control.name, &question);
+        }
         if self.said_to_click(&control.name) {
             verdict = verdict.named_by_user();
         }
@@ -602,6 +635,7 @@ impl Agent {
         }
         let (before, control) = (&before, &control);
         let target = &before.window;
+        let watch = self.watch(target);
         self.confirm_target(target)?;
         self.begin_action(cleared)?;
         let name = &control.name;
@@ -633,8 +667,14 @@ impl Agent {
             });
         }
 
-        let changed = self.wait_for_change(before, |after| match how {
-            // These have one exact expected result.
+        // These have one exact expected result.
+        let exact = matches!(
+            how,
+            Clicked::Sent(Ability::Toggle | Ability::Expand | Ability::Select)
+        );
+        let watch = watch.as_ref().filter(|_| !exact);
+        let watch = watch.map(|watch| (watch, control.bounds));
+        let changed = self.wait_for_change(before, watch, |after| match how {
             Clicked::Sent(Ability::Toggle | Ability::Expand) => {
                 verify::find_again(control, after).is_none_or(|c| c.state != control.state)
             }
@@ -660,10 +700,12 @@ impl Agent {
     }
 
     /// Take new snapshots until `test` passes. A closed window or a new
-    /// dialog also counts as the change.
+    /// dialog also counts as the change, and what `watch` can see, above all
+    /// at the place next to it.
     fn wait_for_change(
         &mut self,
         before: &Snapshot,
+        watch: Option<(&Watch, Bounds)>,
         test: impl Fn(&Snapshot) -> bool,
     ) -> Result<bool> {
         let id = before.window.id;
@@ -675,6 +717,9 @@ impl Agent {
             }
             let now = window::foreground();
             if now != front && now.is_some_and(|w| w != id && window::belongs_to(w, id)) {
+                return Ok(Some(()));
+            }
+            if watch.is_some_and(|(watch, place)| watch.changed(Some(&place))) {
                 return Ok(Some(()));
             }
             let after = screen.read(id)?;
@@ -873,6 +918,7 @@ impl Agent {
                 "the selected control or its text changed, so nothing was pressed. Try again.",
             ));
         }
+        let watch = self.watch(target);
         self.confirm_target(target)?;
         self.begin_action(cleared)?;
         input::press(&combo.keys)?;
@@ -884,6 +930,9 @@ impl Agent {
         let front = window::foreground();
         let changed = stop::wait_for(SETTLE_LIMIT, || {
             if window::foreground() != front || screen.focused_text(id)? != text {
+                return Ok(Some(()));
+            }
+            if watch.as_ref().is_some_and(|watch| watch.changed(None)) {
                 return Ok(Some(()));
             }
             Ok(verify::screen_changed(&before, &screen.read(id)?).then_some(()))
@@ -911,6 +960,7 @@ impl Agent {
             "down"
         };
         let before = self.screen.read(target.id)?;
+        let watch = self.watch(target);
         self.confirm_target(target)?;
         self.begin_low_risk()?;
         match self.screen.scroll(&before, direction, over)? {
@@ -940,15 +990,17 @@ impl Agent {
             }
         }
         self.mark_sent()?;
-        Ok(
-            if self.wait_for_change(&before, |after| verify::screen_changed(&before, after))? {
-                Outcome::Done(format!("Scrolled {word}."))
-            } else {
-                Outcome::Unconfirmed(format!(
-                    "I tried to scroll {word} but saw no change. It may already be at the end."
-                ))
-            },
-        )
+        let watch = watch.as_ref().map(|watch| (watch, Bounds::default()));
+        let moved = self.wait_for_change(&before, watch, |after| {
+            verify::screen_changed(&before, after)
+        })?;
+        Ok(if moved {
+            Outcome::Done(format!("Scrolled {word}."))
+        } else {
+            Outcome::Unconfirmed(format!(
+                "I tried to scroll {word} but saw no change. It may already be at the end."
+            ))
+        })
     }
 
     fn change_window(&mut self, target: &WindowInfo, change: WindowChange) -> Result<Outcome> {

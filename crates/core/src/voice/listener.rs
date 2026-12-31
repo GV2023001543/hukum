@@ -218,6 +218,12 @@ impl Listener {
         }
     }
 
+    /// The text showed a whole request, such as "stop". That can be shorter
+    /// than anything that would count by its sound.
+    pub fn has_words(&mut self) {
+        self.spoken = self.spoken.max(REQUEST + NAME_END);
+    }
+
     /// For tests: the room, the user, now, and whether that counts as the user.
     pub fn levels_now(&self) -> String {
         let now = self.levels.back().copied().unwrap_or(-90.0);

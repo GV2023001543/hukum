@@ -15,13 +15,23 @@ use windows::Win32::System::Com::{
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
+use crate::tongue::Tongue;
+
 /// Newer voices first.
 const PLACES: [&str; 2] = [
     r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech_OneCore\Voices",
     r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech\Voices",
 ];
-/// English: India, then Great Britain, then the USA, as Windows numbers them.
-const LANGUAGES: [&str; 3] = ["4009", "809", "409"];
+/// The languages as Windows numbers them. English: India, then Great
+/// Britain, then the USA.
+fn numbers(language: Option<Tongue>) -> &'static [&'static str] {
+    match language {
+        None => &["4009", "809", "409"],
+        Some(Tongue::Hindi) => &["439"],
+        Some(Tongue::Telugu) => &["44a"],
+    }
+}
+/// In letters.
 const MOST: usize = 260;
 
 enum Order {
@@ -72,8 +82,10 @@ fn run(inbox: &mpsc::Receiver<Order>, busy: &AtomicBool) {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         CoCreateInstance::<_, ISpVoice>(&SpVoice, None, CLSCTX_ALL)
     };
+    let mut language = None;
     if let Ok(voice) = &voice {
-        choose(voice);
+        let _ = unsafe { voice.SetRate(1) };
+        choose(voice, language);
     }
     loop {
         // While it talks, look often whether it is done.
@@ -90,8 +102,16 @@ fn run(inbox: &mpsc::Receiver<Order>, busy: &AtomicBool) {
         let flags = (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0 | SPF_IS_NOT_XML.0) as u32;
         match order {
             Some(Order::Say(text)) => {
-                let started = unsafe { voice.Speak(&HSTRING::from(text), flags, None) };
-                busy.store(started.is_ok(), SeqCst);
+                let wanted = Tongue::of_most(&text);
+                // Not every PC has a voice for each language, and the others
+                // cannot read its letters.
+                if wanted == language || choose(voice, wanted) || wanted.is_none() {
+                    language = wanted;
+                    let started = unsafe { voice.Speak(&HSTRING::from(text), flags, None) };
+                    busy.store(started.is_ok(), SeqCst);
+                } else {
+                    busy.store(false, SeqCst);
+                }
             }
             Some(Order::Stop) => {
                 let _ = unsafe { voice.Speak(PCWSTR::null(), flags, None) };
@@ -113,17 +133,11 @@ fn is_done(voice: &ISpVoice) -> bool {
     known.is_err() || status.dwRunningState & SPRS_DONE.0 as u32 != 0
 }
 
-fn choose(voice: &ISpVoice) {
-    let _ = unsafe { voice.SetRate(1) };
-    for language in LANGUAGES {
-        for place in PLACES {
-            if let Some(token) = find(place, language)
-                && unsafe { voice.SetVoice(&token) }.is_ok()
-            {
-                return;
-            }
-        }
-    }
+fn choose(voice: &ISpVoice, language: Option<Tongue>) -> bool {
+    let all = numbers(language).iter();
+    all.flat_map(|number| PLACES.map(|place| (place, number)))
+        .filter_map(|(place, number)| find(place, number))
+        .any(|token| unsafe { voice.SetVoice(&token) }.is_ok())
 }
 
 fn find(place: &str, language: &str) -> Option<ISpObjectToken> {
@@ -159,7 +173,7 @@ pub fn for_voice(text: &str) -> String {
         }
         let line = line.trim_start_matches(['#', '-', '*', '>', ' ']);
         plain.push_str(line);
-        if !line.ends_with(['.', '!', '?', ':', ',']) {
+        if !line.ends_with(['.', '!', '?', ':', ',', '।']) {
             plain.push('.');
         }
         plain.push(' ');
@@ -175,10 +189,10 @@ pub fn for_voice(text: &str) -> String {
         .collect();
     let mut out = String::new();
     for word in words {
-        if out.len() + word.len() > MOST {
+        if out.chars().count() + word.chars().count() > MOST {
             // Stop at the end of a sentence, if there was one.
-            if let Some(end) = out.rfind(['.', '!', '?']) {
-                out.truncate(end + 1);
+            if let Some(end) = out.rfind(['.', '!', '?', '।']) {
+                out.truncate(end + out[end..].chars().next().map_or(0, char::len_utf8));
             }
             break;
         }
@@ -208,5 +222,8 @@ mod tests {
         let spoken = for_voice(&long);
         assert!(spoken.len() <= 260 && spoken.ends_with("in it."));
         assert_eq!(for_voice("```\ncode\n```"), "");
+        let long = "यह एक छोटा वाक्य है। ".repeat(30);
+        let spoken = for_voice(&long);
+        assert!((200..=260).contains(&spoken.chars().count()) && spoken.ends_with("है।"));
     }
 }

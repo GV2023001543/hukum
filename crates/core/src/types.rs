@@ -144,6 +144,33 @@ impl Bounds {
         }
         i64::from(self.right - self.left) * i64::from(self.bottom - self.top)
     }
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        (self.left..self.right).contains(&x) && (self.top..self.bottom).contains(&y)
+    }
+    pub fn overlaps(&self, other: &Bounds) -> bool {
+        self.left < other.right
+            && other.left < self.right
+            && self.top < other.bottom
+            && other.top < self.bottom
+    }
+    /// With this much more on every side.
+    pub fn larger(&self, by: i32) -> Self {
+        Self {
+            left: self.left - by,
+            top: self.top - by,
+            right: self.right + by,
+            bottom: self.bottom + by,
+        }
+    }
+    /// The smallest rectangle with both in it.
+    pub fn with(&self, other: &Bounds) -> Self {
+        Self {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
     /// True if both rectangles are in nearly the same place.
     pub fn is_near(&self, other: &Bounds, tolerance: i32) -> bool {
         (self.left - other.left).abs() <= tolerance

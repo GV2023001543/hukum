@@ -10,6 +10,7 @@ use hukum_core::types::plain;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
+use crate::frame::{self, Mark};
 use crate::stage;
 
 #[derive(Clone, Serialize)]
@@ -22,6 +23,8 @@ pub struct Shown {
     window: String,
     action: String,
     pub why: String,
+    /// "Always allow everything" would also cover this.
+    may_always: bool,
 }
 
 enum Reply {
@@ -103,6 +106,7 @@ impl Prompt for AppPrompt {
                 window: plain(&request.window),
                 action: plain(&request.action),
                 why: request.reason.into(),
+                may_always: !request.always_asked,
             },
             Question::Resume(why) => Shown {
                 id: next_id(),
@@ -111,6 +115,7 @@ impl Prompt for AppPrompt {
                 window: empty(),
                 action: empty(),
                 why: plain(why),
+                may_always: false,
             },
             Question::Switch { why, next } => Shown {
                 id: next_id(),
@@ -128,6 +133,7 @@ impl Prompt for AppPrompt {
                     }
                 ),
                 why: plain(why),
+                may_always: false,
             },
         };
         self.show(shown, Reply::YesNo(tx));
@@ -143,6 +149,7 @@ impl Prompt for AppPrompt {
             window: String::new(),
             action: String::new(),
             why: plain(question),
+            may_always: false,
         };
         self.show(shown, Reply::Text(tx));
         rx
@@ -162,6 +169,9 @@ impl Prompt for AppPrompt {
                 ),
             ),
             Status::Step(what) => ("step", plain(what)),
+            Status::Meant(english) => ("step", format!("\u{201c}{}\u{201d}", plain(english))),
+            Status::Looking(place) => return frame::look_at(&self.app, *place),
+            Status::Pointing(place) => return frame::show(&self.app, Mark::Point, *place),
         };
         stage::tell(
             &self.app,

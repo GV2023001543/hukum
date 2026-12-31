@@ -14,6 +14,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, Interface, PWSTR, w};
 
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
 use crate::commands::{Folder, SettingsPage, check_url};
 use crate::router::{self, Match};
 use crate::safety;
@@ -257,6 +260,23 @@ fn on_shell_thread<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T
             .join()
             .unwrap_or_else(|_| Err(Error::failed("Windows could not do that. Try again.")))
     })
+}
+
+/// New programs appear in the list after this time at the latest.
+const FRESH: Duration = Duration::from_secs(60);
+
+/// The Start menu, read again only after some time.
+pub fn known() -> Result<Arc<Vec<App>>> {
+    static KNOWN: Mutex<Option<(Instant, Arc<Vec<App>>)>> = Mutex::new(None);
+    let known = || KNOWN.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((time, list)) = &*known()
+        && time.elapsed() < FRESH
+    {
+        return Ok(Arc::clone(list));
+    }
+    let list = Arc::new(list()?);
+    *known() = Some((Instant::now(), Arc::clone(&list)));
+    Ok(list)
 }
 
 pub fn list() -> Result<Vec<App>> {

@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::commands::{self, Command, Folder};
+use crate::intent;
 use crate::router;
 
 /// One step of the plan. Nothing here was checked yet.
@@ -285,8 +286,29 @@ pub fn tidy(goal: &str, plan: Vec<Planned>, app_exists: &dyn Fn(&str) -> bool) -
         let mut quotes = goal.split(['"', '\u{201c}', '\u{201d}']).skip(1).step_by(2);
         quotes.any(|quote| quote.trim() == text)
     };
+    let mut plan = plan;
+    // "Press the login button and then save" is for the window in front. The
+    // model likes to open a browser first.
+    let clicks = |goal: &str| {
+        let first = goal.split_whitespace().next().unwrap_or_default();
+        ["click", "press", "tap", "hit", "push"].contains(&first.to_lowercase().as_str())
+    };
+    if clicks(goal)
+        && matches!(plan.first(), Some(Planned::Open(name)) if !router::mentions(goal, name))
+        && let Some(first) = plan.iter().position(|s| matches!(s, Planned::Click(_)))
+    {
+        plan.drain(..first);
+    }
     let mut out: Vec<Planned> = Vec::new();
-    for step in plan {
+    let mut plan = plan.into_iter().peekable();
+    while let Some(step) = plan.next() {
+        // Only before a click: that name has to be in the window. Typing
+        // could go to the wrong app.
+        if let (Planned::Open(name), Some(Planned::Click(_))) = (&step, plan.peek())
+            && is_invented(goal, name, app_exists)
+        {
+            continue;
+        }
         let last = out.last().cloned();
         match (last, step) {
             // Settings, then "Display": there is a direct way.
@@ -354,6 +376,22 @@ pub fn tidy(goal: &str, plan: Vec<Planned>, app_exists: &dyn Fn(&str) -> bool) -
         out.push(Planned::Look(goal.to_string()));
     }
     out
+}
+
+/// "Skip to the next song" is for the window in front. The model likes to open
+/// a "music player" first, but there is none.
+fn is_invented(goal: &str, name: &str, app_exists: &dyn Fn(&str) -> bool) -> bool {
+    let goes = commands::parse(&format!("open {}", name.to_lowercase()));
+    let named = || {
+        name.split_whitespace()
+            .any(|word| router::mentions(goal, word))
+    };
+    matches!(goes, Ok(Command::OpenApp(_)))
+        && !["settings", "windows settings"].contains(&name.to_lowercase().as_str())
+        && !is_folder(name)
+        && !app_exists(name)
+        && intent::site(name).is_none()
+        && !named()
 }
 
 /// "Save it as a.txt on the desktop": the whole path goes into the file name
@@ -492,6 +530,28 @@ mod tests {
 
     fn exists(name: &str) -> bool {
         ["notepad", "calculator", "chrome"].contains(&name.to_lowercase().as_str())
+    }
+
+    #[test]
+    fn an_app_that_nobody_named_is_not_opened_before_a_click() {
+        let open = |name: &str| Planned::Open(name.into());
+        let next = || Planned::Click("Next song".into());
+        let goal = "skip to the next song";
+        let plan = vec![open("music player"), next()];
+        assert_eq!(tidy(goal, plan, &exists), [next()]);
+        // It exists, or the user named it.
+        let plan = vec![open("Chrome"), next()];
+        assert_eq!(tidy(goal, plan.clone(), &exists), plan);
+        let plan = vec![open("Winamp"), next()];
+        assert_eq!(tidy("next song in winamp", plan.clone(), &exists), plan);
+        let plan = vec![open("browser"), Planned::Press("ctrl+t".into()), next()];
+        assert_eq!(tidy("press the next song button", plan, &exists), [next()]);
+        let plan = vec![open("chrome"), next()];
+        let goal = "press the next song button in chrome";
+        assert_eq!(tidy(goal, plan.clone(), &exists), plan);
+        // The text must not go into another app.
+        let plan = vec![open("Mail"), Planned::Type("Hi".into())];
+        assert_eq!(tidy("send a hello", plan.clone(), &exists), plan);
     }
 
     #[test]

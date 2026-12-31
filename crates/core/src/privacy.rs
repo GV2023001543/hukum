@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
 use crate::brain::services::{Id, Services, origin};
+use crate::tongue::{self, Tongue};
 use crate::types::{Error, Result};
 
 pub struct Gate {
@@ -70,6 +71,16 @@ pub struct Choices {
     /// Do everything without a question. Only the user turns this on.
     #[serde(default)]
     pub never_ask: bool,
+    /// Take pictures of the screen when a task or a question needs them.
+    #[serde(default = "yes")]
+    pub look: bool,
+    /// The AI service works first, and the AI on this PC only without it.
+    #[serde(default)]
+    pub cloud_first: bool,
+    /// What the user speaks besides English. `None` until they choose: then
+    /// Windows knows it.
+    #[serde(default)]
+    pub languages: Option<Vec<Tongue>>,
 }
 
 fn yes() -> bool {
@@ -92,11 +103,19 @@ impl Default for Choices {
             setup_seen: false,
             get_models: true,
             never_ask: false,
+            look: true,
+            cloud_first: false,
+            languages: None,
         }
     }
 }
 
 impl Choices {
+    /// What the user speaks besides English.
+    pub fn tongues(&self) -> Vec<Tongue> {
+        self.languages.clone().unwrap_or_else(tongue::of_this_pc)
+    }
+
     /// `%LOCALAPPDATA%\Hukum\settings.json`
     pub fn default_path() -> Option<PathBuf> {
         let base = std::env::var_os("LOCALAPPDATA")?;

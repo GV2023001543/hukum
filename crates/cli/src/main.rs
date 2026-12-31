@@ -152,11 +152,13 @@ fn run(text: &str, wait: Wait) -> Result<ExitCode> {
     let mut local = Local::new(engine())?;
     let mut others = Chain::new(&choices, &Arc::new(choices.gate()))?;
     let mut agent = Agent::with_prompt(Box::new(TerminalPrompt))?;
+    agent.may_look = Arc::new(choices.look.into());
     let _task = stop::begin_task()?;
     countdown(wait.delay)?;
     let brains = Brains {
         local: Some(&mut local),
         cloud: others.as_mut().map(|chain| chain as &mut dyn Brain),
+        cloud_first: choices.cloud_first,
     };
     let result = agent.handle(text, None, brains);
     save_history(&agent);
@@ -169,9 +171,9 @@ fn run(text: &str, wait: Wait) -> Result<ExitCode> {
 }
 
 fn engine() -> Arc<Engine> {
-    let model = hukum_core::models::local_ai();
     let warm_up = Box::new(local::warm_up);
-    Arc::new(Engine::start(Engine::folder(), model, warm_up))
+    let pick = hukum_core::models::usable;
+    Arc::new(Engine::start(Engine::folder(), pick, warm_up))
 }
 
 /// The task itself is over, so a problem here only gets a note.

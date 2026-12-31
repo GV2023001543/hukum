@@ -4,15 +4,20 @@
 
 use std::time::{Duration, Instant};
 
+use std::collections::HashSet;
+use std::sync::atomic::Ordering::SeqCst;
+
+use super::see::{Spot, changed};
 use super::{Agent, RESUME_LIMIT};
 use crate::apps;
 use crate::brain::plan::{self, Planned};
 use crate::brain::{self, Brain, Step, Talk, View};
-use crate::capture::{self, Shot};
+use crate::capture::Shot;
 use crate::commands::Command;
 use crate::history::{Level, Summary};
 use crate::input;
 use crate::log;
+use crate::ocr::{self, Line};
 use crate::prompt::{Question, Request, Status};
 use crate::router;
 use crate::safety::{self, Verdict};
@@ -29,7 +34,7 @@ const HISTORY: usize = 5;
 const LOCAL_ACTIONS: u32 = 10;
 /// Actions in a row that did not work.
 const MAX_FAILURES: u32 = 3;
-/// With fewer controls than this, a picture is sent too.
+/// With fewer controls than this, the window is read in a picture too.
 const FEW_CONTROLS: usize = 5;
 const MAX_KEYBOARD_TEXT: usize = 500;
 
@@ -37,14 +42,16 @@ const TAKEN_OVER: &str = "you used the mouse or keyboard. The last action may al
 pub(super) const NO_CLOUD: &str = "This needs another AI service, and none is ready. Choose one in \
     Settings and turn off Private Mode, or use one simple command, such as: open notepad.";
 
-/// The models Hukum may ask, if they are set up. The local one always comes
-/// first. The service that the user chose helps if that did not work, or if
-/// the user asks for it. It is called `cloud`, but it can also be a program on
-/// this PC.
+/// The models Hukum may ask, if they are set up. The local one comes first.
+/// The service that the user chose helps if that did not work, or if the user
+/// asks for it. It is called `cloud`, but it can also be a program on this PC.
 #[derive(Default)]
 pub struct Brains<'a> {
     pub local: Option<&'a mut dyn Brain>,
     pub cloud: Option<&'a mut dyn Brain>,
+    /// The user wants it the other way round: the service does the work, and
+    /// the local one goes on if the service does not answer.
+    pub cloud_first: bool,
 }
 
 impl Brains<'_> {
@@ -71,6 +78,8 @@ struct Goal {
     correction: Option<String>,
     /// "done" was already questioned once.
     doubted: bool,
+    /// It was already told that the last action worked.
+    warned: bool,
     /// Actions that were sent.
     done: u32,
     /// The model said it is done.
@@ -79,6 +88,13 @@ struct Goal {
     unseen: bool,
     /// Only one action is wanted.
     single: bool,
+    /// The controls were not enough, so the next step gets a picture.
+    look: bool,
+    /// What the user wants to click, if nothing here has that name.
+    unknown: Option<String>,
+    /// The last picture with the words in it, so that only what is different
+    /// has to be read again.
+    seen: Option<(Shot, Vec<Line>)>,
 }
 
 impl Goal {
@@ -88,6 +104,15 @@ impl Goal {
             self.history.remove(0);
         }
     }
+
+    /// Another model goes on. It knows what was done, but the mistakes were
+    /// not its own.
+    fn hand_over(&mut self) {
+        self.correction = None;
+        self.failures = 0;
+        self.doubted = false;
+        self.warned = false;
+    }
 }
 
 /// What the model was shown.
@@ -96,6 +121,18 @@ struct Look {
     snapshot: Option<Snapshot>,
     offered: Vec<ControlId>,
     view: View,
+    /// The picture, also if the model only got the words in it.
+    shot: Option<Shot>,
+    /// Everything that was read in it.
+    lines: Vec<Line>,
+    /// Which of them the model got, in the order of `view.words`.
+    words: Vec<usize>,
+}
+
+impl Look {
+    fn line(&self, word: usize) -> Option<&Line> {
+        self.lines.get(*self.words.get(word)?)
+    }
 }
 
 impl Agent {
@@ -108,8 +145,8 @@ impl Agent {
         brain: &mut dyn Brain,
     ) -> Result<Outcome> {
         let brains = Brains {
-            local: None,
             cloud: Some(brain),
+            ..Brains::default()
         };
         self.with_brains(text, target, brains, false)
     }
@@ -158,24 +195,46 @@ impl Agent {
             failures: 0,
             correction: None,
             doubted: false,
+            warned: false,
             done: 0,
             finished: false,
             unseen: false,
             single: one_step,
+            look: false,
+            unknown: self.unknown.take(),
+            seen: None,
         };
+        goal.look = goal.unknown.is_some();
         self.orders = Some(goal.text.clone());
         self.summary = Summary::default();
         let result = self.task(|agent| {
+            if brains.cloud_first
+                && let Some(brain) = cloud.as_deref_mut()
+            {
+                agent.summary.level = Level::Cloud;
+                let result = agent.work_on(&mut goal, brain, None);
+                let no_answer = agent.unanswered && matches!(result, Err(Error::Failed(_)));
+                if !no_answer || local.is_none() {
+                    return result;
+                }
+                log::network("no answer, local AI goes on");
+                cloud = None;
+                goal.hand_over();
+            }
             if let Some(brain) = local.as_deref_mut() {
                 agent.summary.level = Level::Local;
                 let most = cloud.as_ref().map(|_| LOCAL_ACTIONS);
-                let result = if one_step {
+                let result = if goal.done > 0 {
+                    // A plan would begin from the start.
+                    agent.work_on(&mut goal, brain, most)
+                } else if one_step {
                     agent.work_once(&mut goal, brain)
                 } else {
                     match agent.by_plan(&mut goal, brain) {
                         Ok(Some(outcome)) => Ok(outcome),
                         // Something was different from the plan. Now the
                         // model looks at the screen for each step.
+                        Ok(None) if goal.single => agent.work_once(&mut goal, brain),
                         Ok(None) => agent.work_on(&mut goal, brain, most),
                         Err(error) => Err(error),
                     }
@@ -195,9 +254,7 @@ impl Agent {
                     return result;
                 }
                 log::network("local AI gave up, cloud AI goes on");
-                goal.correction = None;
-                goal.failures = 0;
-                goal.doubted = false;
+                goal.hand_over();
                 goal.single = false;
                 agent.summary.level = Level::Cloud;
                 return agent.work_on(&mut goal, brain, None);
@@ -250,7 +307,7 @@ impl Agent {
     /// The model plans everything at once, and Rust does it. `None`: it did
     /// not go as planned. The goal remembers what was done.
     fn by_plan(&mut self, goal: &mut Goal, brain: &mut dyn Brain) -> Result<Option<Outcome>> {
-        let list = apps::list()?;
+        let list = apps::known()?;
         // "Open Notepad", then "write a poem": the poem belongs there.
         let front = goal.home.as_ref().map(|home| home.info.id);
         let place = self
@@ -269,6 +326,12 @@ impl Agent {
         let mut steps = plan::tidy(&goal.text, planned, &|name| {
             apps::choose(name, &list).is_ok()
         });
+        if steps.is_empty() {
+            return Ok(None);
+        }
+        // If nothing has exactly that name, still only one click is wanted.
+        goal.single =
+            matches!(steps[..], [Planned::Click(_)]) && !router::wants_repeats(&goal.text);
         let path = |folder| {
             Some(
                 apps::folder_path(folder)
@@ -301,8 +364,8 @@ impl Agent {
             sure &= goal.last.as_ref().is_none_or(|(_, confirmed)| *confirmed);
             opened = matches!(planned, Planned::Open(_));
         }
-        let look = self.look(goal)?;
-        let outcome = self.finish(goal, &look, "")?;
+        let mut look = self.look(goal)?;
+        let outcome = self.finish(goal, &mut look, "")?;
         goal.finished = outcome.is_some();
         Ok(outcome.map(|outcome| match outcome {
             Outcome::Unconfirmed(_) if sure && !goal.unseen => {
@@ -326,7 +389,7 @@ impl Agent {
         if just_opened && let Some(home) = &goal.home {
             self.make_room(Some(home.info.id))?;
         }
-        let look = self.look(goal)?;
+        let mut look = self.look(goal)?;
         let step = match planned {
             Planned::Open(what) => json!({"action": "open", "text": what}),
             Planned::Type(text) => json!({"action": "type", "text": text}),
@@ -349,8 +412,20 @@ impl Agent {
                     router::Match::One(at) => {
                         json!({"action": "click", "control_id": look.view.controls[at].id})
                     }
-                    _ => {
-                        goal.note(format!("click \"{name}\": there is no such control here"));
+                    router::Match::None => {
+                        if look.shot.is_none() {
+                            self.add_picture(goal, &mut look)?;
+                        }
+                        let words: Vec<&str> = look.view.words.iter().map(String::as_str).collect();
+                        let router::Match::One(at) = router::match_name(name, &words) else {
+                            goal.look = true;
+                            goal.note(format!("click \"{name}\": I cannot read that here"));
+                            return Ok(false);
+                        };
+                        json!({"action": "click", "control_id": brain::word_id(at)})
+                    }
+                    router::Match::Many(_) => {
+                        goal.note(format!("click \"{name}\": there are several here"));
                         return Ok(false);
                     }
                 }
@@ -431,7 +506,19 @@ impl Agent {
         stop::check()?;
         self.budget.check_time(Instant::now())?;
         self.plan_again()?;
-        let look = self.look(goal)?;
+        let mut look = self.look(goal)?;
+        if self.may_look.load(SeqCst) && look.target.is_some() && !goal.look && brain.sees() {
+            // Words are read much quicker than a picture. If they are not
+            // enough, the model says so.
+            if !look.view.words.is_empty() {
+                look.view.shot = None;
+            }
+            look.view.may_look = look.view.shot.is_none();
+        }
+        if let Some(said) = self.said.as_ref().filter(|_| brain.who().cloud) {
+            // So that it can write in the language of the user.
+            look.view.goal = format!("{said} (in English: {})", goal.text);
+        }
         let reply = self.consult(brain, &mut |brain, tell| brain.next(&look.view, tell))?;
         if std::mem::take(&mut self.switched) {
             // A question to the user may have been in front.
@@ -465,12 +552,36 @@ impl Agent {
             other => other,
         };
         match step {
-            Step::Done(text) => return self.finish(goal, &look, &text),
+            Step::Done(text) => return self.finish(goal, &mut look, &text),
+            Step::Look => {
+                goal.look = true;
+                return Ok(None);
+            }
             Step::AskUser(question) => {
                 self.ask_user(goal, &question)?;
                 return Ok(None);
             }
             _ => {}
+        }
+        // Small models do not notice that they are finished.
+        let what = describe(&step, &look);
+        let clicks = matches!(
+            step,
+            Step::Click(_) | Step::ClickWord(_) | Step::ClickAt(..)
+        );
+        if clicks && goal.last == Some((what.clone(), true)) && !router::wants_repeats(&goal.text) {
+            if goal.warned {
+                return self.finish(goal, &mut look, "").map(|end| {
+                    let last = goal.history.last().cloned().unwrap_or_default();
+                    end.or(Some(Outcome::Unconfirmed(last)))
+                });
+            }
+            goal.warned = true;
+            goal.note(format!(
+                "{what}: not done again, because it worked the first time. Use done if the goal \
+                 is complete, or choose something else."
+            ));
+            return Ok(None);
         }
         self.carry_out(goal, &look, step)?;
         Ok(None)
@@ -478,7 +589,7 @@ impl Agent {
 
     /// Do one checked step, and remember what happened.
     fn carry_out(&mut self, goal: &mut Goal, look: &Look, step: Step) -> Result<()> {
-        let what = describe(&step, look.snapshot.as_ref());
+        let what = describe(&step, look);
         let may_repeat = matches!(step, Step::Wait | Step::Scroll { .. } | Step::Open(_));
         if !may_repeat && goal.last == Some((what.clone(), false)) {
             goal.note(format!(
@@ -516,6 +627,8 @@ impl Agent {
                 goal.note(format!("{what}: {text}"));
                 goal.last = Some((what, confirmed));
                 goal.done += 1;
+                goal.look = false;
+                goal.warned = false;
                 Ok(())
             }
             Err(error) => {
@@ -603,9 +716,13 @@ impl Agent {
                 history: goal.history.clone(),
                 correction: goal.correction.clone(),
                 single: goal.single,
+                unknown: goal.unknown.clone(),
                 ..View::default()
             },
             target,
+            shot: None,
+            lines: Vec::new(),
+            words: Vec::new(),
         };
         let Some(target) = &look.target else {
             return Ok(look);
@@ -626,16 +743,52 @@ impl Agent {
         look.view.app = target.exe.clone();
         look.view.title = plain(&target.title);
         look.view.keyboard = self.keyboard(target.id)?;
-        if useful_in_content(&snapshot) < FEW_CONTROLS {
-            look.view.shot = match capture::window(target.id) {
-                Ok(shot) => Some(shot),
-                Err(error @ (Error::Stopped | Error::TakenOver)) => return Err(error),
-                // Without a picture the model can still use the controls.
-                Err(_) => None,
-            };
-        }
+        let few = useful_in_content(&snapshot) < FEW_CONTROLS;
         look.snapshot = Some(snapshot);
+        if few || goal.look {
+            self.add_picture(goal, &mut look)?;
+        }
         Ok(look)
+    }
+
+    /// For what UI Automation does not know: a picture of the window, and the
+    /// words in it.
+    fn add_picture(&mut self, goal: &mut Goal, look: &mut Look) -> Result<()> {
+        let Some(target) = &look.target else {
+            return Ok(());
+        };
+        let Some(shot) = self.take_picture(target.id)? else {
+            return Ok(());
+        };
+        let last = goal.seen.take();
+        let last = last.and_then(|(old, lines)| Some((old.change(&shot)?, old, lines)));
+        let (shot, lines) = match last {
+            // The model already read this picture, so it answers quicker.
+            Some((change, old, lines)) if change.is_nothing() => (old, lines),
+            Some((change, _, lines)) => {
+                let lines = ocr::again(&lines, &change, &shot);
+                (shot, lines)
+            }
+            None => {
+                let lines = ocr::read(&shot);
+                (shot, lines)
+            }
+        };
+        let names = look.view.controls.iter();
+        let names: HashSet<String> = names.map(|c| router::normalize(&c.name)).collect();
+        let new: Vec<usize> = (0..lines.len())
+            .filter(|&at| !names.contains(&router::normalize(&lines[at].text)))
+            .collect();
+        let texts: Vec<String> = new.iter().map(|&at| lines[at].text.clone()).collect();
+        let words = brain::choose_words(&texts, &goal.text);
+        look.words = words.into_iter().map(|at| new[at]).collect();
+        let text = |&at: &usize| lines[at].text.clone();
+        look.view.words = look.words.iter().map(text).collect();
+        look.view.shot = Some(shot.clone());
+        look.shot = Some(shot.clone());
+        look.lines = lines.clone();
+        goal.seen = Some((shot, lines));
+        Ok(())
     }
 
     fn keyboard(&mut self, id: WindowId) -> Result<Option<String>> {
@@ -688,9 +841,15 @@ impl Agent {
         };
         match step {
             Step::Click(id) => self.click_seen(target, control(id)?),
+            Step::ClickWord(word) => {
+                let shot = look.shot.as_ref().ok_or_else(changed)?;
+                let line = look.line(*word).ok_or_else(changed)?;
+                self.click_point(target, shot, &look.lines, Spot::On(line))
+            }
             Step::ClickAt(x, y) => {
-                let shot = look.view.shot.as_ref().ok_or_else(changed)?;
-                self.click_place(target, shot, *x, *y)
+                let shot = look.shot.as_ref().ok_or_else(changed)?;
+                let (x, y) = shot.to_screen(*x, *y);
+                self.click_point(target, shot, &look.lines, Spot::At(x, y))
             }
             Step::Type { text, into } => {
                 if let Some(id) = into {
@@ -733,54 +892,6 @@ impl Agent {
         }))
     }
 
-    /// Click a place in the picture. Whatever UI Automation knows about that
-    /// place decides the risk. If it knows nothing, the user is asked.
-    fn click_place(&mut self, target: &WindowInfo, shot: &Shot, x: u16, y: u16) -> Result<Outcome> {
-        let (left, top) = shot.to_screen(x, y);
-        let same_place = |id| window::visible_bounds(id).is_near(&shot.region, 0);
-        let before = self.screen.read(target.id)?;
-        if !same_place(target.id) {
-            return Err(changed());
-        }
-        let under = at_place(&before, left, top);
-        let verdict = safety::check_place(target, &under)?;
-        let name = under.iter().rev().find(|c| !c.name.trim().is_empty());
-        let subject = name.map(|c| c.name.clone()).unwrap_or_default();
-        let action = match name {
-            Some(c) => format!("click at {x}, {y} on \"{}\"", c.name.trim()),
-            None => format!("click at {x}, {y} (0 to 1000) in the window"),
-        };
-        let ordered = self.was_ordered(&subject);
-        let (cleared, asked) = self.permission(target, verdict, action, ordered)?;
-        let before = if asked {
-            let fresh = self.screen.read(target.id)?;
-            let names = |list: &[&Control]| -> Vec<(String, crate::types::Bounds)> {
-                list.iter().map(|c| (c.name.clone(), c.bounds)).collect()
-            };
-            if names(&at_place(&fresh, left, top)) != names(&under) {
-                return Err(super::expired());
-            }
-            fresh
-        } else {
-            before.clone()
-        };
-        self.confirm_target(target)?;
-        let way = window::way_to(target.id, left, top).filter(|_| same_place(target.id));
-        let Some(_way) = way else {
-            return Err(changed());
-        };
-        self.begin_action(cleared)?;
-        input::click_at(left, top)?;
-        self.mark_sent()?;
-        let changed =
-            self.wait_for_change(&before, |after| verify::screen_changed(&before, after))?;
-        Ok(if changed {
-            Outcome::Done("It was clicked and the window responded.".into())
-        } else {
-            Outcome::Unconfirmed("It was clicked, but I saw no change.".into())
-        })
-    }
-
     fn open_for(&mut self, goal: &mut Goal, command: &Command) -> Result<Outcome> {
         match command {
             Command::OpenUrl(url)
@@ -793,12 +904,13 @@ impl Agent {
                     window: "a web page".into(),
                     action: format!("open {}", plain(url)),
                     reason: Verdict::UNASKED_SITE.reason,
+                    always_asked: false,
                 };
                 let _ = self.approve(Verdict::UNASKED_SITE, request, || true)?;
             }
             Command::OpenApp(name) => {
                 // The model can choose again. No need to bother the user.
-                if let Err(Error::Paused(why)) = apps::choose(name, &apps::list()?) {
+                if let Err(Error::Paused(why)) = apps::choose(name, &apps::known()?) {
                     return Err(Error::Failed(why));
                 }
             }
@@ -837,7 +949,7 @@ impl Agent {
     }
 
     /// "done" is only a claim (PRD section 12).
-    fn finish(&mut self, goal: &mut Goal, look: &Look, text: &str) -> Result<Option<Outcome>> {
+    fn finish(&mut self, goal: &mut Goal, look: &mut Look, text: &str) -> Result<Option<Outcome>> {
         let says = if text.is_empty() {
             String::new()
         } else {
@@ -854,8 +966,19 @@ impl Agent {
         if let (Some(target), true) = (&look.target, look.view.keyboard.is_some()) {
             screen.extend(self.screen.focused_text(target.id)?);
         }
+        let read = |look: &Look| -> Vec<String> {
+            look.lines.iter().map(|line| line.text.clone()).collect()
+        };
+        screen.extend(read(look));
+        let mut seen = verify::goal_seen(&goal.text, &screen);
+        if matches!(seen, Seen::Missing(_)) && look.shot.is_none() {
+            // It may be where only a picture shows it.
+            self.add_picture(goal, look)?;
+            screen.extend(read(look));
+            seen = verify::goal_seen(&goal.text, &screen);
+        }
         let last_worked = goal.last.as_ref().is_none_or(|(_, confirmed)| *confirmed);
-        Ok(match verify::goal_seen(&goal.text, &screen) {
+        Ok(match seen {
             Seen::All if last_worked => Some(Outcome::Done(format!(
                 "Finished, and I can see the result.{says}"
             ))),
@@ -878,10 +1001,6 @@ impl Agent {
             ))),
         })
     }
-}
-
-fn changed() -> Error {
-    Error::failed("the screen changed, so nothing was done. Look again.")
 }
 
 /// A window the task may start in. Not a terminal, the desktop or Hukum.
@@ -916,21 +1035,6 @@ fn useful_in_content(snapshot: &Snapshot) -> usize {
         .count()
 }
 
-/// Visible controls at this pixel, outermost first.
-fn at_place(snapshot: &Snapshot, x: i32, y: i32) -> Vec<&Control> {
-    let mut found: Vec<&Control> = snapshot
-        .controls
-        .iter()
-        .filter(|c| {
-            let b = &c.bounds;
-            c.visible && (b.left..b.right).contains(&x) && (b.top..b.bottom).contains(&y)
-        })
-        .collect();
-    found.sort_by_key(|c| std::cmp::Reverse(c.bounds.area()));
-    found
-}
-
-/// For the saved history: a fixed word, never what it was about.
 /// Seen with the cloud AI: it wrote a file name into a tab of Notepad.
 fn check_place(step: Step, snapshot: Option<&Snapshot>) -> Result<Step> {
     const NO_TEXT: [&str; 8] = [
@@ -956,9 +1060,11 @@ fn check_place(step: Step, snapshot: Option<&Snapshot>) -> Result<Step> {
     Ok(step)
 }
 
+/// For the saved history: a fixed word, never what it was about.
 fn kind(step: &Step) -> &'static str {
     match step {
-        Step::Click(_) | Step::ClickAt(..) => "click",
+        Step::Click(_) | Step::ClickWord(_) | Step::ClickAt(..) => "click",
+        Step::Look => "look",
         Step::Type { .. } => "type",
         Step::Press(_) => "press",
         Step::Scroll { .. } => "scroll",
@@ -970,8 +1076,9 @@ fn kind(step: &Step) -> &'static str {
 }
 
 /// For the user, the model and noticing repeats.
-fn describe(step: &Step, snapshot: Option<&Snapshot>) -> String {
+fn describe(step: &Step, look: &Look) -> String {
     let name = |id: &ControlId| {
+        let snapshot = look.snapshot.as_ref();
         snapshot
             .and_then(|s| s.controls.get(id.index))
             .map(|c| format!("\"{}\"", plain(c.name.trim())))
@@ -979,7 +1086,12 @@ fn describe(step: &Step, snapshot: Option<&Snapshot>) -> String {
     };
     match step {
         Step::Click(id) => format!("click {}", name(id)),
-        Step::ClickAt(x, y) => format!("click at {x}, {y}"),
+        Step::ClickWord(word) => {
+            let text = look.line(*word).map(|line| plain(&line.text));
+            format!("click \"{}\"", text.unwrap_or_default())
+        }
+        Step::ClickAt(x, y) => format!("click at {x}, {y} in the picture"),
+        Step::Look => "look".into(),
         Step::Type { text, .. } => format!("type \"{}\"", plain(text)),
         Step::Press(keys) => format!("press {}", keys.label),
         Step::Scroll { direction, .. } => format!("scroll {direction:?}").to_lowercase(),

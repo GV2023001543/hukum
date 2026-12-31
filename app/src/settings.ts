@@ -3,13 +3,15 @@ import { showModels, type Local } from "./models.js";
 import { showServices } from "./services.js";
 
 interface Settings {
-  hotkey: string; private: boolean; never_ask: boolean; wake: boolean; speak: boolean; mic_problem: string; note: string;
+  hotkey: string; private: boolean; never_ask: boolean; look: boolean; wake: boolean; speak: boolean; languages: string[]; mic_problem: string; note: string;
 }
 interface Row { id: number; time: number; level: string; actions: string; count: number; result: string }
 
 const privateBox = find<HTMLInputElement>("private");
 const neverAsk = find<HTMLInputElement>("never-ask");
+const look = find<HTMLInputElement>("look");
 const hotkey = find<HTMLInputElement>("hotkey");
+const languages = ["hindi", "telugu"].map((name) => find<HTMLInputElement>(name));
 
 /** Run a command and say how it went, next to its button. */
 async function attempt(place: string, waiting: string, done: string, job: () => Promise<unknown>): Promise<boolean> {
@@ -38,8 +40,10 @@ async function refresh(): Promise<void> {
 function showNow(now: Settings): void {
   privateBox.checked = now.private;
   neverAsk.checked = now.never_ask;
+  look.checked = now.look;
   find<HTMLInputElement>("wake").checked = now.wake;
   find<HTMLInputElement>("speak").checked = now.speak;
+  for (const box of languages) box.checked = now.languages.includes(box.id);
   find("mic-line").hidden = !now.mic_problem;
   find("mic-why").textContent = now.mic_problem;
   if (now.note === "consent") void askConsent();
@@ -99,9 +103,18 @@ listen("changed", () => {
 // ----- Permissions -----
 neverAsk.addEventListener("change", () => {
   const on = neverAsk.checked;
-  const done = on ? "Hukum does not ask any more." : "Hukum asks before risky steps.";
+  const done = on ? "Hukum only asks before it sends or deletes something." : "Hukum asks before risky steps.";
   void attempt("never-ask-result", "", done, () => invoke("set_never_ask", { on })).then((ok) => {
     if (!ok) neverAsk.checked = !on;
+  });
+});
+
+// ----- Screen -----
+look.addEventListener("change", () => {
+  const on = look.checked;
+  const done = on ? "Hukum looks when it has to." : "Hukum takes no pictures. In some apps it cannot help then.";
+  void attempt("look-result", "", done, () => invoke("set_look", { on })).then((ok) => {
+    if (!ok) look.checked = !on;
   });
 });
 
@@ -115,6 +128,14 @@ for (const name of ["wake", "speak"] as const) {
     });
   });
 }
+for (const box of languages) {
+  box.addEventListener("change", () => {
+    const on = languages.filter((other) => other.checked).map((other) => other.id);
+    void attempt("voice-result", "", "", () => invoke("set_languages", { languages: on })).then((ok) => {
+      if (!ok) box.checked = !box.checked;
+    });
+  });
+}
 find("mic-fix").addEventListener("click", () => void invoke("open_mic_settings"));
 showModels("models", true, () => undefined);
 async function showLocal(): Promise<void> {
@@ -123,7 +144,7 @@ async function showLocal(): Promise<void> {
   const place = local.on_graphics_card ? "the graphics card" : "the processor";
   const crashes = local.restarts > 0 ? ` It was started again ${local.restarts} times after a crash.` : "";
   find("local-result").textContent = local.ready
-    ? `${local.text} It runs on ${place} and uses ${local.memory} MB of memory.${crashes}`
+    ? `${local.text} ${local.title} runs on ${place} and uses ${local.memory} MB of memory. ${local.sees ? "It can see the screen." : "It cannot see the screen yet."}${crashes}`
     : local.text;
   find("local-again").hidden = !local.problem;
 }

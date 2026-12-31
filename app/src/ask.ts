@@ -1,6 +1,6 @@
 import { find, float, invoke, listen } from "./common.js";
 
-interface Question { id: number; kind: "approve" | "resume" | "switch" | "text"; app: string; window: string; action: string; why: string }
+interface Question { id: number; kind: "approve" | "resume" | "switch" | "text"; app: string; window: string; action: string; why: string; may_always: boolean }
 
 const yes = find<HTMLButtonElement>("yes");
 const always = find<HTMLButtonElement>("always");
@@ -30,7 +30,7 @@ async function show(): Promise<void> {
   no.textContent = kind === "approve" || kind === "switch" ? "No" : "Stop";
   ends = Date.now() + 60_000;
   // A click meant for another window must not land on Allow.
-  always.hidden = kind !== "approve";
+  always.hidden = !now.may_always;
   yes.disabled = always.disabled = true;
   setTimeout(() => (yes.disabled = always.disabled = false), 700);
   (kind === "text" ? text : no).focus();

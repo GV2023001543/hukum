@@ -38,6 +38,10 @@ const GRACE: Duration = Duration::from_millis(150);
 const ACT_LIMIT: Duration = Duration::from_secs(3);
 const MAX_CONTROLS: usize = 5000;
 const MAX_TEXT: i32 = 200_000;
+/// Enough of a page to answer a question about it.
+const PAGE_TEXT: i32 = 20_000;
+/// With less than this, most of the page is something else than text.
+const SHORT_PAGE: usize = 200;
 /// How many characters `text_before_caret` looks at.
 pub const BEFORE_CARET: i32 = 64;
 
@@ -163,6 +167,17 @@ impl Screen {
             })?
             .flatten();
         Ok(address.and_then(|address| url::Url::parse(&address).ok()))
+    }
+
+    /// All text of the page or document in this window, also what is further
+    /// down. `None`: the window has none, or does not tell.
+    pub fn page_text(&mut self, target: WindowId) -> Result<Option<String>> {
+        let text = self
+            .run(READ_LIMIT, move |worker| {
+                worker.page_text(target).ok().flatten()
+            })?
+            .flatten();
+        Ok(text.filter(|text| text.trim().chars().count() >= SHORT_PAGE))
     }
 
     pub fn click(&mut self, control: &Control, window: &WindowInfo) -> Result<Clicked> {
@@ -510,6 +525,19 @@ impl Worker {
     }
 
     fn page_address(&self, target: WindowId) -> UiaResult<Option<String>> {
+        let page = self.front_page(target)?;
+        Ok(page.and_then(|page| page.get_pattern::<UIValuePattern>().ok()?.get_value().ok()))
+    }
+
+    fn page_text(&self, target: WindowId) -> UiaResult<Option<String>> {
+        let Some(page) = self.front_page(target)? else {
+            return Ok(None);
+        };
+        let range = page.get_pattern::<UITextPattern>()?.get_document_range()?;
+        Ok(Some(range.get_text(PAGE_TEXT)?))
+    }
+
+    fn front_page(&self, target: WindowId) -> UiaResult<Option<UIElement>> {
         let is_page = self.automation.create_property_condition(
             UIProperty::ControlType,
             (uiautomation::types::ControlType::Document as i32).into(),
@@ -520,10 +548,9 @@ impl Worker {
             .element_from_handle(HWND(target as *mut _).into())?;
         let pages = root.find_all_build_cache(TreeScope::Descendants, &is_page, &self.cache()?)?;
         // A page can contain others, such as advertisements. It comes first.
-        let front = pages
-            .iter()
-            .find(|page| !page.is_cached_offscreen().unwrap_or(true));
-        Ok(front.and_then(|page| page.get_pattern::<UIValuePattern>().ok()?.get_value().ok()))
+        Ok(pages
+            .into_iter()
+            .find(|page| !page.is_cached_offscreen().unwrap_or(true)))
     }
 
     /// Get the live element, and confirm it is still what the user saw.

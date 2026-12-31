@@ -75,6 +75,7 @@ pub fn start(
     engine: Arc<Engine>,
     waiting: Arc<Waiting>,
     never_ask: Arc<AtomicBool>,
+    may_look: Arc<AtomicBool>,
 ) -> Worker {
     let (jobs, inbox) = mpsc::channel::<Job>();
     let busy = Arc::new(AtomicBool::new(false));
@@ -90,6 +91,7 @@ pub fn start(
                     waiting: Arc::clone(&waiting),
                 }))?;
                 agent.never_ask = Arc::clone(&never_ask);
+                agent.may_look = Arc::clone(&may_look);
                 Ok(agent)
             };
             let mut agent: Result<Agent> = new_agent();
@@ -231,6 +233,7 @@ fn work(
     let brains = Brains {
         local: local.map(|local| local as &mut dyn Brain),
         cloud: others.as_mut().map(|chain| chain as &mut dyn Brain),
+        cloud_first: choices.cloud_first,
     };
     agent.handle(&text, target, brains)
 }

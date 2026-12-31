@@ -2,8 +2,9 @@
 # A copy of src at commit c2e03f26442ab2e4b9e14c3919a85eede2f86d84 (29 December
 # 2026), because the version on crates.io cannot be told which words to expect
 # and the repository itself is over 1 GB. Changed for Hukum: src/decode.rs is
-# new, src/lib.rs names it, src/vad.rs has the function none, and expected
-# words can have different scores in src/context.rs and src/model.rs.
+# new, src/lib.rs names it, src/vad.rs has the function none, and in
+# src/context.rs and src/model.rs expected words can have different scores and
+# a new word begins after a name.
 [package]
 name = "tinyasr"
 version = "0.1.0"

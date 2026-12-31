@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hukum_core::intent::Sounded;
+use hukum_core::tongue::Tongue;
 use hukum_core::voice::chime::{self, Chime};
-use hukum_core::voice::{self, Ear, Event, Listener, Mic, Mouth};
-use hukum_core::{intent, log, window};
+use hukum_core::voice::{self, Ear, Event, Listener, Mic, Mouth, Start};
+use hukum_core::{apps, log, window};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{Hukum, Reply, lock, said, stage};
@@ -28,43 +29,18 @@ pub enum Order {
     /// The button again: that was all.
     Finish,
     Forget,
-    /// The text of a request that began like this says whether it was the name.
-    Named(u64, Start, bool),
+    Text(Text),
 }
 
-/// How a request began.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Start {
-    /// With a button.
-    Button,
-    /// With something that sounded like the name.
-    Name(Sounded),
-    /// And the text of its beginning said so too.
-    Confirmed,
-}
-
-impl Start {
-    /// What the user wants, without the name.
-    pub fn rest(self, text: &str) -> Option<&str> {
-        match self {
-            Self::Button => Some(intent::without_name(text).unwrap_or(text)),
-            Self::Name(sounded) => intent::after_name(text, sounded),
-            Self::Confirmed => intent::after_confirmed_name(text),
-        }
-    }
-
-    fn name(self) -> Option<Sounded> {
-        match self {
-            Self::Button => None,
-            Self::Name(sounded) => Some(sounded),
-            Self::Confirmed => Some(Sounded::Likely),
-        }
-    }
-
-    /// Only the text can tell whether it was the name.
-    fn is_open(self) -> bool {
-        matches!(self, Self::Name(sounded) if sounded < Sounded::Surely)
-    }
+/// The first text of a request, while the user may still be talking.
+pub struct Text {
+    request: u64,
+    /// How the request had begun when this was heard.
+    start: Start,
+    /// It was the name.
+    named: bool,
+    /// There is a whole request behind it.
+    whole: bool,
 }
 
 /// Sound to recognize.
@@ -267,23 +243,30 @@ impl Service {
                     self.react(event);
                 }
             }
-            Order::Named(request, start, yes) => {
-                let open = self.start.is_open() && listener.is_hearing();
-                // Meanwhile it can have sounded more like the name.
-                if request != self.request || !open || (!yes && start != self.start) {
+            Order::Text(text) => {
+                if text.request != self.request || !listener.is_hearing() {
                     return;
                 }
-                if yes && !window::is_locked() {
+                if self.start.is_open() {
+                    // Meanwhile it can have sounded more like the name.
+                    if !text.named && text.start != self.start {
+                        return;
+                    }
+                    if !text.named || window::is_locked() {
+                        // Somebody said something similar, or the PC is locked.
+                        log::voice("not the name");
+                        let _ = listener.finish(false);
+                        if self.sure {
+                            crate::calm(&self.app, "");
+                        }
+                        return;
+                    }
                     self.start = Start::Confirmed;
                     listener.confirm();
                     self.be_sure();
-                } else {
-                    // Somebody said something similar, or the PC is locked.
-                    log::voice("not the name");
-                    let _ = listener.finish(false);
-                    if self.sure {
-                        crate::calm(&self.app, "");
-                    }
+                }
+                if text.whole {
+                    listener.has_words();
                 }
             }
             Order::Forget => {
@@ -313,6 +296,8 @@ impl Service {
                 self.cue = true;
                 self.sure = false;
                 self.app.state::<Hukum>().engine.wake();
+                // The names of the apps help to understand the request.
+                std::thread::spawn(apps::known);
                 return;
             }
             Event::Name(Sounded::Surely) if window::is_locked() => return,
@@ -347,7 +332,9 @@ impl Service {
 }
 
 fn recognize(app: &AppHandle, sounds: &Receiver<Sound>, valid: &AtomicU64, orders: &Sender<Order>) {
-    let mut ear = Ear::new(&voice::folder());
+    let spoken = || lock(&app.state::<Hukum>().choices).tongues();
+    let mut tongues = spoken();
+    let mut ear = Ear::new(&voice::folder(), &tongues);
     // The text of an early piece, and how long that piece was.
     let mut ready: Option<(u64, usize, String)> = None;
     while let Ok(next) = sounds.recv() {
@@ -355,17 +342,21 @@ fn recognize(app: &AppHandle, sounds: &Receiver<Sound>, valid: &AtomicU64, order
             continue;
         }
         let length = next.sound.len();
+        let apps = apps::known().unwrap_or_default();
+        let names: Vec<&str> = apps.iter().map(|app| app.name.as_str()).collect();
         // The user said nothing more since then.
         let same = |ready: &(u64, usize, String)| ready.0 == next.request && ready.1 == length;
         let text = match ready.take_if(|ready| same(ready)) {
             Some((_, _, text)) if !next.early => Ok(text),
             _ => {
+                let now = spoken();
                 // An antivirus may have held the file.
-                if ear.is_err() {
-                    ear = Ear::new(&voice::folder());
+                if ear.is_err() || now != tongues {
+                    ear = Ear::new(&voice::folder(), &now);
+                    tongues = now;
                 }
                 match &ear {
-                    Ok(ear) => ear.recognize(&next.sound, next.start.name()),
+                    Ok(ear) => ear.recognize(&next.sound, next.start, &names),
                     Err(error) => Err(error.clone()),
                 }
             }
@@ -375,10 +366,13 @@ fn recognize(app: &AppHandle, sounds: &Receiver<Sound>, valid: &AtomicU64, order
         }
         match text {
             Ok(text) if next.early => {
-                if next.start.is_open() {
-                    let yes = next.start.rest(&text).is_some();
-                    let _ = orders.send(Order::Named(next.request, next.start, yes));
-                }
+                let rest = next.start.rest(&text);
+                let _ = orders.send(Order::Text(Text {
+                    request: next.request,
+                    start: next.start,
+                    named: rest.is_some(),
+                    whole: rest.is_some_and(|rest| voice::is_whole(rest, &names)),
+                }));
                 ready = Some((next.request, length, text));
             }
             Ok(text) => crate::heard(app, next.start.rest(&text)),
@@ -416,6 +410,14 @@ pub fn set_wake(app: AppHandle, hukum: State<Hukum>, on: bool) -> Reply<()> {
     stage::tell(&app, "changed", ());
     let _ = app.emit_to("settings", "changed", ());
     Ok(())
+}
+
+/// The languages besides English that Hukum listens for.
+#[tauri::command]
+pub fn set_languages(hukum: State<Hukum>, languages: Vec<Tongue>) -> Reply<()> {
+    hukum
+        .change(|choices| choices.languages = Some(languages))
+        .map_err(said)
 }
 
 #[tauri::command]

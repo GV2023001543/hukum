@@ -10,12 +10,12 @@
   <body class="setup" data-window="setup" data-phase="idle">
     <main>
       <canvas id="picture" aria-hidden="true"></canvas>
-      <h1 id="title">Hukum needs one file, once</h1>
-      <p class="soft" id="about">It stays on this PC and comes from huggingface.co. The download sends nothing about you.</p>
+      <h1 id="title">Hukum needs two files, once</h1>
+      <p class="soft" id="about">They stay on this PC and come from huggingface.co. The download sends nothing about you.</p>
       <div id="models"></div>
       <div id="choices">
         <label class="toggle">Listen for “Hukum” <input type="checkbox" id="wake" role="switch" /></label>
-        <p class="soft">The microphone stays on. Sound is only used on this PC and is never saved.</p>
+        <p class="soft">The microphone stays on. Sound is only used on this PC and is never saved. <span id="spoken"></span></p>
         <label class="toggle">Answer with a voice when you speak <input type="checkbox" id="speak" role="switch" /></label>
       </div>
       <div class="foot">

@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering::SeqCst;
 
 use hukum_core::brain::services::{Id, consent};
 use hukum_core::history::{History, Row};
+use hukum_core::tongue::Tongue;
 use hukum_core::types::{Error, Result};
 use hukum_core::{engine, stop};
 use serde::Serialize;
@@ -137,6 +138,20 @@ pub fn set_never_ask(app: AppHandle, hukum: State<Hukum>, on: bool) -> Reply<()>
     Ok(())
 }
 
+/// May Hukum take pictures of the screen when it needs them?
+#[tauri::command]
+pub fn set_look(hukum: State<Hukum>, on: bool) -> Reply<()> {
+    hukum.change(|choices| choices.look = on).map_err(said)
+}
+
+/// Does the AI service work first, or the AI on this PC?
+#[tauri::command]
+pub fn set_cloud_first(hukum: State<Hukum>, on: bool) -> Reply<()> {
+    hukum
+        .change(|choices| choices.cloud_first = on)
+        .map_err(said)
+}
+
 #[tauri::command]
 pub fn answer_text(hukum: State<Hukum>, id: u64, text: String) {
     hukum.waiting.answer_text(id, text);
@@ -149,8 +164,10 @@ pub struct Settings {
     hotkey: String,
     private: bool,
     never_ask: bool,
+    look: bool,
     wake: bool,
     speak: bool,
+    languages: Vec<Tongue>,
     mic_problem: String,
     note: String,
 }
@@ -159,9 +176,11 @@ pub struct Settings {
 pub fn settings(hukum: State<Hukum>) -> Settings {
     let choices = lock(&hukum.choices).clone();
     Settings {
+        languages: choices.tongues(),
         hotkey: choices.hotkey,
         private: hukum.gate.private_mode(),
         never_ask: choices.never_ask,
+        look: choices.look,
         wake: choices.wake,
         speak: choices.speak,
         mic_problem: lock(&hukum.mic_problem).clone(),
@@ -173,6 +192,10 @@ pub fn settings(hukum: State<Hukum>) -> Settings {
 pub struct LocalStatus {
     text: String,
     ready: bool,
+    /// Which model works.
+    title: &'static str,
+    /// It can look at the screen.
+    sees: bool,
     memory: u64,
     on_graphics_card: bool,
     restarts: u32,
@@ -192,6 +215,8 @@ pub fn local_status(hukum: State<Hukum>) -> LocalStatus {
     LocalStatus {
         text: said(Error::failed(engine::explain(&status.state))),
         ready: status.state == engine::State::Ready,
+        title: status.title,
+        sees: status.sees,
         memory: status.memory,
         on_graphics_card: status.on_graphics_card,
         restarts: status.restarts,

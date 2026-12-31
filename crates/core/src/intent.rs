@@ -44,6 +44,15 @@ pub struct Sorted {
     pub detail: String,
 }
 
+/// What a question about the screen is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// Everything that can be seen.
+    Screen,
+    /// Only the window in front.
+    Window,
+}
+
 /// What to do with a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Plan {
@@ -52,6 +61,8 @@ pub enum Plan {
     Commands { list: Vec<Command>, sure: bool },
     /// One action on something in the window.
     OnScreen,
+    /// A question that can only be answered by looking.
+    Look(Scope),
     /// Small talk, or a short question for the local AI.
     Chat,
     /// A question that needs a better model.
@@ -400,6 +411,87 @@ fn clear_start<'a>(text: &'a str, words: usize, starts: &[&str]) -> Option<&'a s
         after_any(rest, starts).is_some_and(|more| !more.trim_matches(is_edge).is_empty())
     };
     Some(second.filter(whole).unwrap_or(first))
+}
+
+const STOP: &[&str] = &[
+    "stop",
+    "stop it",
+    "stop that",
+    "cancel",
+    "cancel that",
+    "never mind",
+    "nevermind",
+    "quiet",
+    "be quiet",
+    "enough",
+    "that's enough",
+    "forget it",
+    "wait stop",
+    "no stop",
+];
+const YES: &[&str] = &["yes", "continue", "go on", "yes continue", "resume"];
+const NUMBERS: &[&str] = &[
+    "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
+    "twelve",
+];
+
+/// Is this all that was said?
+fn is_one_of(text: &str, words: &[&str]) -> bool {
+    let text = text.to_lowercase();
+    words.contains(&text.trim_matches(|c: char| !c.is_alphanumeric()))
+}
+
+/// Does this English text say not to do something?
+pub(crate) fn says_not(text: &str) -> bool {
+    let not = [
+        "not", "no", "never", "without", "stop", "cancel", "nothing", "none", "avoid", "keep",
+        "dont", "cannot",
+    ];
+    let text = text.to_lowercase().replace('\u{2019}', "'");
+    text.split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .any(|word| not.contains(&word) || word.ends_with("n't"))
+}
+
+/// Hukum should stop what it does.
+pub fn is_stop(text: &str) -> bool {
+    is_one_of(text, STOP)
+}
+
+/// "Yes" or "no", as the answer to "Shall I continue?".
+pub fn yes_or_no(text: &str) -> Option<bool> {
+    if is_one_of(text, YES) {
+        return Some(true);
+    }
+    is_one_of(text, &["no"]).then_some(false)
+}
+
+/// "Three", "number 3" and "click two" answer "Which one?".
+pub fn chosen_number(text: &str) -> Option<usize> {
+    let text = text.to_lowercase();
+    let word = text
+        .trim_start_matches("number ")
+        .trim_start_matches("click ")
+        .trim_matches(|c: char| !c.is_alphanumeric());
+    let named = NUMBERS.iter().position(|name| *name == word);
+    word.parse().ok().or(named.map(|at| at + 1))
+}
+
+/// Is this certainly something for Hukum? Then the speech model for English
+/// was the right one.
+pub(crate) fn is_clear(text: &str, app_exists: AppExists) -> bool {
+    let text = clean(text);
+    let known = |list: Vec<Command>| {
+        list.iter().all(|command| match command {
+            Command::OpenApp(name) => app_exists(name) || site(name).is_some(),
+            _ => true,
+        })
+    };
+    is_stop(text)
+        || yes_or_no(text).is_some()
+        || chosen_number(text).is_some()
+        || sure(text, app_exists).is_some_and(known)
+        || crate::context::wish(text, app_exists).is_some()
+        || about_screen(text).is_some()
 }
 
 /// "3.5" has no end of a sentence in it.
@@ -1696,6 +1788,180 @@ fn is_question(text: &str) -> bool {
     .contains(&first)
 }
 
+/// Can this only be answered by looking? "What does this error mean",
+/// "summarize this page", "what is on my screen". `None`: not certainly.
+pub fn about_screen(text: &str) -> Option<Scope> {
+    // With its own text after a colon or in quotes, it is about that.
+    let own = text
+        .split_once(':')
+        .is_some_and(|(_, rest)| rest.starts_with(char::is_whitespace) && !rest.trim().is_empty());
+    if own || text.contains(['"', '\u{201c}']) || has_second_verb(text) {
+        return None;
+    }
+    let text = plain(clean(text));
+    if text.split(' ').count() > 24 {
+        return None;
+    }
+    let says = |words: &[&str]| {
+        let text = format!(" {text} ");
+        words.iter().any(|word| text.contains(&format!(" {word} ")))
+    };
+    // "How do I take a picture of the screen" needs no look.
+    let wants_help = after_any(&text, &["how do i", "how can i", "how to", "how do you"]).is_some();
+    let looks = after_any(
+        &text,
+        &[
+            "read",
+            "look at",
+            "look",
+            "see",
+            "describe",
+            "summarize",
+            "summarise",
+            "summary of",
+            "sum up",
+            "translate",
+            "analyze",
+            "analyse",
+            "count",
+            "tell me about",
+        ],
+    )
+    .is_some();
+    let asks = is_question(&text) || looks || after_any(&text, &["will", "was", "were"]).is_some();
+    if !asks {
+        return None;
+    }
+    let whole = [
+        "on my screen",
+        "on the screen",
+        "on this screen",
+        "on screen",
+        "on my display",
+        "what do you see",
+        "what can you see",
+        "what are you seeing",
+        "what am i looking at",
+        "which windows are open",
+        "what windows are open",
+        "which apps are open",
+        "what apps are open",
+    ];
+    let screen = ["my screen", "the screen", "this screen"];
+    if !wants_help && (says(&whole) || (looks && says(&screen))) {
+        return Some(Scope::Screen);
+    }
+    let things = [
+        "page",
+        "web page",
+        "webpage",
+        "website",
+        "site",
+        "window",
+        "article",
+        "document",
+        "pdf",
+        "text",
+        "paragraph",
+        "post",
+        "tweet",
+        "comment",
+        "mail",
+        "email",
+        "message",
+        "chat",
+        "conversation",
+        "letter",
+        "error",
+        "error message",
+        "warning",
+        "popup",
+        "pop up",
+        "dialog",
+        "notification",
+        "picture",
+        "image",
+        "photo",
+        "chart",
+        "graph",
+        "diagram",
+        "table",
+        "spreadsheet",
+        "sheet",
+        "slide",
+        "form",
+        "code",
+        "function",
+        "problem",
+        "question",
+        "video",
+        "recipe",
+        "contract",
+        "invoice",
+        "bill",
+        "map",
+    ];
+    let broken = ["error", "error message", "warning", "problem", "code"];
+    let named = |things: &[&str]| {
+        things.iter().any(|thing| {
+            let thing = format!("this {thing}");
+            says(&[&thing]) || says(&[&format!("{thing}'s")])
+        })
+    };
+    if named(if wants_help { &broken } else { &things }) {
+        return Some(Scope::Window);
+    }
+    // Without a name: only the short ones that mean what is in front.
+    let short = [
+        "what is this",
+        "what's this",
+        "what does this say",
+        "what does this mean",
+        "what does it say",
+        "what does it mean",
+        "what does the error say",
+        "what does the error mean",
+        "what is the error",
+        "what's the error",
+        "what is wrong here",
+        "what's wrong here",
+        "what is this about",
+        "what's this about",
+        "what is written here",
+        "what's written here",
+        "read this",
+        "read it",
+        "read this out",
+        "read it out",
+        "read this out loud",
+        "read this aloud",
+        "read this to me",
+        "read it to me",
+        "read the page",
+        "read the error",
+        "read the message",
+        "explain this",
+        "explain this to me",
+        "explain the error",
+        "summarize this",
+        "summarise this",
+        "summarize it",
+        "summarize the page",
+        "summarise the page",
+        "describe this",
+        "translate this",
+    ];
+    let start = |short: &&str| {
+        after(&text, short).is_some_and(|rest| {
+            let rest = rest.trim();
+            rest.is_empty()
+                || ["for me", "please", "to me", "here"].contains(&rest)
+                || (short.starts_with("translate") && rest.split(' ').count() <= 3)
+        })
+    };
+    (!wants_help && short.iter().any(start)).then_some(Scope::Window)
+}
+
 /// Things that change, so an answer from memory would be wrong.
 fn is_about_now(text: &str) -> bool {
     let text = format!(" {} ", plain(text));
@@ -1769,6 +2035,9 @@ pub fn plan(
         return Plan::Commands { list, sure: true };
     }
     let text = clean(text);
+    if let Some(scope) = about_screen(text) {
+        return Plan::Look(scope);
+    }
     let Some(whole) = ask(text) else {
         // Without the local AI: a careful guess from the words.
         return if points_at_screen(text) && !has_second_verb(text) {
@@ -1840,6 +2109,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn numbers_and_stop_words() {
+        for (text, wanted) in [
+            ("Three.", Some(3)),
+            ("number 12", Some(12)),
+            ("Click two", Some(2)),
+            ("open three", None),
+        ] {
+            assert_eq!(chosen_number(text), wanted, "{text}");
+        }
+        assert!(is_stop("Never mind.") && !is_stop("stop the music"));
+        assert_eq!(yes_or_no("Yes, continue."), None);
+        assert_eq!(yes_or_no("Go on!"), Some(true));
+        assert_eq!(yes_or_no("No."), Some(false));
+    }
+
+    #[test]
     fn the_cloud_is_only_used_when_the_user_says_so() {
         for (text, rest) in [
             (
@@ -1883,6 +2168,64 @@ mod tests {
             "open Gemini",
         ] {
             assert_eq!(for_cloud(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn some_questions_can_only_be_answered_by_looking() {
+        for text in [
+            "what's on my screen",
+            "What is on the screen right now?",
+            "read my screen",
+            "describe the screen for me",
+            "what do you see",
+            "what am I looking at?",
+            "tell me what is on my screen",
+            "is there an error on my screen",
+            "which apps are open",
+        ] {
+            assert_eq!(about_screen(text), Some(Scope::Screen), "{text}");
+        }
+        for text in [
+            "summarize this page",
+            "please summarise this article",
+            "what does this error mean",
+            "what does this error message say?",
+            "how do I fix this error",
+            "why does this code not work",
+            "who wrote this email",
+            "is this website safe",
+            "explain this chart to me",
+            "translate this page to Hindi",
+            "translate this into Telugu",
+            "what is this?",
+            "what does this say",
+            "read this out loud",
+            "read this to me please",
+            "what is this video about",
+        ] {
+            assert_eq!(about_screen(text), Some(Scope::Window), "{text}");
+        }
+        for text in [
+            "why is my screen so dark",
+            "how do I take a picture of the screen",
+            "what is a screen reader",
+            "click the red button on the screen",
+            "translate this to Hindi: good morning",
+            "what does \"serendipity\" mean",
+            "explain gravity",
+            "summarize the French revolution",
+            "what is this year's budget",
+            "summarize this page and save it to a file",
+            "close this window",
+            "maximize this window",
+            "send this message",
+            "play this video",
+            "read a book to me",
+            "who won the match",
+            "how do I print this page",
+        ] {
+            assert_eq!(about_screen(text), None, "{text}");
         }
     }
 

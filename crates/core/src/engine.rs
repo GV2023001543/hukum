@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -23,7 +24,7 @@ use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTAT
 use crate::brain::net::Net;
 use crate::keys::Key;
 use crate::log;
-use crate::models::Model;
+use crate::models::Set;
 use crate::privacy::Gate;
 use crate::stop;
 use crate::types::{Error, Result};
@@ -35,14 +36,17 @@ const MB: u64 = 1 << 20;
 /// other apps come first.
 const START_MEMORY: u64 = 600 * MB;
 const LOW_MEMORY: u64 = 350 * MB;
-/// Besides the model itself, in MB.
-const VIDEO_MEMORY: u64 = 800;
+/// Besides the model itself, on the graphics card.
+const CARD_MEMORY: u64 = 800 * MB;
 /// Loading from a slow disk, and the first start on a graphics card.
 const LOAD_LIMIT: Duration = Duration::from_secs(90);
 const LOOK: Duration = Duration::from_millis(500);
 /// A graphics card with a model in it never sleeps, and that empties the
 /// battery. So after this time without work the model leaves it.
 const IDLE: Duration = Duration::from_secs(20 * 60);
+/// A new file waits this long after the last question. The next one may come
+/// at once, and should not have to wait for a new start.
+const CALM: Duration = Duration::from_secs(3);
 /// Crashes in this time before giving up.
 const CRASH_TIME: Duration = Duration::from_secs(600);
 const MAX_CRASHES: usize = 5;
@@ -66,6 +70,10 @@ pub enum State {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
     pub state: State,
+    /// The model that works now, or worked last.
+    pub title: &'static str,
+    /// It can look at pictures.
+    pub sees: bool,
     pub on_graphics_card: bool,
     /// Main memory in use, in MB.
     pub memory: u64,
@@ -74,11 +82,63 @@ pub struct Status {
     pub pid: Option<u32>,
 }
 
+/// How well it can look at pictures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Eyes {
+    /// Not at all: their file is not here yet.
+    None,
+    /// The processor does it, which takes some seconds for each picture.
+    Slow,
+    Fast,
+}
+
 /// Where the running server listens, and its password for this run.
 #[derive(Clone)]
 pub struct Connection {
     pub base: String,
     pub key: Arc<Key>,
+    pub eyes: Eyes,
+    /// Everybody who asks something keeps a copy until the answer is there.
+    /// So the engine knows whether it is at work.
+    copies: Arc<()>,
+}
+
+impl Connection {
+    pub fn new(base: String, key: Key, eyes: Eyes) -> Self {
+        Self {
+            base,
+            key: Arc::new(key),
+            eyes,
+            copies: Arc::default(),
+        }
+    }
+
+    fn is_in_use(&self) -> bool {
+        Arc::strong_count(&self.copies) > 1
+    }
+}
+
+/// The files to work with. A better model can arrive while another one works.
+pub type Pick = fn() -> Option<&'static Set>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Files {
+    set: &'static Set,
+    eyes: bool,
+}
+
+impl Files {
+    fn size(&self) -> u64 {
+        self.set.ai.size + if self.eyes { self.set.eyes.size } else { 0 }
+    }
+}
+
+/// Where the work is done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Place {
+    card: Option<String>,
+    /// The eyes had no room on the card, or there is no card.
+    slow_eyes: bool,
 }
 
 /// Runs once after every start, so that the first real request is fast.
@@ -161,14 +221,14 @@ pub struct Engine {
 
 impl Engine {
     /// `folder` holds the server program.
-    pub fn start(folder: PathBuf, model: &'static Model, warm_up: WarmUp) -> Self {
-        Self::start_with(folder, model, warm_up, IDLE, power)
+    pub fn start(folder: PathBuf, pick: Pick, warm_up: WarmUp) -> Self {
+        Self::start_with(folder, pick, warm_up, IDLE, power)
     }
 
     /// Tests use another time and pretend to be on battery.
     pub fn start_with(
         folder: PathBuf,
-        model: &'static Model,
+        pick: Pick,
         warm_up: WarmUp,
         idle: Duration,
         power: fn() -> Power,
@@ -177,6 +237,8 @@ impl Engine {
             inner: Mutex::new(Inner {
                 status: Status {
                     state: State::Off,
+                    title: "",
+                    sees: false,
                     on_graphics_card: false,
                     memory: 0,
                     restarts: 0,
@@ -199,7 +261,7 @@ impl Engine {
                 Supervisor {
                     shared: for_thread,
                     exe: folder.join("llama-server.exe"),
-                    model,
+                    pick,
                     warm_up,
                     crashes: Vec::new(),
                     card_crashes: 0,
@@ -273,9 +335,10 @@ impl Engine {
             if let Some(connection) = &inner.connection {
                 return Ok(connection.clone());
             }
+            // Ready without a connection: it ended just now and starts again.
             let waiting = matches!(
                 inner.status.state,
-                State::Starting | State::Resting | State::Off
+                State::Starting | State::Resting | State::Off | State::Ready
             );
             if !waiting || !inner.wanted || Instant::now() >= end {
                 return Err(Error::failed(explain(&inner.status.state)));
@@ -331,7 +394,7 @@ pub fn explain(state: &State) -> String {
 struct Supervisor {
     shared: Arc<Shared>,
     exe: PathBuf,
-    model: &'static Model,
+    pick: Pick,
     warm_up: WarmUp,
     crashes: Vec<Instant>,
     /// How often it crashed on the graphics card. Once can be a driver that
@@ -364,32 +427,20 @@ impl Supervisor {
             let wait = if !wanted {
                 self.shared.set(State::Off);
                 Duration::from_secs(3600)
-            } else if !self.model.is_ready() {
-                self.shared.set(State::Missing);
-                Duration::from_secs(5)
             } else if !self.exe.is_file() {
                 self.shared.set(State::Failed(
                     "a part of Hukum is missing. Install Hukum again. Your settings stay.".into(),
                 ));
                 Duration::from_secs(3600)
-            } else if rests && (self.power)().on_battery {
-                Duration::from_secs(5)
-            } else if free_memory() < self.model.size + START_MEMORY {
-                self.shared.set(State::LowMemory);
-                Duration::from_secs(10)
-            } else {
-                match self.run_once() {
-                    End::Asked => Duration::ZERO,
-                    End::Idle => {
-                        self.shared.set(State::Resting);
-                        Duration::ZERO
-                    }
-                    End::LowMemory => {
-                        self.shared.set(State::LowMemory);
-                        Duration::from_secs(30)
-                    }
-                    End::Crashed => self.after_crash(),
+            } else if let Some(files) = self.files() {
+                if rests && (self.power)().on_battery {
+                    Duration::from_secs(5)
+                } else {
+                    self.start(files)
                 }
+            } else {
+                self.shared.set(State::Missing);
+                Duration::from_secs(5)
             };
             if !self.shared.rest(wait) {
                 return;
@@ -397,8 +448,46 @@ impl Supervisor {
         }
     }
 
+    /// Works until something ends it. Returns how long to wait then.
+    fn start(&mut self, files: Files) -> Duration {
+        let saving = (self.power)().saving;
+        let place = if self.card_crashes >= 2 || saving {
+            place("", files)
+        } else {
+            place(&cards(&self.exe), files)
+        };
+        // A model on the graphics card leaves the main memory again.
+        let needs = match place.card {
+            Some(_) => START_MEMORY,
+            None => files.size() + START_MEMORY,
+        };
+        if free_memory() < needs {
+            self.shared.set(State::LowMemory);
+            return Duration::from_secs(10);
+        }
+        match self.run_once(files, &place, saving) {
+            End::Asked => Duration::ZERO,
+            End::Idle => {
+                self.shared.set(State::Resting);
+                Duration::ZERO
+            }
+            End::LowMemory => {
+                self.shared.set(State::LowMemory);
+                Duration::from_secs(30)
+            }
+            End::Crashed => self.after_crash(files),
+        }
+    }
+
+    fn files(&self) -> Option<Files> {
+        (self.pick)().map(|set| Files {
+            set,
+            eyes: set.eyes.is_ready(),
+        })
+    }
+
     /// How long to wait before the next start.
-    fn after_crash(&mut self) -> Duration {
+    fn after_crash(&mut self, files: Files) -> Duration {
         let now = Instant::now();
         self.crashes.retain(|time| now - *time < CRASH_TIME);
         self.crashes.push(now);
@@ -408,7 +497,8 @@ impl Supervisor {
             return Duration::from_millis(300) * 3_u32.pow(self.crashes.len() as u32 - 1);
         }
         self.crashes.clear();
-        self.shared.set(if self.model.is_intact() {
+        let is_intact = files.set.ai.is_intact() && (!files.eyes || files.set.eyes.is_intact());
+        self.shared.set(if is_intact {
             State::Failed(
                 "the local AI keeps stopping on this computer. Simple commands still work. You \
                  can try again in Settings."
@@ -420,21 +510,18 @@ impl Supervisor {
         Duration::from_secs(3600)
     }
 
-    fn run_once(&mut self) -> End {
+    fn run_once(&mut self, files: Files, place: &Place, saving: bool) -> End {
         self.shared.set(State::Starting);
         self.shared.lock().needed = false;
-        let saving = (self.power)().saving;
-        let card = if self.card_crashes >= 2 || saving {
-            None
-        } else {
-            find_card(&self.exe, self.model.size / MB + VIDEO_MEMORY)
-        };
-        let Some((mut child, connection)) = self.launch(card.as_deref()) else {
+        let Some((mut child, connection)) = self.launch(files, place) else {
             return End::Crashed;
         };
+        let on_card = place.card.is_some();
         {
             let mut inner = self.shared.lock();
-            inner.status.on_graphics_card = card.is_some();
+            inner.status.title = files.set.ai.title;
+            inner.status.sees = files.eyes;
+            inner.status.on_graphics_card = on_card;
             inner.status.pid = Some(child.id());
         }
         let end = if self.load(&mut child, &connection) {
@@ -445,7 +532,7 @@ impl Supervisor {
                 inner.last_use = Instant::now();
             }
             self.shared.set(State::Ready);
-            self.watch(&mut child, card.is_some(), saving)
+            self.watch(&mut child, files, on_card, saving)
         } else {
             self.why(&mut child)
         };
@@ -461,7 +548,7 @@ impl Supervisor {
         let _ = child.kill();
         let _ = child.wait();
         if matches!(end, End::Crashed) {
-            self.card_crashes += usize::from(card.is_some());
+            self.card_crashes += usize::from(on_card);
         }
         end
     }
@@ -476,7 +563,7 @@ impl Supervisor {
         End::Crashed
     }
 
-    fn launch(&self, card: Option<&str>) -> Option<(Child, Connection)> {
+    fn launch(&self, files: Files, place: &Place) -> Option<(Child, Connection)> {
         let secret = random_key()?;
         // Ask Windows for a free port.
         let port = std::net::TcpListener::bind(("127.0.0.1", 0))
@@ -492,18 +579,28 @@ impl Supervisor {
         command
             .env("LLAMA_API_KEY", &secret)
             .arg("--model")
-            .arg(self.model.path().ok()?)
+            .arg(files.set.ai.path().ok()?)
             .args(["--host", "127.0.0.1", "--port", &port.to_string()])
-            // Two conversations at most: sorting requests, and the rest.
-            .args(["--parallel", "2", "--ctx-size", "16384"])
+            // Sorting requests, pictures, and the rest. Each kind keeps its
+            // own beginning in memory.
+            .args(["--parallel", "4", "--ctx-size", "32768"])
             .args(["--reasoning", "off", "--cache-ram", "0"])
             .args(["--no-ui", "--no-slots", "--offline", "--log-disable"]);
         let cores = std::thread::available_parallelism().map_or(4, usize::from);
         command.args(["--threads", &(cores / 2).clamp(2, 8).to_string()]);
-        match card {
+        match &place.card {
             Some(card) => command.args(["--device", card, "--gpu-layers", "99"]),
             None => command.args(["--device", "none"]),
         };
+        if files.eyes {
+            command.arg("--mmproj").arg(files.set.eyes.path().ok()?);
+            if place.slow_eyes {
+                command.arg("--no-mmproj-offload");
+            } else {
+                // With less, it finds places in small windows badly.
+                command.args(["--image-min-tokens", "1024"]);
+            }
+        }
         let mut child = command
             .current_dir(self.exe.parent()?)
             .stdin(Stdio::null())
@@ -518,9 +615,14 @@ impl Supervisor {
             let _ = child.kill();
         }
         self.shared.lock().job = Some(job?);
-        let key = Arc::new(Key::new(&secret).ok()?);
+        let key = Key::new(&secret).ok()?;
         let base = format!("http://127.0.0.1:{port}/");
-        Some((child, Connection { base, key }))
+        let eyes = match (files.eyes, place.slow_eyes) {
+            (false, _) => Eyes::None,
+            (_, true) => Eyes::Slow,
+            _ => Eyes::Fast,
+        };
+        Some((child, Connection::new(base, key, eyes)))
     }
 
     /// Wait until the model is loaded and has answered once.
@@ -545,7 +647,7 @@ impl Supervisor {
         inner.wanted && !inner.quit
     }
 
-    fn watch(&mut self, child: &mut Child, on_card: bool, was_saving: bool) -> End {
+    fn watch(&mut self, child: &mut Child, files: Files, on_card: bool, was_saving: bool) -> End {
         let mut low = 0;
         loop {
             if !matches!(child.try_wait(), Ok(None)) {
@@ -554,7 +656,16 @@ impl Supervisor {
             if !self.is_wanted() {
                 return End::Asked;
             }
-            let idle = self.shared.lock().last_use.elapsed() > self.idle;
+            let (unused, at_work) = {
+                let inner = self.shared.lock();
+                let at_work = inner.connection.as_ref().is_some_and(Connection::is_in_use);
+                (inner.last_use.elapsed(), at_work)
+            };
+            // The eyes arrived, or a better model, or the file is gone.
+            if unused > CALM && !at_work && self.files() != Some(files) {
+                return End::Asked;
+            }
+            let idle = unused > self.idle;
             let power = (self.power)();
             if on_card && idle && power.on_battery {
                 return End::Idle;
@@ -662,30 +773,48 @@ fn power() -> Power {
     }
 }
 
-fn find_card(exe: &Path, need: u64) -> Option<String> {
+/// What the server program can use to compute.
+fn cards(exe: &Path) -> String {
     let output = Command::new(exe)
         .arg("--list-devices")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    choose_card(&String::from_utf8_lossy(&output.stdout), need)
+        .output();
+    output.map_or(String::new(), |output| {
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    })
+}
+
+/// Everything on the card, or only the words, or nothing.
+fn place(list: &str, files: Files) -> Place {
+    let card = |size: u64| choose_card(list, (size + CARD_MEMORY) / MB);
+    if let Some(card) = card(files.size()) {
+        return Place {
+            card: Some(card),
+            slow_eyes: false,
+        };
+    }
+    Place {
+        card: card(files.set.ai.size),
+        slow_eyes: true,
+    }
+}
+
+/// Graphics inside the processor were slower than the processor itself.
+fn is_card(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name.contains("nvidia")
+        || name.contains("radeon rx")
+        || name.contains("radeon pro w")
+        || (name.contains("arc")
+            && [" a3", " a5", " a7", " b5", " b7"]
+                .iter()
+                .any(|m| name.contains(m)))
 }
 
 /// Lines such as `Vulkan1: NVIDIA GeForce RTX 3050 (3962 MiB, 3367 MiB free)`.
-/// Graphics inside the processor were slower than the processor itself.
 fn choose_card(list: &str, need: u64) -> Option<String> {
-    let is_card = |name: &str| {
-        let name = name.to_lowercase();
-        name.contains("nvidia")
-            || name.contains("radeon rx")
-            || name.contains("radeon pro w")
-            || (name.contains("arc")
-                && [" a3", " a5", " a7", " b5", " b7"]
-                    .iter()
-                    .any(|m| name.contains(m)))
-    };
     list.lines()
         .filter_map(|line| {
             let (id, rest) = line.trim().split_once(": ")?;
@@ -702,6 +831,24 @@ fn choose_card(list: &str, need: u64) -> Option<String> {
 /// All memory of this computer, in bytes.
 pub fn total_memory() -> u64 {
     memory().map_or(0, |status| status.ullTotalPhys)
+}
+
+/// The memory of the best graphics card, in bytes. 0 without one.
+pub fn card_memory() -> u64 {
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+        return 0;
+    };
+    (0..)
+        .map_while(|at| unsafe { factory.EnumAdapters1(at) }.ok())
+        .filter_map(|adapter| unsafe { adapter.GetDesc1() }.ok())
+        .filter(|about| {
+            let end = about.Description.iter().position(|c| *c == 0);
+            let name = &about.Description[..end.unwrap_or(about.Description.len())];
+            is_card(&String::from_utf16_lossy(name))
+        })
+        .map(|about| about.DedicatedVideoMemory as u64)
+        .max()
+        .unwrap_or(0)
 }
 
 /// Can this computer run the local AI at all? For the setup window.
@@ -743,6 +890,34 @@ mod tests {
     }
 
     #[test]
+    fn the_eyes_leave_the_card_first_if_it_is_too_small() {
+        let files = Files {
+            set: &models::NORMAL,
+            eyes: true,
+        };
+        let on = |free: u64| {
+            let list = format!("Vulkan1: NVIDIA GeForce GTX (4000 MiB, {free} MiB free)");
+            let place = place(&list, files);
+            (place.card.is_some(), place.slow_eyes)
+        };
+        assert_eq!(on(3300), (true, false));
+        assert_eq!(on(2100), (true, true));
+        assert_eq!(on(1500), (false, true));
+        assert_eq!(place("", files).card, None);
+    }
+
+    #[test]
+    fn a_question_keeps_the_engine_at_work_until_its_answer() {
+        let key = Key::new("only-for-this-run").unwrap();
+        let mine = Connection::new("http://127.0.0.1:1/".into(), key, Eyes::None);
+        assert!(!mine.is_in_use());
+        let question = mine.clone();
+        assert!(mine.is_in_use());
+        drop(question);
+        assert!(!mine.is_in_use());
+    }
+
+    #[test]
     fn keys_are_long_and_different() {
         let (a, b) = (random_key().unwrap(), random_key().unwrap());
         assert!(a.len() == 48 && a != b);
@@ -751,7 +926,7 @@ mod tests {
     #[test]
     fn a_missing_program_or_model_is_explained() {
         let nowhere = std::env::temp_dir().join("hukum-no-such-folder");
-        let engine = Engine::start(nowhere, &models::LOCAL_AI, Box::new(|_| true));
+        let engine = Engine::start(nowhere, || Some(&models::NORMAL), Box::new(|_| true));
         let Err(error) = engine.connection(Duration::from_secs(3)) else {
             panic!("there is nothing to connect to");
         };

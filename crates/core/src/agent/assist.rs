@@ -2,7 +2,6 @@
 //! commands, the AI on this computer, or the cloud AI. Also the newer
 //! built-in commands, which work with apps, files and VS Code.
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
@@ -24,12 +23,11 @@ use crate::prompt::{Question, Status};
 use crate::router;
 use crate::safety::{self, Verdict};
 use crate::stop;
+use crate::tongue::{self, Tongue};
 use crate::types::{Error, Outcome, Result, TaskState, WindowId};
 use crate::verify;
 use crate::window;
 
-/// New programs appear in the list after this time at the latest.
-const APPS_LIMIT: Duration = Duration::from_secs(60);
 /// Questions that are remembered for the next one.
 const MEMORY: usize = 3;
 const VS_CODE: &str = "Visual Studio Code";
@@ -55,7 +53,24 @@ impl Agent {
     ) -> Result<Outcome> {
         let target = target.or_else(window::foreground);
         self.summary = Summary::default();
+        self.said = None;
         let mut text = intent::clean(text);
+        let english;
+        if let Some(language) = Tongue::of(text) {
+            match self.in_english(text, language, &mut brains)? {
+                Some(found) => english = found,
+                None => {
+                    // An AI service understands the user's own words.
+                    brains.local = None;
+                    return if tongue::asks(text) {
+                        self.answer(text, brains, true)
+                    } else {
+                        self.with_brains(text, target, brains, false)
+                    };
+                }
+            }
+            text = intent::clean(&english);
+        }
         // "Ask the cloud AI why the sky is blue": the user wants it.
         if let Some((named, rest)) = intent::for_cloud(text) {
             let ready = brains.cloud.as_mut().map(|brain| match named {
@@ -72,7 +87,7 @@ impl Agent {
         if text.is_empty() {
             return Err(Error::failed("tell me what to do, such as: open notepad."));
         }
-        let list = self.apps()?;
+        let list = apps::known()?;
         let exists = |name: &str| apps::choose(name, &list).is_ok();
         let heard;
         if self.by_voice {
@@ -146,6 +161,7 @@ impl Agent {
             Plan::Commands { list, sure } => {
                 self.run_list(&list, target, (!sure).then(|| text.to_string()))
             }
+            Plan::Look(scope) => self.see(text, scope, target, brains),
             // One word that nothing understands.
             _ if !helped && !text.contains(char::is_whitespace) => Err(exact
                 .err()
@@ -155,6 +171,49 @@ impl Agent {
             Plan::Chat => self.answer(text, brains, false),
             Plan::Explain => self.answer(text, brains, true),
         }
+    }
+
+    /// A request in another language, in English. Fixed rules know the usual
+    /// ones, and the local AI translates the others. `None`: only an AI
+    /// service can understand it now.
+    fn in_english(
+        &mut self,
+        text: &str,
+        language: Tongue,
+        brains: &mut Brains,
+    ) -> Result<Option<String>> {
+        let list = apps::known()?;
+        let names: Vec<&str> = list.iter().map(|app| app.name.as_str()).collect();
+        if let Some(english) = tongue::english(text, &names) {
+            return Ok(Some(english));
+        }
+        let translated = match brains.local.as_deref_mut() {
+            Some(brain) => brain.translate(tongue::without_name(text).unwrap_or(text)),
+            None => Err(Error::failed("The local AI is not ready.")),
+        };
+        let why = match translated {
+            Ok(english) if tongue::says_not(text) && !intent::says_not(&english) => {
+                log::command("unsure translation");
+                return Err(Error::failed(
+                    "I am not sure what you want, so nothing was done. Please say it in other \
+                     words, or in English.",
+                ));
+            }
+            Ok(english) => {
+                self.prompt.tell(&Status::Meant(english.clone()));
+                self.said = Some(text.to_string());
+                return Ok(Some(english));
+            }
+            Err(Error::Failed(why)) => why,
+            Err(error) => return Err(error),
+        };
+        if brains.cloud.as_ref().is_some_and(|b| b.ready().is_ok()) {
+            return Ok(None);
+        }
+        Err(Error::failed(format!(
+            "I know only the usual commands in {} without the local AI. {why}",
+            language.name()
+        )))
     }
 
     /// Several built-in commands, one after the other. It stops at the first
@@ -270,6 +329,15 @@ impl Agent {
     // ----- Questions -----
 
     fn answer(&mut self, text: &str, brains: Brains, long: bool) -> Result<Outcome> {
+        self.reply(text, |agent| agent.ask_brains(text, brains, long))
+    }
+
+    /// Answer a question in words. `work` finds the answer.
+    pub(super) fn reply(
+        &mut self,
+        text: &str,
+        work: impl FnOnce(&mut Self) -> Result<String>,
+    ) -> Result<Outcome> {
         log::command("question");
         self.summary = Summary {
             kinds: vec!["question"],
@@ -278,7 +346,7 @@ impl Agent {
         self.set_state(TaskState::Idle)?;
         self.set_state(TaskState::Planning)?;
         self.started = Instant::now();
-        let result = self.ask_brains(text, brains, long);
+        let result = work(self);
         self.set_state(match &result {
             Ok(_) => TaskState::Done,
             Err(Error::Stopped) => TaskState::Stopped,
@@ -300,12 +368,13 @@ impl Agent {
     }
 
     /// Questions stay on this computer. The cloud AI only helps if the local
-    /// one does not know or does not work, and if the user allowed that.
+    /// one does not know or does not work, or if the user wants it first.
     fn ask_brains(&mut self, text: &str, brains: Brains, long: bool) -> Result<String> {
         let mut cloud = brains.cloud.filter(|brain| brain.ready().is_ok());
         let mut local = brains.local;
+        let said = self.said.clone();
         let mut problem = None;
-        for level in [Level::Local, Level::Cloud] {
+        for level in order(brains.cloud_first) {
             let brain = match level {
                 Level::Cloud => cloud.as_deref_mut(),
                 _ => local.as_deref_mut(),
@@ -321,8 +390,10 @@ impl Agent {
                 // Another service only learns what it was asked itself.
                 let name = brain.who().name;
                 let known = before.iter().filter(|(by, ..)| !of_cloud || *by == name);
+                // A service answers in the language of the user.
+                let own = said.as_ref().filter(|_| of_cloud);
                 let talk = Talk {
-                    question: text.to_string(),
+                    question: own.map_or(text, String::as_str).to_string(),
                     before: known.map(|(_, q, a)| (q.clone(), a.clone())).collect(),
                     long,
                 };
@@ -330,7 +401,12 @@ impl Agent {
             });
             match answer {
                 // The better model may know more.
-                Ok(answer) if !of_cloud && cloud.is_some() && is_unsure(&answer) => {
+                Ok(answer)
+                    if !of_cloud
+                        && !brains.cloud_first
+                        && cloud.is_some()
+                        && is_unsure(&answer) =>
+                {
                     problem = Some(Ok(answer));
                 }
                 Ok(answer) => return Ok(answer),
@@ -346,6 +422,7 @@ impl Agent {
     /// Ask a model. If its service does not work, another one goes on: the one
     /// that the user chose for that, or one that the user allows now.
     pub(super) fn consult<T>(&mut self, brain: &mut dyn Brain, job: &mut Consult<T>) -> Result<T> {
+        self.unanswered = true;
         loop {
             let prompt = &mut self.prompt;
             let error = match job(brain, &mut |status| prompt.tell(&status)) {
@@ -357,6 +434,7 @@ impl Agent {
                         Level::Local
                     };
                     self.summary.by = Some(who);
+                    self.unanswered = false;
                     return Ok(answer);
                 }
                 Err(Error::Failed(why)) => why,
@@ -389,19 +467,8 @@ impl Agent {
 
     // ----- Apps and windows -----
 
-    pub(super) fn apps(&mut self) -> Result<Arc<Vec<App>>> {
-        if let Some((time, list)) = &self.apps
-            && time.elapsed() < APPS_LIMIT
-        {
-            return Ok(Arc::clone(list));
-        }
-        let list = Arc::new(apps::list()?);
-        self.apps = Some((Instant::now(), Arc::clone(&list)));
-        Ok(list)
-    }
-
     pub(super) fn find_app(&mut self, name: &str) -> Result<App> {
-        let list = self.apps()?;
+        let list = apps::known()?;
         apps::choose(name, &list).cloned().inspect_err(|error| {
             // A model may know which app the user means.
             self.name_unknown = matches!(error, Error::Failed(_));
@@ -424,9 +491,9 @@ impl Agent {
 
     pub(super) fn create_folder(&mut self, name: &str, place: Folder) -> Result<Outcome> {
         let path = files::check_new_folder(name, place)?;
-        // The user named it. Nothing can be overwritten.
+        // The user named it, or its translation. Nothing can be overwritten.
         let cleared = Verdict::MEDIUM
-            .clear(self.was_ordered(name))
+            .clear(self.said.is_some() || self.was_ordered(name))
             .ok_or_else(super::expired)?;
         self.begin_action(cleared)?;
         files::create_folder(&path)?;
@@ -595,6 +662,15 @@ fn calendar(weekday: u16, day: u16, month: u16, year: u16) -> String {
     format!("Today is {weekday}, {day} {month} {year}.")
 }
 
+/// Who is asked first.
+pub(super) fn order(cloud_first: bool) -> [Level; 2] {
+    if cloud_first {
+        [Level::Cloud, Level::Local]
+    } else {
+        [Level::Local, Level::Cloud]
+    }
+}
+
 fn is_unsure(answer: &str) -> bool {
     let answer = answer.to_lowercase();
     ["not sure", "don't know", "do not know", "cannot answer"]
@@ -626,8 +702,8 @@ fn spoken(command: &Command) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
     use std::sync::mpsc::{Receiver, channel};
+    use std::sync::{Arc, Mutex};
 
     use super::*;
     use crate::brain::View;
@@ -710,8 +786,8 @@ mod tests {
         (0..times)
             .map(|_| {
                 let brains = Brains {
-                    local: None,
                     cloud: Some(brain),
+                    ..Brains::default()
                 };
                 agent.answer("why is the sky blue", brains, false)
             })
@@ -746,6 +822,74 @@ mod tests {
     }
 
     #[test]
+    fn a_wrong_translation_does_nothing() {
+        struct Translator(&'static str);
+        impl Brain for Translator {
+            fn ready(&self) -> Result<()> {
+                Ok(())
+            }
+            fn next(&mut self, _: &View, _: &mut dyn FnMut(Status)) -> Result<String> {
+                Err(Error::failed("not used here."))
+            }
+            fn translate(&mut self, _: &str) -> Result<String> {
+                Ok(self.0.into())
+            }
+        }
+        let mut agent = Agent::new().unwrap();
+        let mut ask = |text: &str, english| {
+            let mut translator = Translator(english);
+            let mut brains = Brains {
+                local: Some(&mut translator),
+                ..Brains::default()
+            };
+            agent.said = None;
+            let language = Tongue::of(text).unwrap();
+            let done = agent.in_english(text, language, &mut brains);
+            (done, agent.said.clone(), agent.was_ordered("Login"))
+        };
+        // The rules know it, so nothing is translated and all of it counts.
+        let (done, said, ordered) = ask("క్రోమ్ ఓపెన్ చెయ్యి", "wrong");
+        assert_eq!(done.unwrap().unwrap(), "open chrome");
+        assert!(said.is_none() && ordered);
+        // A name counts if the user really said it.
+        let (done, said, ordered) = ask("ఈ పేజీలో లాగిన్ బటన్ నొక్కు", "click the login button");
+        assert_eq!(done.unwrap().unwrap(), "click the login button");
+        assert!(said.is_some() && ordered);
+        let (_, _, ordered) = ask("ఈ పేజీలో ఎర్ర బటన్ నొక్కు", "click the login button");
+        assert!(!ordered);
+        // "Do not" got lost.
+        let (done, said, _) = ask("ఈ ఫైల్‌ని డిలీట్ చెయ్యకు", "delete this file");
+        assert!(done.is_err() && said.is_none());
+        let (done, ..) = ask("ఈ ఫైల్‌ని డిలీట్ చెయ్యకు", "don't delete this file");
+        assert!(done.is_ok());
+    }
+
+    #[test]
+    fn the_user_decides_who_comes_first() {
+        let ask = |cloud_first, broken| {
+            let (mut local, mut cloud) = (
+                Several::new(&[("this PC", true)], 0),
+                Several::new(&[("a service", true)], broken),
+            );
+            let mut agent = Agent::with_prompt(Box::new(User::default())).unwrap();
+            let brains = Brains {
+                local: Some(&mut local),
+                cloud: Some(&mut cloud),
+                cloud_first,
+            };
+            let answer = agent.answer("why is the sky blue", brains, false);
+            let Ok(Outcome::Answer(text)) = answer else {
+                panic!("{answer:?}")
+            };
+            (text, cloud.told.len())
+        };
+        assert_eq!(ask(false, 0), ("from this PC".into(), 0));
+        assert_eq!(ask(true, 0), ("from a service".into(), 1));
+        // Without an answer from there, such as without internet.
+        assert_eq!(ask(true, 1), ("from this PC".into(), 1));
+    }
+
+    #[test]
     fn a_block_or_a_stop_never_leads_to_another_service() {
         for error in [Error::refused("Private Mode is on."), Error::Stopped] {
             let user = User::default();
@@ -764,8 +908,8 @@ mod tests {
         for broken in [0, 0, 1, 1] {
             brain.broken = broken;
             let brains = Brains {
-                local: None,
                 cloud: Some(&mut brain),
+                ..Brains::default()
             };
             agent.answer("and then", brains, false).unwrap();
         }

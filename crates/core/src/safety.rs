@@ -22,12 +22,20 @@ pub struct Verdict {
     pub reason: &'static str,
     /// High only because nobody knows what it does.
     unclear: bool,
+    /// It cannot be taken back: sending, deleting and so on. The user is
+    /// asked, also if nothing else needs a question any more.
+    sensitive: bool,
 }
 
 impl Verdict {
     pub const LOW: Self = Self::plain(Risk::Low);
     pub const MEDIUM: Self = Self::plain(Risk::Medium);
     const BLOCKED: Self = Self::plain(Risk::Blocked);
+
+    const MAY_SEND: Self = Self::sensitive("Enter here may send or submit something.");
+
+    const SENDS_OR_DELETES: Self =
+        Self::sensitive("It may send or delete something, and that cannot be taken back.");
 
     /// A page the user did not name. Its address could carry private text.
     pub const UNASKED_SITE: Self =
@@ -38,6 +46,7 @@ impl Verdict {
             risk,
             reason: "",
             unclear: false,
+            sensitive: false,
         }
     }
 
@@ -55,10 +64,26 @@ impl Verdict {
         }
     }
 
+    const fn sensitive(reason: &'static str) -> Self {
+        Self {
+            sensitive: true,
+            ..Self::high(reason)
+        }
+    }
+
     /// The user said "click" and exactly this name, so they know what it does.
     /// Sending, deleting and so on still count as High.
     pub fn named_by_user(self) -> Self {
         if self.unclear { Self::MEDIUM } else { self }
+    }
+
+    fn or_worse(self, other: Self) -> Self {
+        let weight = |v: &Self| (v.risk, v.sensitive, !v.unclear);
+        if weight(&other) > weight(&self) {
+            other
+        } else {
+            self
+        }
     }
 
     /// `from_command`: the user's own command clearly asked for this action.
@@ -75,9 +100,15 @@ impl Verdict {
         (!self.needs_approval(from_command)).then_some(Cleared(self.risk))
     }
 
-    /// Permission from the user's own answer, or from their setting.
+    /// Permission from the user's own answer.
     pub(crate) fn approved_by_user(self) -> Option<Cleared> {
         (self.risk != Risk::Blocked).then_some(Cleared(self.risk))
+    }
+
+    /// Permission from the setting that nothing needs a question. What
+    /// cannot be taken back still needs one.
+    pub(crate) fn allowed_by_setting(self) -> Option<Cleared> {
+        (!self.sensitive).then(|| self.approved_by_user()).flatten()
     }
 }
 
@@ -176,7 +207,8 @@ const BLOCKED_CLICKS: &[&str] = &[
     "run as different user",
 ];
 
-const HIGH_CLICKS: &[&str] = &[
+/// These cannot be taken back.
+const SENSITIVE_CLICKS: &[&str] = &[
     "send",
     "post",
     "submit",
@@ -193,8 +225,18 @@ const HIGH_CLICKS: &[&str] = &[
     "replace all",
     "empty recycle bin",
     "format",
-    "install",
     "uninstall",
+    "reset",
+    "transfer",
+    "firewall",
+    "real-time protection",
+    "tamper protection",
+    "windows security",
+    "defender",
+];
+
+const HIGH_CLICKS: &[&str] = &[
+    "install",
     "sign out",
     "log out",
     "logout",
@@ -204,7 +246,6 @@ const HIGH_CLICKS: &[&str] = &[
     "shut down",
     "shutdown",
     "restart",
-    "reset",
     "power off",
     "yes",
     "confirm",
@@ -213,12 +254,11 @@ const HIGH_CLICKS: &[&str] = &[
     "accept",
     "accept all",
     "i agree",
-    "transfer",
-    "firewall",
-    "real-time protection",
-    "tamper protection",
-    "windows security",
-    "defender",
+];
+
+/// They do what the text next to them says.
+const ANSWERS: &[&str] = &[
+    "yes", "ok", "confirm", "continue", "proceed", "allow", "accept", "agree", "do it",
 ];
 
 const PASSWORD_WORDS: &[&str] = &[
@@ -331,6 +371,24 @@ fn has_any(text: &str, list: &[&str]) -> bool {
     list.iter().any(|w| text.contains(&format!(" {w} ")))
 }
 
+/// Text recognition mixes up letters that look alike: "De1ete", "0K". Both
+/// sides are compared without that difference.
+fn has_any_drawn(text: &str, list: &[&str]) -> bool {
+    let alike = |text: &str| -> String {
+        let letters = text.chars().map(|c| match c {
+            '1' | 'i' | '|' | '!' => 'l',
+            '0' => 'o',
+            '5' => 's',
+            '8' => 'b',
+            c => c,
+        });
+        letters.collect()
+    };
+    let text = alike(&words(&text.replace(['|', '!'], "l")));
+    list.iter()
+        .any(|w| text.contains(&format!(" {} ", alike(w))))
+}
+
 pub fn is_blocked_exe(exe: &str) -> bool {
     let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe).to_lowercase();
     BLOCKED_EXES.contains(&name.as_str())
@@ -411,11 +469,14 @@ pub fn click_risk(window: &WindowInfo, control: &Control) -> Verdict {
     if has_any(&control.name, BLOCKED_CLICKS) || (shell_window && names_a_shell(&control.name)) {
         return BLOCKED;
     }
+    if has_any(&control.name, SENSITIVE_CLICKS) {
+        return Verdict::SENDS_OR_DELETES;
+    }
     if has_any(&control.name, HIGH_CLICKS) {
-        return Verdict::high("It may send, delete, install or change something important.");
+        return Verdict::high("It may install or change something important.");
     }
     if window.exe == "sechealthui.exe" || has_any(&window.title, &["windows security"]) {
-        return Verdict::high("It may change your security settings.");
+        return Verdict::sensitive("It may change your security settings.");
     }
 
     let kind = control.kind.as_str();
@@ -461,13 +522,33 @@ pub fn check_click(window: &WindowInfo, control: &Control) -> Result<Verdict> {
     check_window(window)?;
     let verdict = click_risk(window, control);
     if verdict.risk == Risk::Blocked {
-        return Err(Error::refused(format!(
-            "Hukum never clicks \"{}\". Passwords, payments, captchas, administrator actions and \
-             terminals are blocked. Please do it yourself.",
-            control.name
-        )));
+        return Err(never_clicks(&control.name));
     }
     Ok(verdict)
+}
+
+fn never_clicks(name: &str) -> Error {
+    Error::refused(format!(
+        "Hukum never clicks \"{}\". Passwords, payments, captchas, administrator actions and \
+         terminals are blocked. Please do it yourself.",
+        name.trim()
+    ))
+}
+
+/// Can a button with this name be the answer to a question such as "Delete 5
+/// files?"
+pub fn is_answer(name: &str) -> bool {
+    ANSWERS.contains(&button_name(name).as_str())
+}
+
+/// "Yes" is as risky as the question it answers.
+pub fn with_question(verdict: Verdict, name: &str, question: &[&str]) -> Verdict {
+    let asks = |text: &&str| text.chars().count() <= 300 && has_any_drawn(text, SENSITIVE_CLICKS);
+    if is_answer(name) && verdict.risk != Risk::Blocked && question.iter().any(asks) {
+        verdict.or_worse(Verdict::SENDS_OR_DELETES)
+    } else {
+        verdict
+    }
 }
 
 /// A link to a video on YouTube only opens that video, whatever its name is.
@@ -480,9 +561,17 @@ pub fn check_video(window: &WindowInfo, page: &url::Url, link: &url::Url) -> Res
     Err(Error::refused("this is not a video on YouTube."))
 }
 
+/// Words in a picture that are clicked, or that are beside the place.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Drawn<'a> {
+    pub on: Option<&'a str>,
+    pub near: &'a [&'a str],
+}
+
 /// A click at a place in a picture. `under` is every control there. One bad
-/// control is enough: a harmless name on top may hide a "Pay" button.
-pub fn check_place(window: &WindowInfo, under: &[&Control]) -> Result<Verdict> {
+/// control is enough: a harmless name on top may hide a "Pay" button. The
+/// words that were read there count in the same way.
+pub fn check_place(window: &WindowInfo, under: &[&Control], drawn: Drawn) -> Result<Verdict> {
     check_window(window)?;
     let mut known = false;
     let mut worst = Verdict::LOW;
@@ -490,16 +579,41 @@ pub fn check_place(window: &WindowInfo, under: &[&Control]) -> Result<Verdict> {
         let verdict = check_click(window, control)?;
         let layout = !control.is_clickable();
         // Plain text and layout groups count only if their name is a warning.
-        if layout && !has_any(&control.name, HIGH_CLICKS) {
+        let warns =
+            || has_any(&control.name, HIGH_CLICKS) || has_any(&control.name, SENSITIVE_CLICKS);
+        if layout && !warns() {
             continue;
         }
         known |= !layout;
-        if verdict.risk > worst.risk {
-            worst = verdict;
+        worst = worst.or_worse(verdict);
+    }
+    // A whole sentence nearby is not the name of a button.
+    let short = |text: &&&str| text.split_whitespace().count() <= 5;
+    for text in drawn.near.iter().filter(short).chain(drawn.on.iter()) {
+        if has_any_drawn(text, BLOCKED_CLICKS) {
+            return Err(never_clicks(text));
+        }
+        if has_any_drawn(text, SENSITIVE_CLICKS) {
+            worst = worst.or_worse(Verdict::SENDS_OR_DELETES);
+        } else if has_any_drawn(text, HIGH_CLICKS) {
+            worst = worst.or_worse(Verdict::high(
+                "It may install or change something important.",
+            ));
         }
     }
+    if let (false, Some(text)) = (known, drawn.on) {
+        let name = button_name(text);
+        known = true;
+        worst = worst.or_worse(if SAFE_BUTTONS.contains(&name.as_str()) {
+            Verdict::LOW
+        } else if MEDIUM_BUTTONS.contains(&name.as_str()) {
+            Verdict::MEDIUM
+        } else {
+            Verdict::unclear("I do not know what this does.")
+        });
+    }
     // Files must only be selected, and a mouse click does just that.
-    Ok(if known {
+    Ok(if known || worst.risk == Risk::High {
         worst
     } else {
         Verdict::high("I cannot tell what is at this place in the window.")
@@ -596,7 +710,7 @@ pub fn check_keys(window: &WindowInfo, focus: Option<&Focus>, combo: &KeyCombo) 
     }
     match combo.rule {
         KeyRule::Anywhere => Ok(Verdict::LOW),
-        KeyRule::TextOnly => Ok(Verdict::high(
+        KeyRule::TextOnly => Ok(Verdict::sensitive(
             "Outside a text box this can change or delete files.",
         )),
         KeyRule::Activates => check_click(window, &focus.control),
@@ -608,8 +722,17 @@ pub fn check_keys(window: &WindowInfo, focus: Option<&Focus>, combo: &KeyCombo) 
         KeyRule::LineBreak if focus.control.class_name == "OmniboxViewViews" => Ok(Verdict::LOW),
         KeyRule::LineBreak if is_search_box(focus) => Ok(Verdict::LOW),
         KeyRule::LineBreak if is_file_name(window, focus) => Ok(Verdict::MEDIUM),
+        // Nothing is known about it, so it can also be the box of a chat.
+        KeyRule::LineBreak
+            if matches!(
+                focus.control.kind.as_str(),
+                "Custom" | "Document" | "Group" | "Pane" | "Window"
+            ) && !focus.is_text() =>
+        {
+            Ok(check_click(window, &focus.control)?.or_worse(Verdict::MAY_SEND))
+        }
         KeyRule::LineBreak if !focus.is_text() => check_click(window, &focus.control),
-        KeyRule::LineBreak => Ok(Verdict::high("Enter here may send or submit something.")),
+        KeyRule::LineBreak => Ok(Verdict::MAY_SEND),
     }
 }
 
@@ -692,7 +815,8 @@ mod tests {
         let page = window("chrome.exe", "Chrome_WidgetWin_1", "Shop");
         let place = |names: &[(&str, &str)]| {
             let list: Vec<Control> = names.iter().map(|(k, n)| control(0, k, n)).collect();
-            risk(check_place(&page, &list.iter().collect::<Vec<_>>()))
+            let list: Vec<&Control> = list.iter().collect();
+            risk(check_place(&page, &list, Drawn::default()))
         };
         assert_eq!(place(&[]), Risk::High);
         assert_eq!(place(&[("Pane", ""), ("Text", "Hello")]), Risk::High);
@@ -708,12 +832,73 @@ mod tests {
         );
         let mut secret = control(0, "Edit", "");
         secret.is_password = true;
-        assert!(refused(check_place(&page, &[&secret])));
+        assert!(refused(check_place(&page, &[&secret], Drawn::default())));
+    }
+
+    #[test]
+    fn words_in_a_picture_count_like_names() {
+        let game = window("canvas.exe", "Canvas", "Canvas");
+        let place = |on: Option<&str>, near: &[&str]| check_place(&game, &[], Drawn { on, near });
+        assert_eq!(risk(place(Some("Next"), &["Next"])), Risk::Low);
+        assert_eq!(risk(place(Some("Save"), &["Save"])), Risk::Medium);
+        let unknown = place(Some("Alpha"), &["Alpha"]).unwrap();
+        assert_eq!(unknown.risk, Risk::High);
+        assert_eq!(unknown.named_by_user(), Verdict::MEDIUM);
+        // The recognition mixes up letters, and that must not hide anything.
+        for text in ["Pay now", "8uy now", "Subscr1be"] {
+            assert!(refused(place(None, &[text])), "{text}");
+        }
+        for text in ["Delete", "De1ete", "DeIete", "SEND"] {
+            let verdict = place(None, &[text]).unwrap();
+            assert!(verdict.sensitive, "{text}");
+            assert_eq!(verdict.named_by_user(), verdict, "{text}");
+        }
+        // Nothing is known, and a long text is not a button.
+        let long = "You can delete this message later in the settings";
+        let verdict = place(None, &[long]).unwrap();
+        assert!(verdict.risk == Risk::High && !verdict.sensitive);
+    }
+
+    #[test]
+    fn what_cannot_be_taken_back_is_asked_even_if_nothing_else_is() {
+        let allowed = |verdict: Verdict| verdict.allowed_by_setting().is_some();
+        let click = |name: &str| click_risk(&notepad(), &control(0, "Button", name));
+        for name in ["Alpha", "Sign in", "Install", "Yes", "Save"] {
+            assert!(allowed(click(name)), "{name}");
+        }
+        for name in [
+            "Send",
+            "Delete",
+            "Don't save",
+            "Buy now",
+            "Empty Recycle Bin",
+        ] {
+            assert!(!allowed(click(name)), "{name}");
+        }
+        // "Yes" is as risky as its question.
+        let asked = |text: &str| with_question(click("Yes"), "Yes", &[text, "Yes", "No"]);
+        assert!(!allowed(asked(
+            "Are you sure you want to delete this file?"
+        )));
+        assert!(allowed(asked("Do you want to open the next page?")));
+        assert!(allowed(with_question(click("Save"), "Save", &["Delete"])));
+        let press = |keys: &str, focus: &Focus| {
+            check_keys(&explorer(), Some(focus), &parse_keys(keys).unwrap())
+        };
+        let file = press("delete", &focus("ListItem", "photo.jpg")).unwrap();
+        assert!(!allowed(file));
+        let chat = window("chrome.exe", "Chrome_WidgetWin_1", "Chat");
+        let enter = parse_keys("enter").unwrap();
+        for unknown in [focus("Edit", "Type a message"), focus("Pane", "")] {
+            assert!(!allowed(check_keys(&chat, Some(&unknown), &enter).unwrap()));
+        }
+        let search = check_keys(&chat, Some(&focus("Edit", "Search")), &enter);
+        assert!(allowed(search.unwrap()));
     }
 
     #[test]
     fn high_risk_names_always_need_approval() {
-        for name in HIGH_CLICKS.iter().copied().chain([
+        for name in HIGH_CLICKS.iter().chain(SENSITIVE_CLICKS).copied().chain([
             "&Delete",
             "Delete (Ctrl+D)",
             "Submit form",

@@ -38,7 +38,12 @@ pub struct ContextGraph {
     later: Option<Box<ContextGraph>>,
     /// Added for Hukum: the nodes where a name ends.
     named: Vec<bool>,
+    /// Added for Hukum: the tokens that go on with a word. After a name they are less likely by [`STUCK`].
+    inner: Vec<bool>,
 }
+
+/// Added for Hukum: "Hukum, play" is not the word "Hukumplay", also if it was said quickly.
+const STUCK: f32 = 4.0;
 
 impl ContextGraph {
     /// Build a context graph from raw prioritized text sources `(text, weight)` using `pieces` and `allowed_ids`.
@@ -83,6 +88,8 @@ impl ContextGraph {
             graph.named[end as usize] = true;
         }
         graph.later = Some(Box::new(later));
+        let goes_on = |piece: &String| !piece.starts_with(['\u{2581}', '<']) && piece.chars().any(char::is_alphanumeric);
+        graph.inner = pieces.iter().map(goes_on).collect();
         Some(graph)
     }
 
@@ -215,7 +222,7 @@ impl ContextGraph {
         }
 
         let named = vec![false; nodes.len()];
-        ContextGraph { nodes, root, later: None, named }
+        ContextGraph { nodes, root, later: None, named, inner: Vec::new() }
     }
 
     /// Advance from `state` on emitted non-blank `token_id`, returning `(next_state, logp_delta)`.
@@ -227,15 +234,16 @@ impl ContextGraph {
         };
         let own = self.nodes.len() as u16;
         let place = state as usize;
-        let from = if state >= own {
-            state - own
+        let (from, less) = if state >= own {
+            (state - own, 0.0)
         } else if self.named[place] && find_edge(&self.nodes[place].edges, token_id).is_none() {
-            0
+            let inner = self.inner.get(token_id as usize) == Some(&true);
+            (0, if inner { STUCK } else { 0.0 })
         } else {
             return self.step_here(state, token_id);
         };
         let (next, delta) = later.step_here(from, token_id);
-        (next + own, delta)
+        (next + own, delta - less)
     }
 
     #[inline]

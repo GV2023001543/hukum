@@ -1,8 +1,11 @@
-//! The file Hukum gets once, during setup: the local AI. A download can be cancelled and goes on later from the same place.
-//! A file only gets its real name after its checksum was right.
+//! The files Hukum gets once, during setup: the local AI and its eyes. Which
+//! ones depends on this computer. A download can be cancelled and goes on
+//! later from the same place. A file only gets its real name after its
+//! checksum was right.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 
@@ -11,6 +14,7 @@ use url::Url;
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::core::HSTRING;
 
+use crate::engine;
 use crate::privacy;
 use crate::types::{Error, Result};
 
@@ -27,48 +31,125 @@ pub struct Model {
     sha256: &'static str,
 }
 
-/// Understands requests and answers simple questions. Apache License 2.0.
-/// Measured: 42 of 45 easy facts were right. The small one had about 38.
-pub const LOCAL_AI: Model = Model {
-    name: "local AI",
-    title: "Qwen3.5 2B",
-    file: "Qwen3.5-2B-Q4_K_M.gguf",
-    url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf",
-    size: 1_280_835_840,
-    sha256: "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
+/// The local AI. All of them are Qwen models under the Apache License 2.0.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Set {
+    /// Understands requests and answers questions.
+    pub ai: Model,
+    /// Turns a picture into something the AI understands. Without this file
+    /// the AI works too, but it cannot look at the screen.
+    pub eyes: Model,
+}
+
+/// For a graphics card with 6 GB or more.
+pub static LARGE: Set = Set {
+    ai: Model {
+        name: "local AI",
+        title: "Qwen3.5 4B",
+        file: "Qwen3.5-4B-Q4_K_M.gguf",
+        url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf",
+        size: 2_740_937_888,
+        sha256: "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
+    },
+    eyes: Model {
+        name: "eyes of the local AI",
+        title: "Qwen3.5 4B",
+        file: "mmproj-Qwen3.5-4B-Q8_0.gguf",
+        url: "https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF/resolve/8d43d974efc48399cb58957ad49c8b26bf5a109c/mmproj-Qwen3.5-4B-Q8_0.gguf",
+        size: 366_894_560,
+        sha256: "5a5ba634d46f9888599963bfc52194eadf099e1efdbee46d71957d911cf62654",
+    },
 };
 
-/// For computers with less memory. Apache License 2.0.
-pub const SMALL_LOCAL_AI: Model = Model {
-    name: "local AI",
-    title: "Qwen3.5 0.8B",
-    file: "Qwen3.5-0.8B-Q4_K_M.gguf",
-    url: "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-Q4_K_M.gguf",
-    size: 532_517_120,
-    sha256: "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
+/// Measured: 42 of 45 easy facts were right. The small one had about 38.
+pub static NORMAL: Set = Set {
+    ai: Model {
+        name: "local AI",
+        title: "Qwen3.5 2B",
+        file: "Qwen3.5-2B-Q4_K_M.gguf",
+        url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf",
+        size: 1_280_835_840,
+        sha256: "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
+    },
+    eyes: Model {
+        name: "eyes of the local AI",
+        title: "Qwen3.5 2B",
+        file: "Qwen3.5-2B.mmproj-Q8_0.gguf",
+        url: "https://huggingface.co/mradermacher/Qwen3.5-2B-GGUF/resolve/064259e76b8b1f0ab1b0f5d948f58cf911507933/Qwen3.5-2B.mmproj-Q8_0.gguf",
+        size: 364_664_384,
+        sha256: "526dbf85f350baf3a5107b1f14e629e94571c7cbab4277476fbdaaa8c4a31a64",
+    },
 };
+
+/// For computers with less memory.
+pub static SMALL: Set = Set {
+    ai: Model {
+        name: "local AI",
+        title: "Qwen3.5 0.8B",
+        file: "Qwen3.5-0.8B-Q4_K_M.gguf",
+        url: "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-Q4_K_M.gguf",
+        size: 532_517_120,
+        sha256: "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
+    },
+    eyes: Model {
+        name: "eyes of the local AI",
+        title: "Qwen3.5 0.8B",
+        file: "mmproj-Qwen3.5-0.8B-Q8_0.gguf",
+        url: "https://huggingface.co/ggml-org/Qwen3.5-0.8B-GGUF/resolve/1c0b5292de5ccd62235595d1557c0d70d46c3d9d/mmproj-Qwen3.5-0.8B-Q8_0.gguf",
+        size: 115_923_616,
+        sha256: "6c956be1be0cedf25f0c0452c0ec3d084608a5207ffca064f28ced88ace4d84d",
+    },
+};
+
+/// The best one first.
+static ALL: [&Set; 3] = [&LARGE, &NORMAL, &SMALL];
 
 /// Earlier versions downloaded their speech model.
 const OLD: [&str; 2] = ["ggml-base.en.bin", "ggml-base.en.part"];
 
+/// Which one fits a computer with this much memory, and this much on its
+/// graphics card. In bytes.
+fn fitting(memory: u64, card: u64) -> &'static Set {
+    const GB: u64 = 1_000_000_000;
+    if memory >= 12 * GB && card >= 57 * GB / 10 {
+        &LARGE
+    } else if memory >= 11 * GB || (memory >= 7 * GB && card >= 38 * GB / 10) {
+        &NORMAL
+    } else {
+        &SMALL
+    }
+}
+
+/// The local AI for this computer.
+pub fn wanted() -> &'static Set {
+    static SET: OnceLock<&Set> = OnceLock::new();
+    SET.get_or_init(|| fitting(engine::total_memory(), engine::card_memory()))
+}
+
+/// The one that can work now. After new memory or a new graphics card, the
+/// old one goes on until the better one is here.
+pub fn usable() -> Option<&'static Set> {
+    let not_too_large = ALL.iter().copied().skip_while(|set| *set != wanted());
+    not_too_large.into_iter().find(|set| set.ai.is_ready())
+}
+
 /// Give the user back the space of files that nothing needs any more.
-pub fn remove_old() {
+pub fn remove_unused() {
     if let Ok(folder) = folder() {
         for file in OLD {
             let _ = std::fs::remove_file(folder.join(file));
         }
     }
+    if wanted().ai.is_ready() {
+        remove_others();
+    }
 }
 
-/// Below this much memory the small one is used.
-const ENOUGH_MEMORY: u64 = 11_000_000_000;
-
-/// The local AI that fits this computer.
-pub fn local_ai() -> &'static Model {
-    if crate::engine::total_memory() >= ENOUGH_MEMORY {
-        &LOCAL_AI
-    } else {
-        &SMALL_LOCAL_AI
+/// The AI that was right for this computer before.
+pub fn remove_others() {
+    for set in ALL.iter().filter(|set| **set != wanted()) {
+        let _ = set.ai.delete();
+        let _ = set.eyes.delete();
     }
 }
 
@@ -494,11 +575,31 @@ mod tests {
     }
 
     #[test]
+    fn memory_and_graphics_card_decide_which_model_fits() {
+        const GB: u64 = 1_000_000_000;
+        let title = |memory, card| fitting(memory * GB, card * GB / 10).ai.title;
+        // A computer with 16 GB: without a card, with 4 GB and with 8 GB.
+        assert_eq!(title(16, 0), "Qwen3.5 2B");
+        assert_eq!(title(16, 41), "Qwen3.5 2B");
+        assert_eq!(title(16, 85), "Qwen3.5 4B");
+        // With 8 GB, only a card makes room for the normal one.
+        assert_eq!(title(8, 0), "Qwen3.5 0.8B");
+        assert_eq!(title(8, 41), "Qwen3.5 2B");
+        assert_eq!(title(8, 85), "Qwen3.5 2B");
+        assert_eq!(title(4, 0), "Qwen3.5 0.8B");
+        // Without an answer from Windows.
+        assert_eq!(title(0, 0), "Qwen3.5 0.8B");
+    }
+
+    #[test]
     fn a_download_stays_at_the_known_site() {
         let may = |url: &str| privacy::may_download(&Url::parse(url).unwrap());
-        for model in [&LOCAL_AI, &SMALL_LOCAL_AI] {
+        let mut names = Vec::new();
+        for model in ALL.iter().flat_map(|set| [&set.ai, &set.eyes]) {
             assert!(may(model.url));
             assert!(model.sha256.len() == 64 && model.url.ends_with(model.file));
+            assert!(!names.contains(&model.file), "one file for each name");
+            names.push(model.file);
         }
         assert!(may("https://us.aws.cdn.hf.co/file"));
         for url in [

@@ -5,6 +5,7 @@
 
 mod downloads;
 mod ears;
+mod frame;
 mod glass;
 mod pages;
 mod prompt;
@@ -21,7 +22,7 @@ use hukum_core::engine::Engine;
 use hukum_core::privacy::{Choices, Gate};
 use hukum_core::types::{Error, Result};
 use hukum_core::voice::Mouth;
-use hukum_core::{log, models, stop, window};
+use hukum_core::{intent, log, models, stop, tongue, window};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
@@ -43,6 +44,7 @@ struct Hukum {
     choices: Mutex<Choices>,
     /// The same as in `choices`, for the task that runs now.
     never_ask: Arc<AtomicBool>,
+    may_look: Arc<AtomicBool>,
     engine: Arc<Engine>,
     waiting: Arc<Waiting>,
     worker: Worker,
@@ -90,6 +92,7 @@ impl Hukum {
         self.gate.set_agreed(new.services.agreed_origins());
         self.gate.set_private_mode(new.private_mode);
         self.never_ask.store(new.never_ask, SeqCst);
+        self.may_look.store(new.look, SeqCst);
         *choices = new;
         Ok(())
     }
@@ -130,43 +133,6 @@ fn calm(app: &AppHandle, text: &str) {
 
 // ----- Spoken requests -----
 
-const STOP: &[&str] = &[
-    "stop",
-    "stop it",
-    "stop that",
-    "cancel",
-    "cancel that",
-    "never mind",
-    "nevermind",
-    "quiet",
-    "be quiet",
-    "enough",
-    "that's enough",
-    "forget it",
-    "wait stop",
-    "no stop",
-];
-const NUMBERS: &[&str] = &[
-    "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
-    "twelve",
-];
-
-/// "Three", "number 3" and "the third" answer "Which one?".
-fn number(text: &str) -> Option<usize> {
-    let text = text.to_lowercase();
-    let word = text
-        .trim_start_matches("number ")
-        .trim_start_matches("click ")
-        .trim_matches(|c: char| !c.is_alphanumeric());
-    let named = NUMBERS.iter().position(|name| *name == word);
-    word.parse().ok().or(named.map(|at| at + 1))
-}
-
-fn is_word(text: &str, words: &[&str]) -> bool {
-    let text = text.to_lowercase();
-    words.contains(&text.trim_matches(|c: char| !c.is_alphanumeric()))
-}
-
 /// The user said this after the name, or after pressing the button.
 fn heard(app: &AppHandle, rest: Option<&str>) {
     let hukum = app.state::<Hukum>();
@@ -181,7 +147,10 @@ fn heard(app: &AppHandle, rest: Option<&str>) {
     }
     log::voice("request heard");
     stage::appear(app);
-    if is_word(text, STOP) {
+    // The few words that are no request, in any language.
+    let word = tongue::english(text, &[]);
+    let word = word.as_deref().unwrap_or(text);
+    if intent::is_stop(word) {
         stop::stop_now();
         hukum.mouth.stop();
         phase(
@@ -199,21 +168,15 @@ fn heard(app: &AppHandle, rest: Option<&str>) {
     if let Some(open) = hukum.waiting.shown() {
         match open.kind {
             "text" => hukum.waiting.answer_text(open.id, text.into()),
-            "resume"
-                if is_word(
-                    text,
-                    &["yes", "continue", "go on", "yes continue", "resume"],
-                ) =>
-            {
-                hukum.waiting.answer(open.id, true);
+            "resume" if let Some(yes) = intent::yes_or_no(word) => {
+                hukum.waiting.answer(open.id, yes);
             }
-            "resume" if is_word(text, &["no"]) => hukum.waiting.answer(open.id, false),
             // Something risky needs a click, not a voice in the room.
             _ => return phase(app, "working", "Please answer on the screen."),
         }
         return phase(app, "working", "");
     }
-    let picked = number(text).filter(|_| hukum.worker.has_list.load(SeqCst));
+    let picked = intent::chosen_number(word).filter(|_| hukum.worker.has_list.load(SeqCst));
     let job = match picked {
         Some(number) => Job::Pick {
             number,
@@ -286,6 +249,7 @@ fn asked(app: &AppHandle, question: &prompt::Shown) {
 
 /// Called by the worker at the end of a task.
 fn finished(app: &AppHandle, shown: worker::Shown, by_voice: bool) {
+    frame::hide(app);
     stage::appear(app);
     phase(app, "idle", "");
     let (message, state) = (shown.message.clone(), shown.state);
@@ -388,13 +352,14 @@ fn set_up(app: &AppHandle) -> tauri::Result<()> {
     // It starts in the background and starts again by itself after a crash.
     let engine = Arc::new(Engine::start(
         Engine::folder(),
-        models::local_ai(),
+        models::usable,
         Box::new(local::warm_up),
     ));
     let downloads = Downloads::default();
     let needs_setup = !downloads.is_complete() && !choices.setup_seen;
     let (hotkey, wake) = (choices.hotkey.clone(), choices.wake);
     let never_ask = Arc::new(AtomicBool::new(choices.never_ask));
+    let may_look = Arc::new(AtomicBool::new(choices.look));
     app.manage(Hukum {
         worker: worker::start(
             app.clone(),
@@ -402,11 +367,13 @@ fn set_up(app: &AppHandle) -> tauri::Result<()> {
             Arc::clone(&engine),
             Arc::clone(&waiting),
             Arc::clone(&never_ask),
+            Arc::clone(&may_look),
         ),
         ears: Ears::new(),
         gate,
         choices: Mutex::new(choices),
         never_ask,
+        may_look,
         engine,
         waiting,
         mouth,
@@ -480,6 +447,8 @@ fn main() {
             pages::answer,
             pages::answer_text,
             pages::set_never_ask,
+            pages::set_look,
+            pages::set_cloud_first,
             pages::settings,
             pages::local_status,
             pages::local_retry,
@@ -503,6 +472,7 @@ fn main() {
             ears::stop_listening,
             ears::set_wake,
             ears::set_speak,
+            ears::set_languages,
             ears::open_mic_settings,
             downloads::models_state,
             downloads::model_get,
@@ -532,23 +502,5 @@ fn main() {
         .run(tauri::generate_context!());
     if result.is_err() {
         std::process::exit(1);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn numbers_and_stop_words() {
-        for (text, wanted) in [
-            ("Three.", Some(3)),
-            ("number 12", Some(12)),
-            ("Click two", Some(2)),
-            ("open three", None),
-        ] {
-            assert_eq!(number(text), wanted, "{text}");
-        }
-        assert!(is_word("Never mind.", STOP) && !is_word("stop the music", STOP));
     }
 }

@@ -2,7 +2,7 @@ import { find, invoke, words } from "./common.js";
 import { Orb } from "./orb.js";
 import { showModels, type Local, type Model } from "./models.js";
 
-interface Settings { wake: boolean; speak: boolean }
+interface Settings { wake: boolean; speak: boolean; languages: string[] }
 
 const get = find<HTMLButtonElement>("get");
 const later = find<HTMLButtonElement>("later");
@@ -14,15 +14,19 @@ const left = (): Model[] => models.filter((model) => !model.ready);
 const busy = (): boolean => models.some((model) => model.busy);
 const done = (): boolean => models.length > 0 && left().length === 0 && !busy();
 
-/** The file is here, and now its program loads it. */
+/** Hukum works with the first file. The second one gives it eyes. */
+const works = (): boolean => models[0]?.ready === true;
+
 function shown(): void {
   orb.set(busy() ? "working" : "idle");
-  find("title").textContent = done() ? (local?.ready ? "Hukum is ready" : local?.problem ? "The AI did not start" : "Almost ready") : busy() ? "Hukum is getting its AI" : "Hukum needs one file, once";
+  find("title").textContent = done() ? (local?.ready ? "Hukum is ready" : local?.problem ? "The AI did not start" : "Almost ready") : works() ? "Hukum works already" : busy() ? "Hukum is getting its AI" : "Hukum needs two files, once";
   find("about").textContent = done() && !local?.ready
     ? local?.text ?? "The AI starts now. That takes a few seconds."
     : done()
     ? "Say “Hukum” and then what you want, such as: Hukum, open Notepad."
-    : "It stays on this PC and comes from huggingface.co. The download sends nothing about you.";
+    : works()
+    ? "Say “Hukum” and then what you want. With the second file it can also see the screen."
+    : "They stay on this PC and come from huggingface.co. The download sends nothing about you.";
   find("hint").textContent = busy()
     ? "You can close this window. The download goes on, also after a restart."
     : left().some((model) => model.problem) ? "Hukum tries again by itself." : "";
@@ -71,4 +75,8 @@ for (const name of ["wake", "speak"] as const) {
 void invoke<Settings>("settings").then((now) => {
   find<HTMLInputElement>("wake").checked = now.wake;
   find<HTMLInputElement>("speak").checked = now.speak;
+  const more = ["Telugu", "Hindi"].filter((name) => now.languages.includes(name.toLowerCase()));
+  find("spoken").textContent = more.length === 0
+    ? "You can speak English. Telugu and Hindi are in the settings."
+    : `You can speak English${more.length > 1 ? "," : " or"} ${more.join(" or ")}.`;
 });

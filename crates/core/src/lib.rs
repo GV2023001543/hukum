@@ -20,12 +20,14 @@ pub mod limits;
 pub mod log;
 pub mod media;
 pub mod models;
+pub mod ocr;
 pub mod privacy;
 pub mod prompt;
 pub mod router;
 pub mod safety;
 pub mod screen;
 pub mod stop;
+pub mod tongue;
 pub mod types;
 pub mod verify;
 #[cfg(feature = "voice")]

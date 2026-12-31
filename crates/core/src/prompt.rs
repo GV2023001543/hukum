@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::types::WindowId;
+use crate::types::{Bounds, WindowId};
 
 /// An approval question expires after this long.
 pub const APPROVAL_LIMIT: Duration = Duration::from_secs(60);
@@ -39,6 +39,8 @@ pub struct Request {
     /// For example `click "Send"`.
     pub action: String,
     pub reason: &'static str,
+    /// Hukum always asks before this, also if the user turned questions off.
+    pub always_asked: bool,
 }
 
 /// News during a task. No answer is needed.
@@ -46,10 +48,16 @@ pub struct Request {
 pub enum Status {
     /// This AI gets a request now. The user must see if it is in the cloud.
     Asking(Who),
+    /// Hukum takes a picture of this part of the screen. The user must see it.
+    Looking(Bounds),
+    /// The next click goes here. Words cannot say where that is.
+    Pointing(Bounds),
     /// The AI service is busy. Trying again after this long.
     Waiting(Duration),
     /// The next action.
     Step(String),
+    /// The local AI translated the request into this English one.
+    Meant(String),
 }
 
 pub trait Prompt: Send {

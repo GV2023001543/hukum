@@ -13,7 +13,10 @@
       <section>
         <h2>Voice</h2>
         <label class="toggle">Listen for “Hukum” <input type="checkbox" id="wake" role="switch" /></label>
-        <p class="soft">The microphone stays on while this is on. Your voice is recognized on this PC and never sent or saved. Speak English.</p>
+        <p class="soft">The microphone stays on while this is on. Your voice is recognized on this PC and never sent or saved.</p>
+        <label class="toggle">Understand Telugu <input type="checkbox" id="telugu" role="switch" /></label>
+        <label class="toggle">Understand Hindi <input type="checkbox" id="hindi" role="switch" /></label>
+        <p class="soft">Hukum always understands English. You can change the language with every request, or mix them. The AI on this PC answers in English.</p>
         <label class="toggle">Answer with a voice when you speak <input type="checkbox" id="speak" role="switch" /></label>
         <div class="row" id="mic-line" hidden><p class="bad" id="mic-why"></p><button id="mic-fix">Microphone settings</button></div>
         <p class="result" id="voice-result" role="status"></p>
@@ -21,13 +24,20 @@
       <section>
         <h2>Permissions</h2>
         <label class="toggle">Do everything without asking <input type="checkbox" id="never-ask" role="switch" /></label>
-        <p class="soft">While this is off, Hukum asks before it sends, deletes, installs or changes something important. While it is on, it does all of that at once, even if it misheard you.</p>
-        <p class="soft">Hukum never touches passwords, payments, terminals and administrator windows.</p>
+        <p class="soft">While this is off, Hukum asks before it installs or changes something important. While it is on, it does that at once, even if it misheard you.</p>
+        <p class="soft">Hukum always asks before it sends or deletes something. It never touches passwords, payments, terminals and administrator windows.</p>
         <p class="result" id="never-ask-result" role="status"></p>
       </section>
       <section>
+        <h2>Screen</h2>
+        <label class="toggle">Look at the screen when needed <input type="checkbox" id="look" role="switch" /></label>
+        <p class="soft">Hukum first reads the names of buttons and texts, as a screen reader does. If a window does not tell them, or if you ask what is on the screen, it takes a picture. A blue frame and an eye show you when it looks.</p>
+        <p class="soft">The AI on this PC looks at the picture, and it is never saved. A picture of the whole screen never leaves this PC.</p>
+        <p class="result" id="look-result" role="status"></p>
+      </section>
+      <section>
         <h2>On this PC</h2>
-        <p class="soft">Simple requests and short questions stay on this PC. The file comes from huggingface.co. The download sends nothing about you, and it also works in Private Mode.</p>
+        <p class="soft">This AI understands your requests, answers short questions and looks at the screen, also without internet. Its files come from huggingface.co. The download sends nothing about you, and it also works in Private Mode.</p>
         <div id="models"></div>
         <p class="result soft" id="local-result" role="status"></p>
         <button id="local-again" hidden>Start it again</button>
@@ -35,7 +45,7 @@
       <section id="private-section">
         <h2>Private Mode</h2>
         <label class="toggle">Never use the cloud AI <input type="checkbox" id="private" role="switch" /></label>
-        <p class="soft">The AI on this PC always comes first. The cloud AI only helps when that one could not do something, or when you ask for it.</p>
+        <p class="soft">The cloud AI only helps when the AI on this PC could not do something, when you ask for it, or when you let it work first below.</p>
         <p class="soft">While this is on, nothing is sent to the cloud AI. Websites and apps that you ask Hukum to open still use the internet.</p>
         <div class="consent" id="consent" hidden>
           <p id="consent-text"></p>
@@ -51,8 +61,13 @@
         <p class="soft">If the AI on this PC cannot do something, Hukum asks the service you choose here. Each one needs your consent, a key and a test first.</p>
         <p id="active" role="status"></p>
         <div class="choose">
-          <label for="first">Ask first</label><select id="first"></select>
-          <label for="then">If that one does not answer</label><select id="then"></select>
+          <label for="first">Service</label><select id="first"></select>
+          <label for="then">If it does not answer</label><select id="then"></select>
+          <label for="order">Who works first</label>
+          <select id="order">
+            <option value="local">The AI on this PC. The service only helps</option>
+            <option value="cloud">The service. This PC goes on without internet</option>
+          </select>
         </div>
         <p class="result" id="choose-result" role="status"></p>
         <div id="services"></div>

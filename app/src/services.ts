@@ -5,10 +5,11 @@ interface Service {
   id: string; name: string; company: string; data: string; key_page: string; needs_key: boolean; takes_key: boolean; has_key: boolean;
   model: string; usual_model: string; base: string; local: boolean; agreed: boolean; consent: string; checked: Checked | null;
 }
-interface List { private: boolean; first: string | null; then: string | null; services: Service[] }
+interface List { private: boolean; cloud_first: boolean; first: string | null; then: string | null; services: Service[] }
 
 const first = find<HTMLSelectElement>("first");
 const then = find<HTMLSelectElement>("then");
+const order = find<HTMLSelectElement>("order");
 const rows = new Map<string, (all: List, service: Service) => void>();
 
 const place = (service: Service): string => (service.local ? "on this PC" : "in the cloud");
@@ -212,7 +213,8 @@ export async function showServices(): Promise<void> {
   const usable = all.services.filter((s) => (complete(s) && s.checked) || s.id === all.first || s.id === all.then);
   choices(first, "Nobody, only the AI on this PC", all.first, usable);
   choices(then, "Nobody, ask me first", all.then, usable.filter((s) => s.id !== all.first));
-  then.disabled = !all.first;
+  then.disabled = order.disabled = !all.first;
+  order.value = all.cloud_first ? "cloud" : "local";
 
   const active = all.services.find((s) => s.id === all.first);
   const line = find("active");
@@ -221,7 +223,8 @@ export async function showServices(): Promise<void> {
     const missing =
       all.private && !active.local ? " Private Mode is on, so it is not asked." :
       complete(active) ? "" : ` It is not asked yet: ${state(all, active).toLowerCase()}.`;
-    line.textContent = `Now: the AI on this PC, then ${active.name} with ${active.model || "no model"}, ${place(active)}.${missing}`;
+    const service = `${active.name} with ${active.model || "no model"}, ${place(active)}`;
+    line.textContent = `Now: ${all.cloud_first ? `${service}, then the AI on this PC` : `the AI on this PC, then ${service}`}.${missing}`;
   }
 }
 
@@ -232,6 +235,7 @@ async function choose(): Promise<void> {
   try {
     const second = then.value === first.value ? "" : then.value;
     await invoke("choose_services", { first: first.value || null, then: second || null });
+    await invoke("set_cloud_first", { on: order.value === "cloud" });
   } catch (error) {
     result.className = "result bad";
     result.textContent = words(error);
@@ -240,3 +244,4 @@ async function choose(): Promise<void> {
 }
 first.addEventListener("change", () => void choose());
 then.addEventListener("change", () => void choose());
+order.addEventListener("change", () => void choose());

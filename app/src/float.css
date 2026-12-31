@@ -36,7 +36,7 @@ html, body { background: transparent; overflow: hidden; }
 #words { display: block; overflow: hidden; text-overflow: ellipsis; text-shadow: 0 1px 2px rgb(0 0 0 / 0.55); }
 #text { width: 230px; height: 28px; padding: 0; border: 0; outline: 0; background: none; font-size: 1rem; user-select: text; text-shadow: 0 1px 2px rgb(0 0 0 / 0.55); }
 #text::placeholder { color: #fff; opacity: 0.85; }
-#sending { flex: none; color: #8fe0ff; }
+#sending, #looking { flex: none; color: #8fe0ff; }
 #go { flex: none; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; background: rgb(255 255 255 / 0.92); color: #1b2a4a; transition: transform 0.12s; }
 #go:hover { transform: scale(1.08); }
 

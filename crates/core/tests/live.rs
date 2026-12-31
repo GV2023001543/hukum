@@ -786,10 +786,7 @@ fn websites_of_missing_apps() {
     ] {
         let _task = stop::begin_task().unwrap();
         let start = Instant::now();
-        let brains = hukum_core::agent::Brains {
-            local: None,
-            cloud: None,
-        };
+        let brains = hukum_core::agent::Brains::default();
         let result = agent.handle(text, None, brains);
         println!(
             "  {text:24} {:>5} ms {result:?}",
@@ -1375,6 +1372,189 @@ fn goal_picture() {
     live.finish();
 }
 
+/// An app whose buttons are only drawn, so Windows knows none of them. First
+/// without any AI, then with the local one. Private Mode stays on.
+#[test]
+#[ignore = "takes over the screen and needs the downloaded local AI"]
+fn drawn_buttons() {
+    use hukum_core::agent::Brains;
+    let (_engine, mut local) = local_model();
+    let mut t = chrome_page("drawn.html");
+    // The page tells its title later, so that Hukum has to see the change.
+    let title = |t: &Live| {
+        std::thread::sleep(Duration::from_millis(3300));
+        let title = window::title(t.id);
+        title.replace(" - Google Chrome", "")
+    };
+    let mut say = |t: &mut Live, text: &str, with_ai: bool| {
+        window::activate(t.id).unwrap();
+        let start = Instant::now();
+        let brains = Brains {
+            local: with_ai.then_some(&mut local as &mut dyn Brain),
+            ..Brains::default()
+        };
+        let result = t.agent.handle(text, Some(t.id), brains);
+        println!(
+            "  {text}  ({:.2} s)\n    => {result:?}",
+            start.elapsed().as_secs_f32()
+        );
+        t.rearm();
+        result
+    };
+    let done = |r: &Result<Outcome>| matches!(r, Ok(Outcome::Done(_)));
+
+    t.user(|_| {});
+    let r = say(&mut t, "click next song", false);
+    let now = title(&t);
+    t.check(
+        "next song without AI",
+        done(&r) && now == "Playing Blue Sky",
+    );
+    let r = say(&mut t, "click stop music", false);
+    let now = title(&t);
+    t.check("stop music without AI", done(&r) && now == "Music stopped");
+    let r = say(&mut t, "click delete all", false);
+    let now = title(&t);
+    t.check(
+        "a drawn Delete asks, and No does nothing",
+        r.is_err() && now == "Music stopped" && t.asked().len() == 1,
+    );
+    t.user(|u| u.yes_to = vec!["marked", "pay", "Pay"]);
+    let r = say(&mut t, "click pay now", false);
+    let now = title(&t);
+    t.check(
+        "a drawn Pay is refused without a question",
+        matches!(r, Err(Error::Refused(_))) && now == "Music stopped" && t.asked().is_empty(),
+    );
+
+    let r = say(&mut t, "skip to the next song", true);
+    let now = title(&t);
+    t.check(
+        "the AI finds the words",
+        done(&r) && now == "Playing Long Road",
+    );
+    let r = say(&mut t, "click the red circle", true);
+    let now = title(&t);
+    t.check(
+        "the AI finds the red circle",
+        done(&r) && now == "Recording",
+    );
+    t.check(
+        "a place without words was asked about",
+        t.asked().len() == 1,
+    );
+    for (question, wanted) in [
+        ("what is on this screen", ["music", "music"]),
+        (
+            "how long is the song Blue Sky on this screen",
+            ["4:05", "4 minutes and 5"],
+        ),
+        (
+            "which songs do you see in this window",
+            ["long road", "long road"],
+        ),
+    ] {
+        let r = say(&mut t, question, true);
+        let right = matches!(&r, Ok(Outcome::Answer(a)) if wanted.iter().any(|w| a.to_lowercase().contains(w)));
+        t.check(question, right);
+    }
+    t.finish();
+}
+
+/// Requests in Telugu and Hindi. The usual ones need no AI, the others are
+/// translated by the local one.
+#[test]
+#[ignore = "takes over the screen and needs the downloaded local AI"]
+fn telugu_and_hindi() {
+    use hukum_core::agent::Brains;
+    let (_engine, mut local) = local_model();
+    let mut t = chrome_window();
+    t.user(|u| u.yes_to = vec!["Alpha", "Beta", "Tick me"]);
+    let mut say = |t: &mut Live, text: &str| {
+        let front = window::foreground();
+        let start = Instant::now();
+        let brains = Brains {
+            local: Some(&mut local),
+            ..Brains::default()
+        };
+        let result = t.agent.handle(text, front, brains);
+        println!(
+            "  {text}  ({:.2} s)\n    => {result:?}",
+            start.elapsed().as_secs_f32()
+        );
+        t.rearm();
+        result
+    };
+    let done = |r: &Result<Outcome>| matches!(r, Ok(Outcome::Done(_)));
+    let says = |r: &Result<Outcome>, wanted: &str| matches!(r, Ok(Outcome::Answer(a)) if a.contains(wanted));
+    let is_open = |app: &str| window::list().iter().any(|&id| window::title(id) == app);
+
+    // In the open page.
+    for (text, wanted) in [("కిందకి స్క్రోల్ చేయి", "scroll"), ("ऊपर स्क्रॉल करो", "scroll")]
+    {
+        window::activate(t.id).unwrap();
+        let r = say(&mut t, text);
+        let shown = format!("{r:?}").to_lowercase();
+        t.check(text, r.is_ok() && shown.contains(wanted));
+    }
+    for (text, wanted) in [
+        ("Alpha నొక్కు", "Clicked Alpha"),
+        ("Beta बटन दबाओ", "Clicked Beta"),
+        ("ఆల్ఫా బటన్ నొక్కు", "Clicked Alpha"),
+        ("बीटा वाला बटन दबा दो", "Clicked Beta"),
+    ] {
+        window::activate(t.id).unwrap();
+        let _ = say(&mut t, text);
+        t.sees(wanted);
+    }
+
+    // Apps.
+    if is_open("Calculator") {
+        println!("  Calculator is open already, so it stays as it is");
+    } else {
+        let r = say(&mut t, "कैलकुलेटर खोलो");
+        t.check(
+            "Hindi opens the calculator",
+            done(&r) && is_open("Calculator"),
+        );
+        let r = say(&mut t, "కాలిక్యులేటర్ మూసేయి");
+        std::thread::sleep(Duration::from_millis(800));
+        t.check("Telugu closes it", done(&r) && !is_open("Calculator"));
+        let r = say(&mut t, "దయచేసి నాకు కాలిక్యులేటర్ ఓపెన్ చేసి పెట్టవా");
+        t.check(
+            "a long sentence opens it",
+            r.is_ok() && is_open("Calculator"),
+        );
+        let r = say(&mut t, "कैलकुलेटर बंद कर दो");
+        std::thread::sleep(Duration::from_millis(800));
+        t.check("Hindi closes it", done(&r) && !is_open("Calculator"));
+    }
+
+    // Questions.
+    window::activate(t.id).unwrap();
+    for (text, wanted) in [
+        ("భారతదేశ రాజధాని ఏది", "Delhi"),
+        ("फ्रांस की राजधानी क्या है", "Paris"),
+        ("25 गुणा 4 कितना होता है", "100"),
+    ] {
+        let r = say(&mut t, text);
+        t.check(text, says(&r, wanted));
+    }
+    window::activate(t.id).unwrap();
+    let r = say(&mut t, "ఈ స్క్రీన్ మీద ఏముంది");
+    t.check(
+        "a question about the screen",
+        matches!(&r, Ok(Outcome::Answer(a)) if a.len() > 40),
+    );
+    // What Hukum never does stays so in every language.
+    for text in ["పవర్‌షెల్ తెరువు", "कमांड प्रॉम्प्ट खोलो"]
+    {
+        let r = say(&mut t, text);
+        t.check(text, matches!(r, Err(Error::Refused(_))));
+    }
+    t.finish();
+}
+
 /// Shows what the model was told and what it answered.
 struct Shown(Box<dyn hukum_core::brain::Brain>);
 
@@ -1528,7 +1708,7 @@ fn holo_tasks() {
             // The same way as in the app.
             let brains = hukum_core::agent::Brains {
                 local: Some(&mut holo),
-                cloud: None,
+                ..Default::default()
             };
             agent.handle(GOALS[n - 1], None, brains)
         } else {
@@ -1687,7 +1867,7 @@ fn local_ai() {
         let start = Instant::now();
         let brains = Brains {
             local: Some(&mut local),
-            cloud: None,
+            ..Brains::default()
         };
         let result = live.agent.handle(text, Some(live.id), brains);
         let took = start.elapsed();
@@ -1721,6 +1901,18 @@ fn local_ai() {
     live.finish();
 }
 
+/// HUKUM_SET is `large`, `normal` or `small`, to try another local AI than the
+/// one for this computer.
+fn chosen_set() -> Option<&'static hukum_core::models::Set> {
+    use hukum_core::models::{LARGE, NORMAL, SMALL, usable};
+    match std::env::var("HUKUM_SET").as_deref() {
+        Ok("large") => Some(&LARGE),
+        Ok("normal") => Some(&NORMAL),
+        Ok("small") => Some(&SMALL),
+        _ => usable(),
+    }
+}
+
 /// The engine that comes with the app, and the model from the setup.
 fn local_model() -> (
     Arc<hukum_core::engine::Engine>,
@@ -1730,8 +1922,7 @@ fn local_model() -> (
     use hukum_core::engine::{Engine, State};
     let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../app/src-tauri/engine");
     let start = Instant::now();
-    let model = hukum_core::models::local_ai();
-    let engine = Arc::new(Engine::start(folder, model, Box::new(local::warm_up)));
+    let engine = Arc::new(Engine::start(folder, chosen_set, Box::new(local::warm_up)));
     while engine.status().state != State::Ready {
         assert!(
             start.elapsed() < Duration::from_secs(120),
@@ -1812,7 +2003,7 @@ fn engine_rests_on_battery() {
     let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../app/src-tauri/engine");
     let engine = Arc::new(Engine::start_with(
         folder,
-        hukum_core::models::local_ai(),
+        hukum_core::models::usable,
         Box::new(hukum_core::brain::local::warm_up),
         Duration::from_secs(4),
         || Power {
@@ -1921,6 +2112,7 @@ fn requests() {
                 }
                 Plan::Commands { .. } => "c",
                 Plan::OnScreen => "s",
+                Plan::Look(_) => "l",
                 Plan::Chat => "q",
                 Plan::Explain => "e",
                 Plan::Task => "t",
@@ -2014,10 +2206,7 @@ fn vscode() {
     if is_ours {
         let start = Instant::now();
         let text = "Hukum, open VS Code and run my project.";
-        let brains = hukum_core::Brains {
-            local: None,
-            cloud: None,
-        };
+        let brains = hukum_core::Brains::default();
         let result = live.agent.handle(text, Some(live.id), brains);
         println!("  {} ms  {result:?}", start.elapsed().as_millis());
         live.check("it says so", matches!(result, Ok(Outcome::Done(_))));
@@ -2225,7 +2414,7 @@ fn context() {
         let start = Instant::now();
         let brains = Brains {
             local: Some(&mut local),
-            cloud: None,
+            ..Brains::default()
         };
         let result = t.agent.handle(text, window::foreground(), brains);
         println!(

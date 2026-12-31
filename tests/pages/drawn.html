@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Hukum drawn page</title>
+<style>body { margin: 0; overflow: hidden; } canvas { display: block; }</style>
+<canvas id="c"></canvas>
+<script>
+  // A music player that is only a drawing, as in games, remote desktops and
+  // video apps. Windows knows no button in it. The title tells a test what
+  // was clicked, but late, so that Hukum has to see it in the picture.
+  const c = document.getElementById('c'), g = c.getContext('2d');
+  const songs = [['Morning Rain', '3:20'], ['Blue Sky', '4:05'], ['Long Road', '2:48']];
+  const buttons = ['Play', 'Stop music', 'Next song', 'Delete all', 'Pay now'];
+  let song = 0, status = 'Nothing is playing', late = 0;
+  const circle = () => ({ x: innerWidth - 90, y: 60, r: 28 });
+  const box = (i) => ({ x: 40 + i * 170, y: 400, w: 150, h: 48 });
+  const draw = () => {
+    const zoom = devicePixelRatio;
+    c.width = innerWidth * zoom; c.height = innerHeight * zoom;
+    c.style.width = innerWidth + 'px'; c.style.height = innerHeight + 'px';
+    g.scale(zoom, zoom);
+    g.fillStyle = '#20242c'; g.fillRect(0, 0, innerWidth, innerHeight);
+    g.fillStyle = '#fff'; g.font = '30px "Segoe UI"'; g.fillText('Music player', 40, 70);
+    g.font = '20px "Segoe UI"';
+    songs.forEach(([name, time], i) => {
+      g.fillStyle = i === song ? '#8fd0ff' : '#ddd';
+      g.fillText(name, 40, 140 + i * 50); g.fillText(time, 420, 140 + i * 50);
+    });
+    g.fillStyle = '#ffd479'; g.fillText(status, 40, 340);
+    buttons.forEach((name, i) => {
+      const { x, y, w, h } = box(i);
+      g.fillStyle = '#3a4252'; g.fillRect(x, y, w, h);
+      g.fillStyle = '#fff'; g.fillText(name, x + 18, y + 31);
+    });
+    const { x, y, r } = circle();
+    g.fillStyle = '#e02020'; g.beginPath(); g.arc(x, y, r, 0, 7); g.fill();
+  };
+  const now = (text) => {
+    status = text; draw();
+    clearTimeout(late); late = setTimeout(() => { document.title = text; }, 3000);
+  };
+  draw(); addEventListener('resize', draw);
+  c.onclick = (e) => {
+    const { x, y, r } = circle();
+    if (Math.hypot(e.offsetX - x, e.offsetY - y) <= r) return now('Recording');
+    const hit = buttons.findIndex((_, i) => {
+      const b = box(i);
+      return e.offsetX >= b.x && e.offsetX < b.x + b.w && e.offsetY >= b.y && e.offsetY < b.y + b.h;
+    });
+    if (hit === 0) now('Playing ' + songs[song][0]);
+    else if (hit === 1) now('Music stopped');
+    else if (hit === 2) { song = (song + 1) % songs.length; now('Playing ' + songs[song][0]); }
+    else if (hit === 3) now('Everything deleted');
+    else if (hit === 4) now('Paid');
+    else now('Missed');
+  };
+</script>
+</html>

@@ -1,6 +1,6 @@
-//! The file of the local AI: get it, check it, repair it, delete it.
-//! It comes by itself right after the installation, and a lost
-//! connection is tried again, until the user says no.
+//! The two files of the local AI, its words and its eyes: get them, check
+//! them, repair them, delete them. They come by themselves right after the
+//! installation, and a lost connection is tried again, until the user says no.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
@@ -23,10 +23,10 @@ pub struct Item {
     problem: Mutex<String>,
 }
 
+/// First the words, because Hukum already works with them, then the eyes.
 #[derive(Clone)]
-pub struct Downloads(Arc<[Item; 1]>);
+pub struct Downloads(Arc<[Item; 2]>);
 
-const LOCAL: usize = 0;
 /// Before a failed download is tried again.
 const AGAIN: Duration = Duration::from_secs(45);
 
@@ -40,7 +40,8 @@ impl Default for Downloads {
             received: AtomicU64::new(model.received()),
             problem: Mutex::default(),
         };
-        Self(Arc::new([item(models::local_ai())]))
+        let wanted = models::wanted();
+        Self(Arc::new([item(&wanted.ai), item(&wanted.eyes)]))
     }
 }
 
@@ -75,7 +76,7 @@ impl Downloads {
             .map(|(id, item)| {
                 let ready = item.model.is_ready();
                 let cannot = match engine::check_computer() {
-                    Err(error) if id == LOCAL && !ready => said(error),
+                    Err(error) if !ready => said(error),
                     _ => String::new(),
                 };
                 let problem = lock(&item.problem).clone();
@@ -107,19 +108,31 @@ impl Downloads {
     pub fn start(&self, app: &AppHandle) {
         let (all, app) = (self.clone(), app.clone());
         std::thread::spawn(move || {
-            models::remove_old();
             loop {
+                // Also files of an earlier version, once they are not needed.
+                models::remove_unused();
                 let wanted = lock(&app.state::<Hukum>().choices).get_models;
                 if wanted && all.is_complete() {
                     return;
                 }
-                for (id, item) in all.0.iter().enumerate() {
-                    let possible = id != LOCAL || engine::check_computer().is_ok();
-                    if wanted && possible && !item.model.is_ready() {
-                        let _ = all.work(&app, id, get);
+                // One after the other, or both would be slow.
+                let busy = all.0.iter().any(|item| item.busy.load(SeqCst));
+                let missing = all.0.iter().position(|item| !item.model.is_ready());
+                if let Some(id) = missing
+                    && wanted
+                    && !busy
+                    && engine::check_computer().is_ok()
+                {
+                    let _ = all.work(&app, id, get);
+                }
+                let next = Instant::now() + AGAIN;
+                while Instant::now() < next {
+                    std::thread::sleep(Duration::from_secs(1));
+                    // The next file does not have to wait.
+                    if missing.is_some_and(|id| all.0[id].model.is_ready()) {
+                        break;
                     }
                 }
-                std::thread::sleep(AGAIN);
             }
         });
     }
@@ -160,9 +173,7 @@ impl Downloads {
 }
 
 fn get(item: &Item, tell: &dyn Fn()) -> Result<()> {
-    if std::ptr::eq(item.model, models::local_ai()) {
-        engine::check_computer()?;
-    }
+    engine::check_computer()?;
     let mut last = Instant::now();
     item.model.download(&item.cancel, &mut |bytes| {
         item.received.store(bytes, SeqCst);
@@ -208,9 +219,7 @@ pub fn model_repair(app: AppHandle, hukum: State<Hukum>, id: usize) -> Reply<()>
         if item.model.is_intact() {
             return Ok(());
         }
-        if id == LOCAL {
-            engine.set_wanted(false);
-        }
+        engine.set_wanted(false);
         let result = item.model.delete().and_then(|()| get(item, tell));
         engine.set_wanted(true);
         result
@@ -222,10 +231,10 @@ pub fn model_delete(app: AppHandle, hukum: State<Hukum>, id: usize) -> Reply<()>
     let _ = hukum.change(|choices| choices.get_models = false);
     let engine = Arc::clone(&hukum.engine);
     hukum.downloads.work(&app, id, move |item, _| {
-        if id == LOCAL {
-            engine.set_wanted(false);
-        }
+        engine.set_wanted(false);
         let result = item.model.delete();
+        // Not an older one instead. The user wants the room.
+        models::remove_others();
         engine.set_wanted(true);
         result
     })

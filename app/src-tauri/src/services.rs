@@ -37,6 +37,7 @@ pub struct Row {
 #[derive(Serialize)]
 pub struct List {
     private: bool,
+    cloud_first: bool,
     first: Option<Id>,
     then: Option<Id>,
     services: Vec<Row>,
@@ -75,6 +76,7 @@ pub fn services(hukum: State<Hukum>) -> List {
     let all = &choices.services;
     List {
         private: choices.private_mode,
+        cloud_first: choices.cloud_first,
         first: all.first,
         then: all.then,
         services: ALL.iter().map(|about| row(all, about.id)).collect(),
