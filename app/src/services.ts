@@ -91,9 +91,11 @@ function build(start: Service): HTMLElement {
   known.id = `models-${id}`;
   model.setAttribute("list", known.id);
   const setUp = (): void =>
-    void attempt("", () => invoke<boolean>("set_service", { id, model: model.value, base: base.value }), (deleted) =>
-      deleted ? "Saved. The old key was deleted, because it was for another address." : "Saved. Test it before you use it.",
-    );
+    void attempt("", () => invoke<boolean>("set_service", { id, model: model.value, base: base.value }), (deleted) => {
+      // Show what was saved, not what was typed.
+      base.value = model.value = "";
+      return deleted ? "Saved. The old key was deleted, because it was for another address." : "Saved. Test it before you use it.";
+    });
   const address = form(setUp, base, submit("Save address"));
 
   // Consent
@@ -124,7 +126,7 @@ function build(start: Service): HTMLElement {
           return option;
         }),
       );
-      return names.length > 0 ? `${names.length} models. Click the model field to choose one.` : "It did not name any models.";
+      return names.length > 0 ? `${names.length} ${names.length === 1 ? "model" : "models"}. Click the model field to choose one.` : "It did not name any models.";
     }),
   );
   modelForm.append(list);

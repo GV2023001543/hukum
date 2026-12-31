@@ -298,6 +298,9 @@ enum Place {
     Fixed(Connection),
 }
 
+/// How Hukum's own AI is called.
+pub const NAME: &str = "the AI on this PC";
+
 pub struct Local {
     net: Net,
     place: Place,
@@ -368,7 +371,7 @@ impl Brain for Local {
 
     fn who(&self) -> Who {
         Who {
-            name: "the AI on this PC".into(),
+            name: NAME.into(),
             model: "Qwen3.5".into(),
             cloud: false,
         }

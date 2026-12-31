@@ -6,9 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{self, Sender};
 
+use hukum_core::brain::Brain;
+use hukum_core::brain::local::{self, Local};
 use hukum_core::brain::remote::{Chain, Remote};
 use hukum_core::brain::services::{Checked, Id};
-use hukum_core::brain::{Brain, local::Local};
 use hukum_core::commands::{Command, parse};
 use hukum_core::engine::Engine;
 use hukum_core::history::{History, Level};
@@ -53,7 +54,7 @@ pub struct Shown {
     pub choices: Vec<Choice>,
     /// Who did it, for a note about what a small AI can get wrong.
     level: Level,
-    /// Which AI helped, if one did.
+    /// Which other AI helped, if one did.
     by: Option<Who>,
 }
 
@@ -143,7 +144,11 @@ pub fn start(
                             )
                         }));
                         level = agent.summary.level;
-                        by.clone_from(&agent.summary.by);
+                        by = agent
+                            .summary
+                            .by
+                            .clone()
+                            .filter(|who| who.name != local::NAME);
                         if let Some(path) = History::default_path() {
                             // The task is over, so this must not change its result.
                             let _ = History::open(&path).and_then(|h| h.add(&agent.summary));

@@ -147,7 +147,7 @@ function result({ state, message, choices, level, by }: Result): void {
   } else {
     tell(answer || !state ? rest : state);
     scroll.append(...rich(message));
-    if (by && level !== "Local AI") scroll.append(make("p", source(by), "note"));
+    if (by) scroll.append(make("p", source(by), "note"));
     else if (answer && level === "Local AI") scroll.append(make("p", "From the small AI on this PC. It can be wrong.", "note"));
     showChoices(choices);
     card.hidden = false;
