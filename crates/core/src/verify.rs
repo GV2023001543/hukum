@@ -36,6 +36,19 @@ fn fingerprint(snapshot: &Snapshot) -> Vec<String> {
     lines
 }
 
+/// The number on the display of Calculator, from "Display is 1,205".
+pub fn calculator_shows(snapshot: &Snapshot) -> Option<f64> {
+    let display = |c: &&Control| c.automation_id == "CalculatorResults";
+    let name = &snapshot.controls.iter().find(display)?.name;
+    let words = name.replace(',', "").replace('\u{2212}', "-");
+    words.split_whitespace().last()?.parse().ok()
+}
+
+/// Sums here have at most four digits after the point.
+pub fn same_number(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 0.0001_f64.max(b.abs() * 1e-9)
+}
+
 pub fn screen_changed(before: &Snapshot, after: &Snapshot) -> bool {
     before.window.title != after.window.title || fingerprint(before) != fingerprint(after)
 }
@@ -114,6 +127,24 @@ mod tests {
             complete: true,
             took: Duration::ZERO,
         }
+    }
+
+    #[test]
+    fn the_calculator_display_is_read() {
+        for (name, number) in [
+            ("Display is 100", Some(100.0)),
+            ("Display is 1,205.5", Some(1205.5)),
+            ("Display is -5", Some(-5.0)),
+            ("Display is Cannot divide by zero", None),
+        ] {
+            let mut display = control(0, "Text", name);
+            display.automation_id = "CalculatorResults".into();
+            assert_eq!(calculator_shows(&snapshot(vec![display])), number);
+        }
+        let other = control(0, "Text", "Display is 7");
+        assert_eq!(calculator_shows(&snapshot(vec![other])), None);
+        assert!(same_number(33.3333, 100.0 / 3.0));
+        assert!(!same_number(20.0, 14.0));
     }
 
     #[test]

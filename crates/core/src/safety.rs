@@ -422,7 +422,7 @@ pub fn click_risk(window: &WindowInfo, control: &Control) -> Verdict {
     let opens_a_list = control.can(Ability::Expand)
         && (kind == "MenuItem" || kind == "ComboBox" || kind == "Button")
         && (control.state.contains("expandSome(0)") || control.state.contains("expandSome(1)"));
-    let calculator = window.exe == "applicationframehost.exe" && window.title == "Calculator";
+    let calculator = is_calculator(window);
     let explorer_navigation = window.exe == "explorer.exe"
         && (control.class_name.starts_with("FileExplorerExtensions.")
             || control.class_name == "UIColumnHeader"
@@ -495,6 +495,11 @@ pub fn check_place(window: &WindowInfo, under: &[&Control]) -> Result<Verdict> {
     })
 }
 
+/// Calculator has no text box. It takes sums from the keyboard all the same.
+pub fn is_calculator(window: &WindowInfo) -> bool {
+    window.exe == "applicationframehost.exe" && window.title == "Calculator"
+}
+
 /// May text go into the control that has the keyboard?
 pub fn check_text_target(window: &WindowInfo, focus: &Focus) -> Result<Verdict> {
     check_key_target(window, focus)?;
@@ -504,6 +509,11 @@ pub fn check_text_target(window: &WindowInfo, focus: &Focus) -> Result<Verdict> 
         ));
     }
     Ok(Verdict::MEDIUM)
+}
+
+/// In the window for saving, Enter saves. If the file exists, Windows asks.
+pub fn is_file_name(window: &WindowInfo, focus: &Focus) -> bool {
+    window.class_name == "#32770" && focus.is_text() && focus.control.name.starts_with("File name")
 }
 
 /// Enter in a search box only searches.
@@ -585,6 +595,7 @@ pub fn check_keys(window: &WindowInfo, focus: Option<&Focus>, combo: &KeyCombo) 
         // Chrome and Edge: this opens a page or a search.
         KeyRule::LineBreak if focus.control.class_name == "OmniboxViewViews" => Ok(Verdict::LOW),
         KeyRule::LineBreak if is_search_box(focus) => Ok(Verdict::LOW),
+        KeyRule::LineBreak if is_file_name(window, focus) => Ok(Verdict::MEDIUM),
         KeyRule::LineBreak if !focus.is_text() => check_click(window, &focus.control),
         KeyRule::LineBreak => Ok(Verdict::high("Enter here may send or submit something.")),
     }
@@ -731,6 +742,17 @@ mod tests {
         assert_eq!(verdict("Alpha"), Verdict::MEDIUM);
         assert_eq!(verdict("Delete").risk, Risk::High);
         assert_eq!(verdict("Buy now").risk, Risk::Blocked);
+    }
+
+    #[test]
+    fn enter_after_a_file_name_only_saves() {
+        let enter = parse_keys("enter").unwrap();
+        let name = focus("Edit", "File name:");
+        let dialog = window("notepad.exe", "#32770", "Save as");
+        let page = window("chrome.exe", "Chrome_WidgetWin_1", "Page - Google Chrome");
+        let check = |window| risk(check_keys(window, Some(&name), &enter));
+        assert_eq!(check(&dialog), Risk::Medium);
+        assert_eq!(check(&page), Risk::High);
     }
 
     #[test]

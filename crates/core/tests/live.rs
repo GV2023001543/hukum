@@ -425,6 +425,11 @@ fn calculator() {
         live.done(&format!("click {name}"));
     }
     live.sees("Display is 100");
+    live.done("type 25 x 5 =");
+    live.sees("Display is 125");
+    live.done("type 5+5");
+    live.done("press enter");
+    live.sees("Display is 10");
     live.done("maximize window");
     live.done("minimize window");
     live.unclear("click memory"); // Memory recall, add, subtract, store
@@ -1470,6 +1475,8 @@ fn holo_tasks() {
         } else {
             agent.run_goal(GOALS[n - 1], None, &mut holo)
         };
+        // Settings shows its page a moment after its window.
+        std::thread::sleep(Duration::from_secs(1));
         let front = window::foreground().and_then(|id| window::describe(id).ok());
         let names: Vec<String> = front
             .as_ref()

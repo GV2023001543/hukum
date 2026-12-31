@@ -474,7 +474,8 @@ fn what_the_microphone_delivers() {
     let (mut speech, mut steps) = (0, 0);
     let (mut sounded, mut passed) = (Sounded::Perhaps, 0);
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(60) {
+    let long = std::env::var("HUKUM_SECONDS").map_or(60, |s| s.parse().unwrap());
+    while start.elapsed() < Duration::from_secs(long) {
         let sound = mic.read().unwrap();
         levels.extend(sound.chunks(RATE as usize / 50).map(|part| {
             let power = part.iter().map(|s| s * s).sum::<f32>() / part.len() as f32;

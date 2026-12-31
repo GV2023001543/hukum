@@ -1084,6 +1084,38 @@ fn sum(text: &str) -> Option<String> {
     Some(format!("{shown} is {}.", tidy_number(result)?))
 }
 
+/// The keys for Calculator: "25 x 4 =" is "25*4=". Anything else than a sum
+/// gives nothing, so no other key can get there.
+pub(crate) fn sum_keys(text: &str) -> Option<String> {
+    let mut keys = format!(" {} ", text.trim().to_lowercase());
+    for (from, to) in [
+        (" multiplied by ", "*"),
+        (" divided by ", "/"),
+        (" times ", "*"),
+        (" plus ", "+"),
+        (" minus ", "-"),
+        (" equals ", "="),
+        ("x", "*"),
+        ("×", "*"),
+        ("÷", "/"),
+        (",", ""),
+        (" ", ""),
+    ] {
+        keys = keys.replace(from, to);
+    }
+    let known = |c: char| c.is_ascii_digit() || "+-*/.=".contains(c);
+    let fine = keys.len() <= 60 && keys.contains(|c: char| c.is_ascii_digit());
+    (fine && keys.chars().all(known)).then_some(keys)
+}
+
+/// What a finished sum, such as "2+3*4=", must give.
+pub(crate) fn sum_result(keys: &str) -> Option<f64> {
+    let line = keys.strip_suffix('=')?.replace('-', " - ");
+    let answer = sum(&line)?;
+    let (_, result) = answer.strip_suffix('.')?.rsplit_once(" is ")?;
+    result.parse().ok()
+}
+
 fn root(of: &str) -> Option<String> {
     let value = quantity(of.trim())?;
     let result = tidy_number(value.sqrt())?;
@@ -1243,7 +1275,15 @@ fn sequence(text: &str, one: &mut dyn FnMut(&str) -> Option<Command>) -> Option<
         if part.trim_matches(is_edge).is_empty() {
             continue;
         }
-        if let Some(command) = one(part) {
+        if let Some(mut command) = one(part) {
+            // "open Downloads and create a folder named Test": there.
+            if let Command::CreateFolder { place, .. } = &mut command
+                && let Some(Command::OpenFolder(open)) = list.last()
+                && !plain(part).contains("desktop")
+                && *place == Folder::Desktop
+            {
+                *place = *open;
+            }
             list.push(command);
             continue;
         }
@@ -1605,6 +1645,18 @@ fn works_in_an_app(text: &str, app_exists: AppExists) -> bool {
             .is_some_and(|(_, app)| app_exists(app))
 }
 
+/// "Calculator: work out 25 x 4" and "use the calculator to work out 25 x 4".
+fn begins_with_an_app(text: &str, app_exists: AppExists) -> bool {
+    let use_it = after(text, "use").and_then(|rest| {
+        let end = rest.to_ascii_lowercase().find(" to ")?;
+        Some(&rest[..end])
+    });
+    let before = text.split_once(": ").map(|(app, _)| app);
+    before
+        .or(use_it)
+        .is_some_and(|app| app_exists(no_article(app.trim())))
+}
+
 /// Sort a request. `ask` is the local AI. It gives `None` if it cannot help.
 pub fn plan(
     text: &str,
@@ -1670,6 +1722,7 @@ pub fn plan(
     match whole.label.as_str() {
         "chat" => Plan::Chat,
         _ if small => Plan::Chat,
+        "explain" | "fact" if begins_with_an_app(text, app_exists) => Plan::Task,
         "explain" if works_in_an_app(text, app_exists) => Plan::Task,
         "fact" | "web_search" if words <= 16 && !several => Plan::Chat,
         "fact" | "explain" => Plan::Explain,
@@ -2063,6 +2116,27 @@ mod tests {
     }
 
     #[test]
+    fn sums_for_calculator() {
+        for (text, keys, result) in [
+            ("25*4=", "25*4=", Some(100.0)),
+            ("25 x 4 =", "25*4=", Some(100.0)),
+            ("1,200 plus 5 equals", "1200+5=", Some(1205.0)),
+            ("2+3*4=", "2+3*4=", Some(14.0)),
+            ("10-2.5=", "10-2.5=", Some(7.5)),
+            ("5/0=", "5/0=", None),
+            ("5+5", "5+5", None),
+            ("7", "7", None),
+        ] {
+            assert_eq!(sum_keys(text).as_deref(), Some(keys), "{text}");
+            assert_eq!(sum_result(keys), result, "{text}");
+        }
+        for text in ["hello", "5+5\n", "(1+2)*3", "", "=", "5 apples", "50%"] {
+            let keys = sum_keys(text);
+            assert!(keys.is_none() || keys.as_deref() == Some("5+5"), "{text}");
+        }
+    }
+
+    #[test]
     fn sums_are_exact() {
         for (text, result) in [
             ("what is 17 times 6?", "102"),
@@ -2127,6 +2201,29 @@ mod tests {
                 place,
             };
             assert_eq!(commands(text), [want], "{text}");
+        }
+    }
+
+    #[test]
+    fn a_folder_is_made_where_the_user_is() {
+        for (text, wanted) in [
+            (
+                "open Downloads and create a folder named Test",
+                Folder::Downloads,
+            ),
+            (
+                "open Downloads and create a folder named Test on the desktop",
+                Folder::Desktop,
+            ),
+            (
+                "open Downloads and create a folder named Test in documents",
+                Folder::Documents,
+            ),
+        ] {
+            let made = commands(text).pop();
+            let place = wanted;
+            let name = "Test".into();
+            assert_eq!(made, Some(Command::CreateFolder { name, place }), "{text}");
         }
     }
 
@@ -2225,6 +2322,18 @@ mod tests {
         assert_eq!(
             label("explain", "", "make this text shorter in notepad"),
             Plan::Task
+        );
+        assert_eq!(
+            label("explain", "", "Calculator: work out 25 x 4 and check it"),
+            Plan::Task
+        );
+        assert_eq!(
+            label("fact", "", "use the calculator to work out the tip"),
+            Plan::Task
+        );
+        assert_eq!(
+            label("explain", "", "my question: why is the sky blue"),
+            Plan::Explain
         );
         assert_eq!(
             label("explain", "", "write a poem about rain in notepad style"),

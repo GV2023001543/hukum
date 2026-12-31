@@ -16,6 +16,7 @@ use crate::commands::{
 };
 use crate::history::Summary;
 use crate::input::{self, Moment};
+use crate::intent;
 use crate::limits::Budget;
 use crate::log;
 use crate::prompt::{APPROVAL_LIMIT, NobodyToAsk, Prompt, Question, Request};
@@ -659,7 +660,57 @@ impl Agent {
         self.screen.focus(target.id)
     }
 
+    /// Only digits and signs get here. They can do no more than a click on
+    /// the same buttons.
+    fn type_sum(&mut self, target: &WindowInfo, keys: &str) -> Result<Outcome> {
+        let id = target.id;
+        self.confirm_target(target)?;
+        let before = self.screen.read(id)?;
+        self.confirm_target(target)?;
+        self.begin_low_risk()?;
+        let budget = &self.budget;
+        let (text, mut typed) = (keys.chars().collect::<Vec<_>>(), 0);
+        input::type_text(&text, &mut typed, |_| {
+            budget.check_time(Instant::now())?;
+            if window::in_front(id) {
+                return Ok(());
+            }
+            Err(Error::paused(
+                "another window came to the front while typing, so I stopped. Part of the sum \
+                 may be in Calculator.",
+            ))
+        })?;
+        self.mark_sent()?;
+
+        let wanted = intent::sum_result(keys);
+        let screen = &mut self.screen;
+        let mut shown = None;
+        let found = stop::wait_for(SETTLE_LIMIT, || {
+            let after = screen.read(id)?;
+            shown = verify::calculator_shows(&after);
+            Ok(match (wanted, shown) {
+                (Some(wanted), Some(shown)) => verify::same_number(wanted, shown),
+                _ => verify::screen_changed(&before, &after),
+            }
+            .then_some(()))
+        })?;
+        Ok(match (found, shown, wanted) {
+            (Some(()), Some(shown), _) => Outcome::Done(format!("Calculator shows {shown}.")),
+            (None, Some(shown), Some(wanted)) => Outcome::Unconfirmed(format!(
+                "Calculator shows {shown}, but the result of {keys} is {wanted}. Please check."
+            )),
+            _ => Outcome::Unconfirmed(
+                "The sum was sent, but I cannot read the display of Calculator.".into(),
+            ),
+        })
+    }
+
     fn type_text(&mut self, target: &WindowInfo, text: &str) -> Result<Outcome> {
+        if safety::is_calculator(target)
+            && let Some(keys) = intent::sum_keys(text)
+        {
+            return self.type_sum(target, &keys);
+        }
         let focus = self.focused(target)?.ok_or_else(|| {
             Error::failed("no text box is selected. Click inside the text box and try again.")
         })?;
@@ -774,11 +825,10 @@ impl Agent {
             Some(f) => format!("press {} on \"{}\"", combo.label, f.control.name.trim()),
             None => format!("press {}", combo.label),
         };
-        let subject = if combo.label == "ctrl+s" {
-            "save"
-        } else {
-            &combo.label
-        };
+        let names_file = |f: &Focus| safety::is_file_name(target, f);
+        let saves = combo.label == "ctrl+s"
+            || (combo.label == "enter" && focus.as_ref().is_some_and(names_file));
+        let subject = if saves { "save" } else { &combo.label };
         let ordered = self.was_ordered(subject);
         let (cleared, _) = self.permission(target, verdict, action, ordered)?;
         let before = self.screen.read(target.id)?;
