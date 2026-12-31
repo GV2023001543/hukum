@@ -7,10 +7,10 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use hukum_core::types::Error;
+use hukum_core::intent::Sounded;
 use hukum_core::voice::chime::{self, Chime};
 use hukum_core::voice::{self, Ear, Event, Listener, Mic, Mouth};
-use hukum_core::{intent, log, models, window};
+use hukum_core::{intent, log, window};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{Hukum, Reply, lock, said, stage};
@@ -28,8 +28,43 @@ pub enum Order {
     /// The button again: that was all.
     Finish,
     Forget,
-    /// The text says whether this request began with the name.
-    Named(u64, bool),
+    /// The text of a request that began like this says whether it was the name.
+    Named(u64, Start, bool),
+}
+
+/// How a request began.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// With a button.
+    Button,
+    /// With something that sounded like the name.
+    Name(Sounded),
+    /// And the text of its beginning said so too.
+    Confirmed,
+}
+
+impl Start {
+    /// What the user wants, without the name.
+    pub fn rest(self, text: &str) -> Option<&str> {
+        match self {
+            Self::Button => Some(intent::without_name(text).unwrap_or(text)),
+            Self::Name(sounded) => intent::after_name(text, sounded),
+            Self::Confirmed => intent::after_confirmed_name(text),
+        }
+    }
+
+    fn name(self) -> Option<Sounded> {
+        match self {
+            Self::Button => None,
+            Self::Name(sounded) => Some(sounded),
+            Self::Confirmed => Some(Sounded::Likely),
+        }
+    }
+
+    /// Only the text can tell whether it was the name.
+    fn is_open(self) -> bool {
+        matches!(self, Self::Name(sounded) if sounded < Sounded::Surely)
+    }
 }
 
 /// Sound to recognize.
@@ -37,7 +72,7 @@ struct Sound {
     /// The same number for all pieces of one request.
     request: u64,
     sound: Vec<f32>,
-    named: bool,
+    start: Start,
     /// Not a last piece: only get the text ready.
     early: bool,
 }
@@ -86,7 +121,7 @@ impl Ears {
                     valid,
                     heard,
                     request: 0,
-                    named: false,
+                    start: Start::Button,
                     by_name,
                     shown: Instant::now(),
                     cue: false,
@@ -116,7 +151,7 @@ struct Service {
     valid: Arc<AtomicU64>,
     heard: Arc<AtomicU64>,
     request: u64,
-    named: bool,
+    start: Start,
     by_name: bool,
     shown: Instant,
     /// The tone "go on, I am listening" was not played yet.
@@ -135,11 +170,11 @@ impl Service {
                 return;
             }
         };
-        listener.set_by_name(self.by_name && models::SPEECH.is_ready());
+        listener.set_by_name(self.by_name);
         let mut mic: Option<Mic> = None;
         let mut try_after = Instant::now();
         loop {
-            let needed = listener.is_hearing() || (self.by_name && models::SPEECH.is_ready());
+            let needed = listener.is_hearing() || self.by_name;
             // Off means off: Windows shows that no app uses the microphone.
             if !needed {
                 mic = None;
@@ -185,7 +220,6 @@ impl Service {
                 mic = None;
                 continue;
             };
-            listener.set_talking(self.mouth.is_talking());
             for event in listener.feed(&sound) {
                 self.react(event);
             }
@@ -215,15 +249,16 @@ impl Service {
         match order {
             Order::ByName(on) => {
                 self.by_name = on;
-                listener.set_by_name(on && models::SPEECH.is_ready());
+                listener.set_by_name(on);
             }
             Order::Listen => {
                 self.mouth.stop();
                 self.request = self.valid.fetch_add(1, SeqCst) + 1;
-                self.named = false;
+                self.start = Start::Button;
                 self.cue = false;
                 self.sure = true;
                 self.heard.fetch_add(1, SeqCst);
+                self.app.state::<Hukum>().engine.wake();
                 listener.start();
                 crate::phase(&self.app, "listening", "");
             }
@@ -232,14 +267,19 @@ impl Service {
                     self.react(event);
                 }
             }
-            Order::Named(request, yes) => {
-                if request != self.request || !listener.is_hearing() {
+            Order::Named(request, start, yes) => {
+                let open = self.start.is_open() && listener.is_hearing();
+                // Meanwhile it can have sounded more like the name.
+                if request != self.request || !open || (!yes && start != self.start) {
                     return;
                 }
                 if yes && !window::is_locked() {
+                    self.start = Start::Confirmed;
+                    listener.confirm();
                     self.be_sure();
                 } else {
                     // Somebody said something similar, or the PC is locked.
+                    log::voice("not the name");
                     let _ = listener.finish(false);
                     if self.sure {
                         crate::calm(&self.app, "");
@@ -269,13 +309,20 @@ impl Service {
         let (sound, early) = match event {
             Event::Woke => {
                 self.request = self.valid.fetch_add(1, SeqCst) + 1;
-                self.named = true;
+                self.start = Start::Name(Sounded::Perhaps);
                 self.cue = true;
                 self.sure = false;
+                self.app.state::<Hukum>().engine.wake();
                 return;
             }
-            Event::Sure if window::is_locked() => return,
-            Event::Sure => return self.be_sure(),
+            Event::Name(Sounded::Surely) if window::is_locked() => return,
+            Event::Name(sounded) => {
+                self.start = Start::Name(sounded);
+                if sounded == Sounded::Surely {
+                    self.be_sure();
+                }
+                return;
+            }
             Event::Quiet => {
                 if self.sure {
                     crate::calm(&self.app, "");
@@ -293,15 +340,14 @@ impl Service {
         let _ = self.sounds.send(Sound {
             request: self.request,
             sound,
-            named: self.named,
+            start: self.start,
             early,
         });
     }
 }
 
 fn recognize(app: &AppHandle, sounds: &Receiver<Sound>, valid: &AtomicU64, orders: &Sender<Order>) {
-    // Loading takes a moment. Do it before the first request.
-    let mut ear = models::SPEECH.is_ready().then(|| Ear::new().ok()).flatten();
+    let mut ear = Ear::new(&voice::folder());
     // The text of an early piece, and how long that piece was.
     let mut ready: Option<(u64, usize, String)> = None;
     while let Ok(next) = sounds.recv() {
@@ -309,22 +355,18 @@ fn recognize(app: &AppHandle, sounds: &Receiver<Sound>, valid: &AtomicU64, order
             continue;
         }
         let length = next.sound.len();
-        // Only silence was added since then.
-        let same = |ready: &(u64, usize, String)| {
-            ready.0 == next.request
-                && length.saturating_sub(ready.1) < voice::RATE as usize * 7 / 10
-        };
+        // The user said nothing more since then.
+        let same = |ready: &(u64, usize, String)| ready.0 == next.request && ready.1 == length;
         let text = match ready.take_if(|ready| same(ready)) {
             Some((_, _, text)) if !next.early => Ok(text),
             _ => {
-                if ear.is_none() {
-                    ear = Ear::new().ok();
+                // An antivirus may have held the file.
+                if ear.is_err() {
+                    ear = Ear::new(&voice::folder());
                 }
                 match &ear {
-                    Some(ear) => ear.recognize(&next.sound),
-                    None => Err(Error::failed(
-                        "voice needs the speech model. Get it in Settings.",
-                    )),
+                    Ok(ear) => ear.recognize(&next.sound, next.start.name()),
+                    Err(error) => Err(error.clone()),
                 }
             }
         };
@@ -333,14 +375,14 @@ fn recognize(app: &AppHandle, sounds: &Receiver<Sound>, valid: &AtomicU64, order
         }
         match text {
             Ok(text) if next.early => {
-                if next.named {
-                    let yes = intent::after_heard_name(&text).is_some();
-                    let _ = orders.send(Order::Named(next.request, yes));
+                if next.start.is_open() {
+                    let yes = next.start.rest(&text).is_some();
+                    let _ = orders.send(Order::Named(next.request, next.start, yes));
                 }
                 ready = Some((next.request, length, text));
             }
-            Ok(text) => crate::heard(app, &text, next.named),
-            Err(_) if next.early || next.named => {
+            Ok(text) => crate::heard(app, next.start.rest(&text)),
+            Err(_) if next.early || next.start.is_open() => {
                 if !next.early {
                     crate::calm(app, "");
                 }
@@ -354,14 +396,10 @@ fn recognize(app: &AppHandle, sounds: &Receiver<Sound>, valid: &AtomicU64, order
 
 /// The microphone button.
 #[tauri::command]
-pub fn listen(hukum: State<Hukum>, on: bool) -> Reply<()> {
-    if on && !models::SPEECH.is_ready() {
-        return Err("Voice needs a download first. Open Settings and look for Voice.".into());
-    }
+pub fn listen(hukum: State<Hukum>, on: bool) {
     hukum
         .ears
         .order(if on { Order::Listen } else { Order::Finish });
-    Ok(())
 }
 
 /// Escape while Hukum listens.

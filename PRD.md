@@ -456,12 +456,14 @@ privacy) stay as they are.
 ### What changes
 | Before | Now |
 |---|---|
-| One bar, opened with the hotkey | Floating glass: a pill at the top, a command bar at the bottom. It can be full, small or hidden |
+| One bar, opened with the hotkey | One blue flower with a dark glass pill below it, at the top of the screen. It can be pulled anywhere. When nobody needs it, only a small flower stays |
 | Microphone button, read the text, press Enter | Say "Hukum" and the request. Its end is noticed, and it runs without Enter |
 | Ollama and qwen3-vl, set up by hand | Own engine (llama.cpp) inside the installer. Hukum starts, watches and restarts it |
 | Holo for everything unclear | The local AI sorts each request. Only long questions and tasks with several steps use Holo |
 | Results on the screen | On the screen, and spoken |
-| Models by hand | A set-up window downloads them, with progress, continue and repair |
+| Models by hand | The local AI is downloaded by itself after the installation, with progress, cancel, continue and repair |
+| Holo or the local AI | The local AI always first. Holo only if the local AI gives up or the user asks for it |
+| A question before every High action | The same, but the user can turn it off: Settings, "Do everything without asking" |
 
 ### Rules
 - The name is found on this PC. Sound never leaves it, and is never saved.
@@ -475,14 +477,16 @@ privacy) stay as they are.
 - "Run my project" presses Ctrl+F5 in VS Code. It never uses a terminal of its
   own. VS Code's own question about trusted folders stays.
 - With under 11 GB of memory the smaller model is used.
+- "Do everything without asking" is off at first, and only the user can turn it
+  on, with a click. What is blocked in section 14 stays blocked: terminals,
+  passwords, payments, UAC and administrator apps.
 
 ### Parts
 | Part | Choice |
 |---|---|
 | Local AI | llama.cpp with Vulkan, Qwen3.5 2B (or 0.8B), 4 bit |
 | Speech or not | Silero VAD |
-| Noise | GTCRN |
-| Name | sherpa-onnx keyword spotter, on the raw and the cleaned sound |
-| Speech to text | Whisper base.en |
+| Name | openWakeWord's general parts and an own last part, see voice-training |
+| Speech to text | TinyASR, English pack, inside the installer |
 | Speaking | Voices of Windows |
 | Glass | Windows composition behind the page |

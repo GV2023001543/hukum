@@ -1,0 +1,19 @@
+openWakeWord, by David Scripka
+https://github.com/dscripka/openWakeWord
+
+Hukum uses two general files of its release 0.5.1:
+  melspectrogram.onnx    here: voice\pitches.onnx
+  embedding_model.onnx   here: voice\describe.onnx
+
+What its README says about them (read on 30 December 2026):
+- "All of the code in this repository is licensed under the Apache 2.0
+  license."
+- The embedding model was made again from a model that "is provided by Google
+  as a TFHub module under an Apache-2.0 license"
+  (https://tfhub.dev/google/speech_embedding/1).
+
+The wake word models of openWakeWord, such as "hey jarvis", are only for
+non-commercial use. Hukum does not contain any of them. It has its own,
+voice\hukum.onnx.
+
+The text of the Apache License 2.0 is in sherpa-onnx.txt.

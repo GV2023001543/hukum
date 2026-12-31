@@ -122,8 +122,24 @@ const NAMES: &[&str] = &[
 /// What the speech model writes when it does not know the word "Hukum". These
 /// are also normal words, so a clear request has to follow.
 const NEARLY: &[&str] = &[
-    "look", "luke", "click", "hook", "book", "cook", "become", "huku", "hoku", "huck", "hug",
-    "hockey", "hoop", "lookum",
+    "look",
+    "luke",
+    "click",
+    "hook",
+    "book",
+    "cook",
+    "become",
+    "huku",
+    "hoku",
+    "huck",
+    "hug",
+    "hockey",
+    "hoop",
+    "lookum",
+    "who can",
+    "who could",
+    "how come",
+    "huku's",
 ];
 const NEARLY_ENDS: &[&str] = &[
     "whom", "him", "come", "um", "them", "on", "up", "who", "hm", "ham", "am", "in",
@@ -143,6 +159,7 @@ const STARTS: &[&str] = &[
     "where",
     "why",
     "how",
+    "which",
     "search",
     "find",
     "set",
@@ -179,6 +196,59 @@ const STARTS: &[&str] = &[
     "send",
     "help",
 ];
+
+/// Commands that are rare in ordinary talk. Questions are not.
+const COMMANDS: &[&str] = &[
+    "open",
+    "close",
+    "launch",
+    "search",
+    "type",
+    "write",
+    "click",
+    "press",
+    "scroll",
+    "minimize",
+    "maximize",
+    "mute",
+    "unmute",
+    "create",
+    "play",
+    "pause",
+    "volume",
+    "set the volume",
+    "set volume",
+    "turn the volume",
+    "turn up",
+    "turn down",
+    "turn on",
+    "turn off",
+    "switch to",
+    "go to",
+    "show me",
+    "show my",
+    "what time is it",
+    "what's the time",
+    "what is the time",
+];
+
+/// No request begins like this, but "how come you" and "who can come to" do.
+const TALK: &[&str] = &[
+    "you", "to", "and", "did", "didn't", "the", "he", "she", "his", "him", "her", "it", "that",
+    "this", "of", "for", "but", "in", "or", "as", "at", "with", "we", "they", "so", "not", "was",
+    "were", "no one", "nobody", "from", "by", "a", "an", "up", "come", "i think", "what a",
+];
+
+/// How much something sounded like "Hukum".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Sounded {
+    /// A little. The text has to show the name.
+    Perhaps,
+    /// Much. A clear command after it is enough.
+    Likely,
+    /// Without doubt.
+    Surely,
+}
 
 fn is_edge(c: char) -> bool {
     c.is_whitespace() || ",.!?;:\u{2026}-\u{2013}\u{2014}\"".contains(c)
@@ -227,24 +297,139 @@ pub fn without_name(text: &str) -> Option<&str> {
         .map(|rest| rest.trim_matches(is_edge))
 }
 
-/// For speech in which the sound of the name was already found: the text of
-/// the name may be a little wrong if a clear request follows.
-pub fn after_heard_name(text: &str) -> Option<&str> {
+/// What the user wants, for speech in which the sound of the name was found.
+/// `None`: the text says that it was not the name.
+pub fn after_name(text: &str, sounded: Sounded) -> Option<&str> {
+    match sounded {
+        Sounded::Perhaps => after_heard_name(text).filter(may_be_request),
+        Sounded::Likely => after_heard_name(text)
+            .filter(may_be_request)
+            .or_else(|| clear_start(text, 3, COMMANDS)),
+        Sounded::Surely => after_sure_name(text),
+    }
+}
+
+/// As [`after_name`], if only an earlier text said that it was the name.
+pub fn after_confirmed_name(text: &str) -> Option<&str> {
+    after_sure_name(text).filter(may_be_request)
+}
+
+fn may_be_request(rest: &&str) -> bool {
+    after_any(rest, TALK).is_none()
+}
+
+/// The text of the name may be a little wrong if a clear request follows.
+fn after_heard_name(text: &str) -> Option<&str> {
     if let Some(rest) = without_name(text) {
         return Some(rest);
     }
-    let mut rest = after_any(text, NEARLY)?;
-    let mut found = None;
-    for _ in 0..4 {
-        if after_any(rest, STARTS).is_some() {
-            found = Some(rest.trim_matches(is_edge));
+    let clear = |rest: &str| after_any(rest, STARTS).is_some();
+    if let Some(mut rest) = after_any(text, NEARLY).or_else(|| after_like_name(text)) {
+        let mut found = None;
+        for _ in 0..4 {
+            if clear(rest) {
+                found = Some(rest.trim_matches(is_edge));
+            }
+            match after_any(rest, NEARLY_ENDS) {
+                Some(shorter) => rest = shorter,
+                None => break,
+            }
         }
-        match after_any(rest, NEARLY_ENDS) {
-            Some(shorter) => rest = shorter,
-            None => break,
+        if found.is_some() {
+            return found;
         }
     }
-    found
+    // Somebody else was talking just before the name.
+    word_starts(text)
+        .take(7)
+        .filter_map(|rest| after_any(rest, NAMES))
+        .find(|rest| clear(rest))
+        .map(|rest| rest.trim_matches(is_edge))
+}
+
+/// The rest after a word such as "Pukem" or "Kookum", which the speech model
+/// makes up for "Hukum".
+fn after_like_name(text: &str) -> Option<&str> {
+    let text = text.trim_start_matches(is_edge);
+    let end = text
+        .find(|c: char| !c.is_alphabetic())
+        .unwrap_or(text.len());
+    let word = text[..end].to_lowercase();
+    let vowel = |c: char| "aeiou".contains(c);
+    // Any beginning, such as "th".
+    let rest = word.trim_start_matches(|c| !vowel(c));
+    if word.len() - rest.len() > 2 {
+        return None;
+    }
+    // Vowels, a sound like k, vowels, m.
+    let middle = rest.trim_start_matches(vowel);
+    let last = middle.trim_start_matches(|c| "kcgqh".contains(c));
+    let close = last.trim_start_matches(vowel);
+    let whole = middle.len() < rest.len() && last.len() < middle.len() && close.len() < last.len();
+    (whole && ["m", "mb", "me", "ms", "mm"].contains(&close)).then(|| &text[end..])
+}
+
+/// Other people may have talked just before the name, and the text of the
+/// name may be wrong.
+fn after_sure_name(text: &str) -> Option<&str> {
+    // "a hukum" is found at "a", so look for the name alone.
+    word_starts(text)
+        .take(12)
+        .find_map(|rest| after_any(rest, NAMES))
+        .map(|rest| rest.trim_matches(is_edge))
+        .or_else(|| word_starts(text).take(12).find_map(after_heard_name))
+        .or_else(|| clear_start(text, 4, STARTS))
+}
+
+/// The text from its first word on, from its second word on, and so on.
+fn word_starts(text: &str) -> impl Iterator<Item = &str> {
+    let words = text.split_whitespace();
+    words.map(move |word| &text[word.as_ptr() as usize - text.as_ptr() as usize..])
+}
+
+/// A request that begins in the first words. Often the speech model writes
+/// "Open, open Notepad" or "Open the search for lamps" for "Hukum, ...".
+fn clear_start<'a>(text: &'a str, words: usize, starts: &[&str]) -> Option<&'a str> {
+    let first = word_starts(text)
+        .take(words)
+        .find(|rest| after_any(rest, starts).is_some())?;
+    let second = after(first, "open").map(|rest| after(rest, "the").unwrap_or(rest));
+    let second = second.map(|rest| rest.trim_start_matches(is_edge));
+    let whole = |rest: &&str| {
+        after_any(rest, starts).is_some_and(|more| !more.trim_matches(is_edge).is_empty())
+    };
+    Some(second.filter(whole).unwrap_or(first))
+}
+
+/// "3.5" has no end of a sentence in it.
+pub(crate) fn sentences(text: &str) -> Vec<&str> {
+    let mut all = Vec::new();
+    let mut from = 0;
+    for (at, letter) in text.char_indices() {
+        if ".?!".contains(letter) && text[at + 1..].starts_with(' ') {
+            all.push(text[from..=at].trim());
+            from = at + 1;
+        }
+    }
+    all.push(text[from..].trim());
+    all.retain(|sentence| !sentence.is_empty());
+    all
+}
+
+/// For speech: the last sentences can come from somebody else in the room.
+/// After a whole command they only count if they are requests too.
+pub fn without_others<'a>(text: &'a str, app_exists: AppExists) -> &'a str {
+    let all = sentences(text);
+    let Some((first, others)) = all.split_first().filter(|(_, rest)| !rest.is_empty()) else {
+        return text;
+    };
+    let goes_on = ["and", "then", "also", "after that"];
+    let more = others.iter().any(|sentence| {
+        after_any(sentence, &goes_on).is_some() || after_any(clean(sentence), STARTS).is_some()
+    });
+    let whole = sure(first, app_exists)
+        .is_some_and(|list| !list.iter().any(|c| matches!(c, Command::Type(_))));
+    if whole && !more { first } else { text }
 }
 
 /// Without the name, politeness and the full stop. What is typed into a text
@@ -277,6 +462,27 @@ pub fn clean(text: &str) -> &str {
     }
 }
 
+/// "Ask the cloud AI ...", "... with the cloud AI": the rest, if the user
+/// clearly wants the cloud AI.
+pub fn for_cloud(text: &str) -> Option<&str> {
+    const NAMES: &[&str] = &["the cloud ai", "cloud ai", "the cloud", "holo"];
+    let named = |start: &str| -> Option<&str> { after_any(after(text, start)?, NAMES) };
+    let first = ["ask", "use", "with", "using", "let"]
+        .iter()
+        .find_map(|start| named(start))
+        .map(|rest| after_any(rest, &["to", "and", "for"]).unwrap_or(rest));
+    let last = || {
+        NAMES.iter().find_map(|name| {
+            let rest = before(text, name)?;
+            ["with", "using"].iter().find_map(|word| before(rest, word))
+        })
+    };
+    first
+        .or_else(last)
+        .map(|rest| rest.trim_matches(is_edge))
+        .filter(|rest| !rest.is_empty())
+}
+
 /// Lower case, single spaces, no marks at the edges of words.
 fn plain(text: &str) -> String {
     text.to_lowercase()
@@ -304,11 +510,16 @@ fn no_article(text: &str) -> &str {
 
 fn folder(text: &str) -> Option<Folder> {
     let text = plain(no_article(text));
+    if text == "music folder" {
+        return Some(Folder::Music);
+    }
     let text = text.strip_suffix(" folder").unwrap_or(&text);
     Some(match text {
         "downloads" | "download" | "downloaded files" => Folder::Downloads,
         "documents" | "document" | "docs" => Folder::Documents,
         "desktop" => Folder::Desktop,
+        "pictures" => Folder::Pictures,
+        "videos" => Folder::Videos,
         _ => return None,
     })
 }
@@ -1474,6 +1685,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_cloud_is_only_used_when_the_user_says_so() {
+        for (text, rest) in [
+            (
+                "ask the cloud AI why the sky is blue",
+                "why the sky is blue",
+            ),
+            ("Use the cloud to plan my week", "plan my week"),
+            ("use cloud AI: explain gravity", "explain gravity"),
+            ("explain gravity with the cloud AI", "explain gravity"),
+        ] {
+            assert_eq!(for_cloud(text), Some(rest), "{text}");
+        }
+        for text in [
+            "what is the cloud",
+            "open the cloud storage folder",
+            "ask Ravi about the cloud",
+            "use the cloud",
+        ] {
+            assert_eq!(for_cloud(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn words_of_other_people_do_not_count() {
+        for (text, wanted) in [
+            (
+                "Open Notepad. The document says that the outcome is good",
+                "Open Notepad.",
+            ),
+            ("Turn the volume up. I think we", "Turn the volume up."),
+            ("Open Notepad. Type hello", "Open Notepad. Type hello"),
+            (
+                "Open Notepad. Then write a poem",
+                "Open Notepad. Then write a poem",
+            ),
+            (
+                "Type I am late. The train had a problem",
+                "Type I am late. The train had a problem",
+            ),
+            (
+                "How do I learn chess? I know the rules",
+                "How do I learn chess? I know the rules",
+            ),
+            ("Open Notepad", "Open Notepad"),
+        ] {
+            assert_eq!(without_others(text, &exists), wanted, "{text}");
+        }
+    }
+
+    #[test]
     fn a_misheard_name_needs_a_clear_request() {
         for (text, rest) in [
             ("Hukum, open Notepad", "open Notepad"),
@@ -1483,6 +1744,20 @@ mod tests {
             ("Look up. What time is it", "What time is it"),
             ("Look come set the volume to 30%", "set the volume to 30%"),
             ("Huku, can you open Excel", "can you open Excel"),
+            (
+                "Click on which planet is the biggest",
+                "which planet is the biggest",
+            ),
+            ("Pukem, open the calculator", "open the calculator"),
+            ("Kookum open the calculator", "open the calculator"),
+            ("Thukum, open the calculator", "open the calculator"),
+            ("Huku's open Notepad", "open Notepad"),
+            ("How come open Notepad", "open Notepad"),
+            ("Who can open the calculator", "open the calculator"),
+            (
+                "How can we use it? Hukum, which planet is the biggest",
+                "which planet is the biggest",
+            ),
         ] {
             assert_eq!(after_heard_name(text), Some(rest), "{text}");
         }
@@ -1493,8 +1768,95 @@ mod tests {
             "Book him a ticket for the next train please",
             "Look",
             "Open the window",
+            "Who can come to the meeting tomorrow",
+            "How come you are late",
+            "Token ring networks are old",
+            "Could you pass me the salt",
+            "They said hukum is an order in Hindi",
         ] {
             assert_eq!(after_heard_name(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_likely_name_needs_a_command_but_no_name_in_the_text() {
+        for (text, rest) in [
+            ("Open the calculator.", "Open the calculator."),
+            ("Put now open the calculator", "open the calculator"),
+            ("Open, open Notepad", "open Notepad"),
+            (
+                "Open the search for the weather in Delhi",
+                "search for the weather in Delhi",
+            ),
+            (
+                "Search for open source games",
+                "Search for open source games",
+            ),
+            ("What time is it?", "What time is it?"),
+            ("Hukum, why is the sky blue", "why is the sky blue"),
+        ] {
+            assert_eq!(after_name(text, Sounded::Likely), Some(rest), "{text}");
+        }
+        for text in [
+            "What are you doing here",
+            "Who can come to the meeting tomorrow",
+            "I told him to open the door",
+            "Stop it, please",
+        ] {
+            assert_eq!(after_name(text, Sounded::Likely), None, "{text}");
+        }
+        assert_eq!(after_name("Open the calculator", Sounded::Perhaps), None);
+    }
+
+    /// "How come you" sounds a lot like the name.
+    #[test]
+    fn talk_is_not_a_request() {
+        for text in [
+            "Hukum you did not call him",
+            "Hukum to the meeting tomorrow",
+            "Hukum, and then we left",
+            "Hukum a ticket for the next train",
+            "Hukum come to the meeting",
+        ] {
+            for sounded in [Sounded::Perhaps, Sounded::Likely] {
+                assert_eq!(after_name(text, sounded), None, "{text}");
+            }
+            assert_eq!(after_confirmed_name(text), None, "{text}");
+        }
+        for (text, rest) in [
+            ("Hukum, open YouTube", "open YouTube"),
+            ("Hukum, today's weather", "today's weather"),
+            ("Hukum", ""),
+        ] {
+            assert_eq!(after_name(text, Sounded::Perhaps), Some(rest), "{text}");
+            assert_eq!(after_confirmed_name(text), Some(rest), "{text}");
+        }
+        // The sound alone was clear enough.
+        let clear = after_name("Hukum, the lights", Sounded::Surely);
+        assert_eq!(clear, Some("the lights"));
+    }
+
+    #[test]
+    fn a_sure_name_is_found_behind_other_talk() {
+        for (text, rest) in [
+            ("Hukum, open Notepad", "open Notepad"),
+            (
+                "the children like the school. Hukum, open Notepad",
+                "open Notepad",
+            ),
+            ("Oh, hookum what time is it?", "what time is it"),
+            ("and then look whom, open Notepad", "open Notepad"),
+            ("Welcome, open Notepad", "open Notepad"),
+            ("Open Notepad", "Open Notepad"),
+            ("Hukum", ""),
+        ] {
+            assert_eq!(after_sure_name(text), Some(rest), "{text}");
+        }
+        for text in [
+            "In other news, the government presented the budget",
+            "Thank you",
+        ] {
+            assert_eq!(after_sure_name(text), None, "{text}");
         }
     }
 
@@ -1576,6 +1938,8 @@ mod tests {
                 "take me to the documents folder",
                 Command::OpenFolder(Folder::Documents),
             ),
+            ("open my pictures", Command::OpenFolder(Folder::Pictures)),
+            ("show my music folder", Command::OpenFolder(Folder::Music)),
             (
                 "open Bluetooth",
                 Command::OpenSettings(SettingsPage::Bluetooth),

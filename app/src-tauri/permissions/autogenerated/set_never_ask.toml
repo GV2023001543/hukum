@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-never-ask"
+description = "Enables the set_never_ask command without any pre-configured scope."
+commands.allow = ["set_never_ask"]
+
+[[permission]]
+identifier = "deny-set-never-ask"
+description = "Denies the set_never_ask command without any pre-configured scope."
+commands.deny = ["set_never_ask"]

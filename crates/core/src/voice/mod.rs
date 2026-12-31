@@ -3,13 +3,16 @@
 //! microphone -> speech or not -> "Hukum" -> the whole request -> text
 //!
 //! Sound stays in memory and is thrown away. Until "Hukum" is heard, only
-//! the last few seconds are kept, and nothing turns them into text.
+//! the last few seconds are kept. They only become text if they sounded like
+//! the name, to find out whether it really was the name.
 
 pub mod chime;
 pub mod ear;
 pub mod listener;
 pub mod mic;
 pub mod mouth;
+pub mod name;
+mod net;
 
 use std::path::{Path, PathBuf};
 

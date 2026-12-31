@@ -32,15 +32,50 @@
   ClearErrors
 !macroend
 
-!macro NSIS_HOOK_PREINSTALL
-  !insertmacro HUKUM_MOVE_OLD_FILE
+; The local AI ends a moment after Hukum. Until then its files cannot be
+; replaced or deleted, and they stayed behind.
+!macro HUKUM_WAIT_FOR_ENGINE
+  ${For} $R1 1 40
+    ClearErrors
+    Delete "$INSTDIR\engine\llama-server.exe"
+    ${IfNot} ${Errors}
+      ${ExitFor}
+    ${EndIf}
+    Sleep 250
+  ${Next}
+  ClearErrors
 !macroend
 
+!macro NSIS_HOOK_PREINSTALL
+  !insertmacro HUKUM_MOVE_OLD_FILE
+  !insertmacro HUKUM_WAIT_FOR_ENGINE
+  ; Files of older versions that nothing uses any more.
+  Delete "$INSTDIR\voice\encoder.onnx"
+  Delete "$INSTDIR\voice\decoder.onnx"
+  Delete "$INSTDIR\voice\joiner.onnx"
+  Delete "$INSTDIR\voice\tokens.txt"
+  Delete "$INSTDIR\voice\clean.onnx"
+  Delete "$INSTDIR\licenses\gtcrn.txt"
+  Delete "$INSTDIR\licenses\whisper.cpp.txt"
+  Delete "$INSTDIR\licenses\whisper-model.txt"
+  ClearErrors
+!macroend
+
+; Hukum opens while the installer is still there and gets its AI for this
+; computer: which one depends on the memory and the graphics card. The download
+; has a window with progress and Cancel, and goes on after a lost connection.
 !macro NSIS_HOOK_POSTINSTALL
   Delete "$INSTDIR\${MAINBINARYNAME}.exe.old"
+  ${IfNot} ${Silent}
+  ${AndIf} $PassiveMode != 1
+    DetailPrint "Hukum is getting its AI. You can finish the installation meanwhile."
+    Exec '"$INSTDIR\${MAINBINARYNAME}.exe"'
+  ${EndIf}
+  ClearErrors
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
   !insertmacro HUKUM_MOVE_OLD_FILE
+  !insertmacro HUKUM_WAIT_FOR_ENGINE
   Delete "$INSTDIR\${MAINBINARYNAME}.exe.old"
 !macroend

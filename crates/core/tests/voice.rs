@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use hukum_core::intent::{after_heard_name, clean};
+use hukum_core::intent::{
+    Sounded, after_confirmed_name, after_name, clean, without_name, without_others,
+};
 use hukum_core::voice::{Ear, Event, Listener, Mouth, RATE};
 
 /// What to say: an SSML text for each file name.
@@ -60,9 +62,13 @@ function Save($file, $voice, $rate, $text) {
     sounds
 }
 
+/// The small models that come with Hukum.
+fn voice_files() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../app/src-tauri/voice")
+}
+
 fn listener() -> Listener {
-    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../app/src-tauri/voice");
-    let mut listener = Listener::new(&folder).unwrap();
+    let mut listener = Listener::new(&voice_files()).unwrap();
     listener.set_by_name(true);
     listener
 }
@@ -110,7 +116,7 @@ fn name(sound: usize) -> String {
 #[derive(Default)]
 struct Run {
     woke: bool,
-    sure: bool,
+    sounded: Option<Sounded>,
     /// Seconds after the end of the speech.
     heard_after: f32,
     request: Option<Vec<f32>>,
@@ -123,7 +129,7 @@ fn run(listener: &mut Listener, sound: &[f32], speech_end: usize) -> Run {
         for event in listener.feed(piece) {
             match event {
                 Event::Woke => run.woke = true,
-                Event::Sure => run.sure = true,
+                Event::Name(sounded) => run.sounded = Some(sounded),
                 Event::Heard(request) => {
                     let now = (at + 1) * 480;
                     run.heard_after = (now as f32 - speech_end as f32) / RATE as f32;
@@ -163,7 +169,7 @@ fn hukum_and_a_request() {
         }
     }
     let sounds = speak("requests", &texts);
-    let ear = Ear::new().unwrap();
+    let ear = Ear::new(&voice_files()).unwrap();
     let mut listener = listener();
     let mut hiss = Hiss(7, [0.0; 3]);
     let (mut woke, mut sure, mut named, mut right) = (0, 0, 0, 0);
@@ -179,7 +185,7 @@ fn hukum_and_a_request() {
         sound.extend(hiss.room(2.0, noise));
         let result = run(&mut listener, &sound, speech_end);
         woke += usize::from(result.woke);
-        sure += usize::from(result.sure);
+        sure += usize::from(result.sounded == Some(Sounded::Surely));
         let wanted = requests[file[5..].trim().parse::<usize>().unwrap()];
         let Some(request) = result.request else {
             println!(
@@ -191,14 +197,10 @@ fn hukum_and_a_request() {
         };
         ends.push(result.heard_after);
         let began = Instant::now();
-        let text = ear.recognize(&request).unwrap_or_default();
+        let text = ear.recognize(&request, result.sounded).unwrap_or_default();
         times.push(began.elapsed().as_millis());
-        let rest = after_heard_name(&text);
+        let rest = after_name(&text, result.sounded.unwrap());
         named += usize::from(rest.is_some());
-        let simple = |t: &str| -> String {
-            let t = clean(t).to_lowercase().replace("thirty percent", "30%");
-            t.chars().filter(|c| c.is_alphanumeric()).collect()
-        };
         let same = rest.is_some_and(|rest| simple(rest) == simple(wanted));
         right += usize::from(same);
         if !same {
@@ -253,7 +255,7 @@ fn other_talk_does_not_wake_it() {
         }
     }
     let sounds = speak("talk", &texts);
-    let ear = Ear::new().unwrap();
+    let ear = Ear::new(&voice_files()).unwrap();
     let mut listener = listener();
     let mut hiss = Hiss(11, [0.0; 3]);
     let (mut looked, mut sure, mut acted, mut seconds) = (0, 0, 0, 0.0);
@@ -265,13 +267,13 @@ fn other_talk_does_not_wake_it() {
         seconds += sound.len() as f32 / RATE as f32;
         let result = run(&mut listener, &sound, speech_end);
         looked += usize::from(result.woke);
-        sure += usize::from(result.sure);
+        sure += usize::from(result.sounded == Some(Sounded::Surely));
         if let Some(request) = result.request.or_else(|| match listener.finish(true) {
             Some(Event::Heard(request)) => Some(request),
             _ => None,
         }) {
-            let text = ear.recognize(&request).unwrap_or_default();
-            let passed = after_heard_name(&text).is_some();
+            let text = ear.recognize(&request, result.sounded).unwrap_or_default();
+            let passed = after_name(&text, result.sounded.unwrap()).is_some();
             acted += usize::from(passed);
             println!(
                 "  {} {file}: {text}",
@@ -350,12 +352,8 @@ fn pauses_buttons_and_silence() {
     let result = play(&mut listener, &[("request", 1.5)]);
     assert!(!result.woke && result.request.is_some());
 
-    // In the middle of a sentence the name is not for Hukum...
-    assert!(!play(&mut listener, &[("talk", 1.5)]).woke);
-    // ...except while Hukum itself is talking.
-    listener.set_talking(true);
+    // Without a pause before the name, because others talk or Hukum does.
     assert!(play(&mut listener, &[("talk", 1.5)]).woke);
-    listener.set_talking(false);
 
     // Off means off.
     listener.set_by_name(false);
@@ -406,7 +404,7 @@ fn ordinary_talk_is_left_alone() {
         sound.extend(hiss.room(0.8, 0.004));
         seconds += sound.len() as f32 / RATE as f32;
         let result = run(&mut listener, &sound, 0);
-        sure += usize::from(result.sure);
+        sure += usize::from(result.sounded == Some(Sounded::Surely));
         if result.woke {
             woke += 1;
             println!("  sounded like the name: {file}");
@@ -462,4 +460,295 @@ fn the_mouth_can_be_stopped() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(!mouth.is_talking());
+}
+
+/// Numbers only: how loud the room and speech arrive, and how often something
+/// sounds like the name. Nothing is saved, and no words are shown.
+#[test]
+#[ignore = "uses the microphone"]
+fn what_the_microphone_delivers() {
+    let mut mic = hukum_core::voice::Mic::open().unwrap();
+    let mut listener = listener();
+    let ear = Ear::new(&voice_files()).unwrap();
+    let mut levels: Vec<f32> = Vec::new();
+    let (mut speech, mut steps) = (0, 0);
+    let (mut sounded, mut passed) = (Sounded::Perhaps, 0);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(60) {
+        let sound = mic.read().unwrap();
+        levels.extend(sound.chunks(RATE as usize / 50).map(|part| {
+            let power = part.iter().map(|s| s * s).sum::<f32>() / part.len() as f32;
+            20.0 * power.sqrt().max(1e-7).log10()
+        }));
+        for event in listener.feed(&sound) {
+            match event {
+                Event::Woke => sounded = Sounded::Perhaps,
+                Event::Name(more) => sounded = more,
+                Event::Maybe(part) | Event::Heard(part) => {
+                    let text = ear.recognize(&part, Some(sounded)).unwrap_or_default();
+                    let rest = after_name(&text, sounded);
+                    passed += usize::from(rest.is_some());
+                    println!(
+                        "  at {} s: {sounded:?}, {} words, name written {}, accepted {}",
+                        start.elapsed().as_secs(),
+                        text.split_whitespace().count(),
+                        without_name(&text).is_some(),
+                        rest.is_some()
+                    );
+                }
+                Event::Quiet => {}
+            }
+        }
+        steps += 1;
+        speech += usize::from(listener.is_speech());
+    }
+    levels.sort_by(f32::total_cmp);
+    let at = |part: usize| levels[(levels.len() - 1) * part / 100];
+    println!(
+        "  level in dB: 5 % {:.0}, half {:.0}, 95 % {:.0}, loudest {:.0}; speech {} % of the time, {passed} accepted",
+        at(5),
+        at(50),
+        at(95),
+        at(100),
+        speech * 100 / steps
+    );
+}
+
+fn wav(path: &std::path::Path) -> Vec<f32> {
+    let bytes = std::fs::read(path).unwrap();
+    let sound = bytes[44..].as_chunks::<2>().0.iter();
+    sound
+        .map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0)
+        .collect()
+}
+
+/// What is said in the scenes.
+const REQUESTS: [&str; 12] = [
+    "open notepad",
+    "what time is it",
+    "open the calculator",
+    "search for the weather in Delhi",
+    "which planet is the biggest",
+    "turn the volume up",
+    "open youtube",
+    "play some music",
+    "close this window",
+    "take a screenshot",
+    "open my downloads",
+    "how much battery is left",
+];
+
+/// Only the words count.
+fn simple(text: &str) -> String {
+    let text = clean(text).to_lowercase().replace("thirty percent", "30%");
+    text.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// Recorded or mixed scenes, such as many voices with other people talking
+/// in the room. HUKUM_SCENES is a folder with files such as
+/// `pos_talk10_<voice>_<request>_<end of speech in samples>.wav` and `neg_1.wav`.
+#[test]
+#[ignore = "needs a folder with scenes"]
+fn scenes() {
+    use std::sync::Mutex;
+    let folder = PathBuf::from(std::env::var("HUKUM_SCENES").expect("HUKUM_SCENES"));
+    let files = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|f| f.unwrap().path());
+    let mut files: Vec<PathBuf> = files.collect();
+    files.sort();
+    // Every third one is enough to compare.
+    let every: usize = std::env::var("HUKUM_EVERY").map_or(1, |n| n.parse().unwrap());
+    let mut files: Vec<PathBuf> = files.into_iter().step_by(every).collect();
+    files.reverse();
+    let todo = Mutex::new(files);
+    // For each kind: scenes, woke, sure, name in the text, seconds to the end,
+    // all words right.
+    type Row = (usize, usize, usize, usize, Vec<f32>, usize);
+    let rows: Mutex<BTreeMap<String, Row>> = Mutex::default();
+    std::thread::scope(|scope| {
+        // The speech model alone uses half of the processor.
+        for _ in 0..2 {
+            scope.spawn(|| {
+                let ear = Ear::new(&voice_files()).unwrap();
+                loop {
+                    let Some(path) = todo.lock().unwrap().pop() else {
+                        break;
+                    };
+                    let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+                    let parts: Vec<&str> = name.split('_').collect();
+                    let sound = wav(&path);
+                    let end = parts.last().unwrap().parse().unwrap_or(0);
+                    let positive = parts[0] == "pos";
+                    let wanted = positive.then(|| {
+                        let number: usize = parts[parts.len() - 2].parse().unwrap();
+                        REQUESTS[number]
+                    });
+                    let mut listener = listener();
+                    let (mut woke, mut sure, mut texts, mut after) = (0, 0, vec![], None);
+                    let (mut sounded, mut passed) = (Sounded::Perhaps, 0);
+                    // As in the app: the text of an unsure request comes a
+                    // moment later, and then it goes on or is forgotten.
+                    let mut decision: Option<(usize, usize, Sounded, bool)> = None;
+                    let (mut right, mut confirmed) = (false, false);
+                    for (at, piece) in sound.chunks(480).enumerate() {
+                        if let Some((when, which, was, yes)) = decision
+                            && at * 480 >= when
+                        {
+                            decision = None;
+                            let open = sounded < Sounded::Surely && which == woke;
+                            if open && yes && listener.is_hearing() {
+                                listener.confirm();
+                                sounded = Sounded::Surely;
+                                confirmed = true;
+                            } else if open && !yes && was == sounded {
+                                let _ = listener.finish(false);
+                            }
+                        }
+                        for event in listener.feed(piece) {
+                            match event {
+                                Event::Woke => {
+                                    woke += 1;
+                                    sounded = Sounded::Perhaps;
+                                    confirmed = false;
+                                }
+                                Event::Maybe(request) if sounded < Sounded::Surely => {
+                                    let text =
+                                        ear.recognize(&request, Some(sounded)).unwrap_or_default();
+                                    let yes = after_name(&text, sounded).is_some();
+                                    let when = at * 480 + RATE as usize * 2 / 10;
+                                    decision = Some((when, woke, sounded, yes));
+                                    texts.push((sounded, format!("maybe: {text}")));
+                                }
+                                Event::Name(now) => {
+                                    sounded = now;
+                                    sure += usize::from(now == Sounded::Surely);
+                                }
+                                Event::Heard(request) => {
+                                    let degree = if confirmed { Sounded::Likely } else { sounded };
+                                    let text =
+                                        ear.recognize(&request, Some(degree)).unwrap_or_default();
+                                    let rest = if confirmed {
+                                        after_confirmed_name(&text)
+                                    } else {
+                                        after_name(&text, sounded)
+                                    };
+                                    if let Some(rest) = rest {
+                                        let rest = simple(without_others(rest, &|_| true));
+                                        right |= wanted.is_some_and(|w| rest == simple(w));
+                                        passed += 1;
+                                        let now = (at * 480) as f32 - end as f32;
+                                        after = after.or(Some(now / RATE as f32));
+                                    }
+                                    texts.push((sounded, text));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if !positive || !right {
+                        println!("  {name}: woke {woke} {texts:?}");
+                    }
+                    let kind = if positive { parts[1] } else { "neg" };
+                    let mut rows = rows.lock().unwrap();
+                    let row = rows.entry(kind.to_string()).or_default();
+                    row.0 += 1;
+                    if positive {
+                        row.1 += usize::from(woke > 0);
+                        row.2 += usize::from(sure > 0);
+                        row.3 += usize::from(after.is_some());
+                        row.5 += usize::from(right);
+                        row.4.extend(after);
+                    } else {
+                        row.1 += woke;
+                        row.2 += sure;
+                        row.3 += passed;
+                    }
+                }
+            });
+        }
+    });
+    for (kind, (count, woke, sure, named, mut after, right)) in rows.into_inner().unwrap() {
+        after.sort_by(f32::total_cmp);
+        let late = after.get(after.len() / 2).copied().unwrap_or_default();
+        println!(
+            "RESULT {kind}: {count} scenes, woke {woke}, sure {sure}, named {named}, words right {right}, done {late:.1} s after the words"
+        );
+    }
+}
+
+/// Speech to text alone, for requests that were cut out: HUKUM_CUTS.
+#[test]
+#[ignore = "needs a folder of recordings"]
+fn texts() {
+    let folder = PathBuf::from(std::env::var("HUKUM_CUTS").expect("HUKUM_CUTS"));
+    let files_in = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|f| f.unwrap().path());
+    let mut paths: Vec<PathBuf> = files_in.collect();
+    paths.sort();
+    let show = std::env::var("HUKUM_SHOW").is_ok();
+    let ear = Ear::new(&voice_files()).unwrap();
+    for degree in [Sounded::Perhaps, Sounded::Likely, Sounded::Surely] {
+        let mut rows: BTreeMap<String, (usize, usize, usize, usize)> = BTreeMap::new();
+        let start = Instant::now();
+        for path in &paths {
+            let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+            let parts: Vec<&str> = name.split('_').collect();
+            let wanted = simple(REQUESTS[parts[parts.len() - 2].parse::<usize>().unwrap()]);
+            let text = ear.recognize(&wav(path), Some(degree)).unwrap_or_default();
+            let named = after_name(&text, Sounded::Likely);
+            let strict = after_name(&text, Sounded::Perhaps).is_some();
+            let sure = after_name(&text, Sounded::Surely);
+            let right = sure.is_some_and(|rest| simple(without_others(rest, &|_| true)) == wanted);
+            if show {
+                println!("  {name}: {text} | {named:?} {right}");
+            }
+            let row = rows.entry(parts[1].to_string()).or_default();
+            row.0 += 1;
+            row.1 += usize::from(strict);
+            row.2 += usize::from(named.is_some());
+            row.3 += usize::from(right);
+        }
+        let took = start.elapsed().as_secs_f32() / paths.len() as f32 * 1000.0;
+        let cells = rows
+            .iter()
+            .map(|(k, r)| format!("{k} {}: {} {} {}", r.0, r.1, r.2, r.3));
+        println!(
+            "RESULT {degree:?} {took:4.0} ms | {}",
+            cells.collect::<Vec<_>>().join(" | ")
+        );
+    }
+}
+
+/// The scores of the name finder alone, for one recording: HUKUM_SCENE.
+#[test]
+#[ignore = "needs a recording"]
+fn scores() {
+    let mut finder = hukum_core::voice::name::NameFinder::new(&voice_files()).unwrap();
+    let sound = wav(std::env::var("HUKUM_SCENE").expect("HUKUM_SCENE").as_ref());
+    let start = Instant::now();
+    let scores: Vec<f32> = sound.chunks(1280).filter_map(|p| finder.feed(p)).collect();
+    let part = start.elapsed().as_secs_f32() / (sound.len() as f32 / RATE as f32) * 100.0;
+    println!("  {part:.2} % of one core, {} scores", scores.len());
+    println!("  {:.3?}", &scores[20..scores.len().min(50)]);
+    // When something happens, and how loud everything is meanwhile.
+    let mut listener = listener();
+    for (at, piece) in sound.chunks(512).enumerate() {
+        for event in listener.feed(piece) {
+            let what = match event {
+                Event::Maybe(sound) => format!("maybe, {:.1} s", sound.len() as f32 / 16000.0),
+                Event::Heard(sound) => format!("heard, {:.1} s", sound.len() as f32 / 16000.0),
+                other => format!("{other:?}"),
+            };
+            println!("  {:.2} s: {what}", (at + 1) as f32 * 0.032);
+        }
+        if at % 8 == 7 && listener.is_hearing() {
+            println!(
+                "  {:.2} s: {}",
+                (at + 1) as f32 * 0.032,
+                listener.levels_now()
+            );
+        }
+    }
 }

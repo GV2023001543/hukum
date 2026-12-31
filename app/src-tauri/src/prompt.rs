@@ -79,7 +79,8 @@ impl AppPrompt {
         *self.waiting.open() = Some((shown, reply));
         if let Some(ask) = self.app.get_webview_window("ask") {
             let _ = ask.emit_to("ask", "question", ());
-            stage::place(&self.app);
+            stage::appear(&self.app);
+            stage::place_question(&self.app);
             stage::bring_front(&ask);
         }
     }

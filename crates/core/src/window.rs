@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
@@ -31,16 +31,17 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, EVENT_SYSTEM_FOREGROUND, EnumWindows, GA_ROOT, GA_ROOTOWNER, GW_OWNER,
-    GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, HWND_TOP, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible,
-    IsZoomed, PostMessageW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_ASYNCWINDOWPOS,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
-    SetWindowPos, ShowWindow, ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_NCACTIVATE,
-    WM_NCPAINT, WindowFromPoint,
+    GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindow,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_TOP, HWND_TOPMOST, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SM_SWAPBUTTON, SW_HIDE, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_NCACTIVATE, WM_NCPAINT, WindowFromPoint,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -385,6 +386,32 @@ pub fn never_paint_frame(id: WindowId) {
         }
     }
     let _ = unsafe { SetWindowSubclass(hwnd(id), Some(answer), 1, 0) };
+}
+
+/// Move the window with the mouse until the button is let go. The way of
+/// Windows itself paints a line of that old title bar.
+pub fn follow_mouse(id: WindowId) {
+    let mouse = || {
+        let mut at = POINT::default();
+        unsafe { GetCursorPos(&mut at) }.ok().map(|()| at)
+    };
+    let left = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } == 0 {
+        VK_LBUTTON
+    } else {
+        VK_RBUTTON
+    };
+    let mut place = RECT::default();
+    let (Some(from), Ok(())) = (mouse(), unsafe { GetWindowRect(hwnd(id), &mut place) }) else {
+        return;
+    };
+    while unsafe { GetAsyncKeyState(i32::from(left.0)) } < 0 && is_open(id) {
+        if let Some(now) = mouse() {
+            let (x, y) = (place.left + now.x - from.x, place.top + now.y - from.y);
+            let how = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+            let _ = unsafe { SetWindowPos(hwnd(id), None, x, y, 0, 0, how) };
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
 }
 
 static ON_FRONT: OnceLock<fn(WindowId)> = OnceLock::new();

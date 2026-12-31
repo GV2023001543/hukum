@@ -1,6 +1,6 @@
 {
   "identifier": "setup",
-  "description": "The first start: gets the two model files",
+  "description": "The first start: gets the local AI",
   "windows": [
     "setup"
   ],

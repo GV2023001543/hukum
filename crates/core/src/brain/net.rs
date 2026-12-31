@@ -46,6 +46,9 @@ impl Net {
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .timeout(timeout)
+            // Between requests nobody notices that the other side has closed the
+            // connection. The local AI does that after 5 seconds.
+            .pool_idle_timeout(Duration::from_secs(4))
             .build()
             .map_err(|_| failed())?;
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -240,5 +243,43 @@ pub(crate) mod testing {
             "HTTP/1.1 {status}\r\n{headers}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    use super::*;
+
+    /// llama-server closes a connection that was unused for 5 seconds. The
+    /// next request must not go into that closed connection.
+    #[test]
+    fn a_request_after_a_pause_reaches_the_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut part = [0; 4096];
+                while stream.read(&mut part).is_ok_and(|n| n > 0) {
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .unwrap();
+                }
+            }
+        });
+        let gate = Arc::new(Gate::default());
+        let net = Net::in_background(gate, Duration::from_secs(2)).unwrap();
+        for pause in [0, 100, 5500] {
+            std::thread::sleep(Duration::from_millis(pause));
+            let answer = net.send(&address, None, None, &mut |_| {});
+            assert_eq!(answer.unwrap().body, "ok", "after {pause} ms");
+        }
     }
 }

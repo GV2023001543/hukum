@@ -7,8 +7,9 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_AppsFolder, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
-    IEnumShellItems, IShellItem, IShellItem2, KF_FLAG_DEFAULT, SHGetKnownFolderItem,
-    SHGetKnownFolderPath, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, ShellExecuteW,
+    FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos, IEnumShellItems, IShellItem, IShellItem2,
+    KF_FLAG_DEFAULT, SHGetKnownFolderItem, SHGetKnownFolderPath, SIGDN_NORMALDISPLAY,
+    SIGDN_PARENTRELATIVEPARSING, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, Interface, PWSTR, w};
@@ -297,6 +298,9 @@ pub fn folder_path(folder: Folder) -> Result<std::path::PathBuf> {
         Folder::Downloads => &FOLDERID_Downloads,
         Folder::Documents => &FOLDERID_Documents,
         Folder::Desktop => &FOLDERID_Desktop,
+        Folder::Pictures => &FOLDERID_Pictures,
+        Folder::Music => &FOLDERID_Music,
+        Folder::Videos => &FOLDERID_Videos,
     };
     let path = unsafe {
         SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None)

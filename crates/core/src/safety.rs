@@ -8,7 +8,7 @@ use crate::types::{Ability, Control, Error, Focus, Result, WindowInfo};
 pub enum Risk {
     Low,
     Medium,
-    /// Always asks. Unclear actions are High too.
+    /// Asks, unless the user decided in Settings that Hukum never asks.
     High,
     Blocked,
 }
@@ -19,27 +19,45 @@ pub struct Verdict {
     pub risk: Risk,
     /// Why, in words for the approval question.
     pub reason: &'static str,
+    /// High only because nobody knows what it does.
+    unclear: bool,
 }
 
 impl Verdict {
-    pub const LOW: Self = Self {
-        risk: Risk::Low,
-        reason: "",
-    };
-    pub const MEDIUM: Self = Self {
-        risk: Risk::Medium,
-        reason: "",
-    };
+    pub const LOW: Self = Self::plain(Risk::Low);
+    pub const MEDIUM: Self = Self::plain(Risk::Medium);
+    const BLOCKED: Self = Self::plain(Risk::Blocked);
 
     /// A page the user did not name. Its address could carry private text.
     pub const UNASKED_SITE: Self =
         Self::high("You did not name this web page in your command. The AI chose it.");
 
+    const fn plain(risk: Risk) -> Self {
+        Self {
+            risk,
+            reason: "",
+            unclear: false,
+        }
+    }
+
     const fn high(reason: &'static str) -> Self {
         Self {
-            risk: Risk::High,
             reason,
+            ..Self::plain(Risk::High)
         }
+    }
+
+    const fn unclear(reason: &'static str) -> Self {
+        Self {
+            unclear: true,
+            ..Self::high(reason)
+        }
+    }
+
+    /// The user said "click" and exactly this name, so they know what it does.
+    /// Sending, deleting and so on still count as High.
+    pub fn named_by_user(self) -> Self {
+        if self.unclear { Self::MEDIUM } else { self }
     }
 
     /// `from_command`: the user's own command clearly asked for this action.
@@ -56,7 +74,7 @@ impl Verdict {
         (!self.needs_approval(from_command)).then_some(Cleared(self.risk))
     }
 
-    /// Permission from the user's own answer.
+    /// Permission from the user's own answer, or from their setting.
     pub(crate) fn approved_by_user(self) -> Option<Cleared> {
         (self.risk != Risk::Blocked).then_some(Cleared(self.risk))
     }
@@ -380,10 +398,7 @@ fn button_name(name: &str) -> String {
 }
 
 pub fn click_risk(window: &WindowInfo, control: &Control) -> Verdict {
-    const BLOCKED: Verdict = Verdict {
-        risk: Risk::Blocked,
-        reason: "",
-    };
+    const BLOCKED: Verdict = Verdict::BLOCKED;
     let shell_window = window.exe == "explorer.exe" || is_launcher(window);
     if control.is_password {
         return BLOCKED;
@@ -437,7 +452,7 @@ pub fn click_risk(window: &WindowInfo, control: &Control) -> Verdict {
     {
         return Verdict::MEDIUM;
     }
-    Verdict::high("I do not know what this does.")
+    Verdict::unclear("I do not know what this does.")
 }
 
 /// Blocked clicks are errors. High-risk ones come back for approval.
@@ -489,6 +504,15 @@ pub fn check_text_target(window: &WindowInfo, focus: &Focus) -> Result<Verdict> 
         ));
     }
     Ok(Verdict::MEDIUM)
+}
+
+/// Enter in a search box only searches.
+fn is_search_box(focus: &Focus) -> bool {
+    let control = &focus.control;
+    focus.is_text()
+        && !focus.multiline
+        && (has_any(&control.name, &["search", "find"])
+            || has_any(&control.automation_id, &["search"]))
 }
 
 /// Places where neither text nor Enter may ever go, even with approval.
@@ -560,6 +584,7 @@ pub fn check_keys(window: &WindowInfo, focus: Option<&Focus>, combo: &KeyCombo) 
         )),
         // Chrome and Edge: this opens a page or a search.
         KeyRule::LineBreak if focus.control.class_name == "OmniboxViewViews" => Ok(Verdict::LOW),
+        KeyRule::LineBreak if is_search_box(focus) => Ok(Verdict::LOW),
         KeyRule::LineBreak if !focus.is_text() => check_click(window, &focus.control),
         KeyRule::LineBreak => Ok(Verdict::high("Enter here may send or submit something.")),
     }
@@ -698,6 +723,28 @@ mod tests {
             click_risk(&notepad(), &control(0, "Text", "Go")).risk,
             Risk::High
         );
+    }
+
+    #[test]
+    fn a_button_that_the_user_named_is_not_unclear() {
+        let verdict = |name| click_risk(&notepad(), &control(0, "Button", name)).named_by_user();
+        assert_eq!(verdict("Alpha"), Verdict::MEDIUM);
+        assert_eq!(verdict("Delete").risk, Risk::High);
+        assert_eq!(verdict("Buy now").risk, Risk::Blocked);
+    }
+
+    #[test]
+    fn enter_in_a_search_box_only_searches() {
+        let enter = parse_keys("enter").unwrap();
+        let page = window("chrome.exe", "Chrome_WidgetWin_1", "Page - Google Chrome");
+        for name in ["Search", "Search mail", "Find in page"] {
+            let verdict = check_keys(&page, Some(&focus("Edit", name)), &enter);
+            assert_eq!(risk(verdict), Risk::Low, "{name}");
+        }
+        for name in ["Message", "Comment", "", "Researcher name"] {
+            let verdict = check_keys(&page, Some(&focus("Edit", name)), &enter);
+            assert_eq!(risk(verdict), Risk::High, "{name}");
+        }
     }
 
     #[test]
@@ -870,7 +917,13 @@ mod tests {
         secret.control.is_password = true;
         for (window, focus, keys, want) in [
             (notepad(), Some(&doc), "enter", Risk::Low),
-            (notepad(), Some(&edit), "enter", Risk::High),
+            (notepad(), Some(&edit), "enter", Risk::Low),
+            (
+                notepad(),
+                Some(&focus("Edit", "Message")),
+                "enter",
+                Risk::High,
+            ),
             (notepad(), Some(&omnibox), "enter", Risk::Low),
             (notepad(), Some(&edit), "delete", Risk::Low),
             (notepad(), Some(&secret), "enter", Risk::Blocked),

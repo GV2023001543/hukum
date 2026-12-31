@@ -68,6 +68,7 @@ pub fn start(
     gate: Arc<Gate>,
     engine: Arc<Engine>,
     waiting: Arc<Waiting>,
+    never_ask: Arc<AtomicBool>,
 ) -> Worker {
     let (jobs, inbox) = mpsc::channel::<Job>();
     let busy = Arc::new(AtomicBool::new(false));
@@ -78,12 +79,14 @@ pub fn start(
         .name("hukum-worker".into())
         .spawn(move || {
             let new_agent = || {
-                Agent::with_prompt(Box::new(AppPrompt {
+                let mut agent = Agent::with_prompt(Box::new(AppPrompt {
                     app: app.clone(),
                     waiting: Arc::clone(&waiting),
-                }))
+                }))?;
+                agent.never_ask = Arc::clone(&never_ask);
+                Ok(agent)
             };
-            let mut agent = new_agent();
+            let mut agent: Result<Agent> = new_agent();
             let mut local = Local::new(engine);
             let mut list: List = None;
             while let Ok(job) = inbox.recv() {
@@ -112,6 +115,7 @@ pub fn start(
                 let mut broken = false;
                 let result = match &mut agent {
                     Ok(agent) => {
+                        agent.by_voice = by_voice;
                         // One broken task must not end Hukum.
                         let done = catch_unwind(AssertUnwindSafe(|| {
                             work(agent, job, &gate, local.as_mut().ok(), &mut list)

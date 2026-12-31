@@ -1,4 +1,6 @@
-//! The two model files: get them, check them, repair them, delete them.
+//! The file of the local AI: get it, check it, repair it, delete it.
+//! It comes by itself right after the installation, and a lost
+//! connection is tried again, until the user says no.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
@@ -10,7 +12,6 @@ use hukum_core::types::Result;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::ears::Order;
 use crate::{Hukum, Reply, lock, said, stage};
 
 pub struct Item {
@@ -23,9 +24,11 @@ pub struct Item {
 }
 
 #[derive(Clone)]
-pub struct Downloads(Arc<[Item; 2]>);
+pub struct Downloads(Arc<[Item; 1]>);
 
 const LOCAL: usize = 0;
+/// Before a failed download is tried again.
+const AGAIN: Duration = Duration::from_secs(45);
 
 impl Default for Downloads {
     fn default() -> Self {
@@ -37,7 +40,7 @@ impl Default for Downloads {
             received: AtomicU64::new(model.received()),
             problem: Mutex::default(),
         };
-        Self(Arc::new([item(models::local_ai()), item(&models::SPEECH)]))
+        Self(Arc::new([item(models::local_ai())]))
     }
 }
 
@@ -88,6 +91,27 @@ impl Downloads {
         }
     }
 
+    /// Gets what is missing, now and after every lost connection.
+    pub fn start(&self, app: &AppHandle) {
+        let (all, app) = (self.clone(), app.clone());
+        std::thread::spawn(move || {
+            models::remove_old();
+            loop {
+                let wanted = lock(&app.state::<Hukum>().choices).get_models;
+                if wanted && all.is_complete() {
+                    return;
+                }
+                for (id, item) in all.0.iter().enumerate() {
+                    let possible = id != LOCAL || engine::check_computer().is_ok();
+                    if wanted && possible && !item.model.is_ready() {
+                        let _ = all.work(&app, id, get);
+                    }
+                }
+                std::thread::sleep(AGAIN);
+            }
+        });
+    }
+
     /// Runs on its own thread. Only one job for each file at a time.
     fn work(
         &self,
@@ -116,10 +140,7 @@ impl Downloads {
             item.checking.store(false, SeqCst);
             item.busy.store(false, SeqCst);
             all.tell(&app);
-            let hukum = app.state::<Hukum>();
-            hukum.engine.try_again();
-            let wake = lock(&hukum.choices).wake;
-            hukum.ears.order(Order::ByName(wake));
+            app.state::<Hukum>().engine.try_again();
             stage::tell(&app, "changed", ());
         });
         Ok(())
@@ -151,14 +172,15 @@ pub fn models_state(hukum: State<Hukum>) -> Vec<Shown> {
     hukum.downloads.shown()
 }
 
-/// The page shows what is downloaded and from where before this is called.
 #[tauri::command]
 pub fn model_get(app: AppHandle, hukum: State<Hukum>, id: usize) -> Reply<()> {
+    let _ = hukum.change(|choices| choices.get_models = true);
     hukum.downloads.work(&app, id, get)
 }
 
 #[tauri::command]
 pub fn model_cancel(hukum: State<Hukum>, id: usize) {
+    let _ = hukum.change(|choices| choices.get_models = false);
     if let Some(item) = hukum.downloads.0.get(id) {
         item.cancel.store(true, SeqCst);
     }
@@ -185,6 +207,7 @@ pub fn model_repair(app: AppHandle, hukum: State<Hukum>, id: usize) -> Reply<()>
 
 #[tauri::command]
 pub fn model_delete(app: AppHandle, hukum: State<Hukum>, id: usize) -> Reply<()> {
+    let _ = hukum.change(|choices| choices.get_models = false);
     let engine = Arc::clone(&hukum.engine);
     hukum.downloads.work(&app, id, move |item, _| {
         if id == LOCAL {
@@ -196,7 +219,7 @@ pub fn model_delete(app: AppHandle, hukum: State<Hukum>, id: usize) -> Reply<()>
     })
 }
 
-/// "Later" in the setup window.
+/// The setup window was closed with its button.
 #[tauri::command]
 pub fn setup_seen(hukum: State<Hukum>) -> Reply<()> {
     hukum

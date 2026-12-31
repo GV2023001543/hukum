@@ -1,6 +1,6 @@
 {
   "identifier": "bar",
-  "description": "The command bar",
+  "description": "The flower and the pill",
   "windows": [
     "bar"
   ],
@@ -12,12 +12,11 @@
     "allow-run",
     "allow-pick",
     "allow-stop",
-    "allow-forget",
+    "allow-pull",
+    "allow-menu",
     "allow-bar-done",
-    "allow-set-stage",
     "allow-listen",
     "allow-stop-listening",
-    "allow-open-settings",
-    "allow-open-setup"
+    "allow-open-mic-settings"
   ]
 }

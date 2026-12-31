@@ -11,7 +11,7 @@ mod prompt;
 mod stage;
 mod worker;
 
-use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,7 @@ use hukum_core::engine::Engine;
 use hukum_core::privacy::{Choices, Gate};
 use hukum_core::types::{Error, Result};
 use hukum_core::voice::Mouth;
-use hukum_core::{intent, log, models, stop, window};
+use hukum_core::{log, models, stop, window};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
@@ -32,7 +32,6 @@ use downloads::Downloads;
 use ears::{Ears, Order};
 use pages::check_hotkey;
 use prompt::Waiting;
-use stage::Stage;
 use worker::{Job, Worker};
 
 /// Errors go to the interface as plain sentences.
@@ -41,18 +40,21 @@ type Reply<T> = std::result::Result<T, String>;
 struct Hukum {
     gate: Arc<Gate>,
     choices: Mutex<Choices>,
+    /// The same as in `choices`, for the task that runs now.
+    never_ask: Arc<AtomicBool>,
     engine: Arc<Engine>,
     waiting: Arc<Waiting>,
     worker: Worker,
     ears: Ears,
     mouth: Arc<Mouth>,
     downloads: Downloads,
-    stage: Mutex<Stage>,
     /// Why Hukum cannot hear, for the user. Empty means all is well.
     mic_problem: Mutex<String>,
     /// Something Settings has to tell the user when it opens.
     note: Mutex<String>,
     private_item: CheckMenuItem<Wry>,
+    /// In the tray and on the flower.
+    menu: Menu<Wry>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -86,6 +88,7 @@ impl Hukum {
         new.save(&path)?;
         self.gate.set_cloud_consent(new.cloud_consent);
         self.gate.set_private_mode(new.private_mode);
+        self.never_ask.store(new.never_ask, SeqCst);
         *choices = new;
         Ok(())
     }
@@ -163,14 +166,9 @@ fn is_word(text: &str, words: &[&str]) -> bool {
     words.contains(&text.trim_matches(|c: char| !c.is_alphanumeric()))
 }
 
-/// The user said this. `named`: it had to begin with "Hukum".
-fn heard(app: &AppHandle, text: &str, named: bool) {
+/// The user said this after the name, or after pressing the button.
+fn heard(app: &AppHandle, rest: Option<&str>) {
     let hukum = app.state::<Hukum>();
-    let rest = if named {
-        intent::after_heard_name(text)
-    } else {
-        Some(intent::without_name(text).unwrap_or(text))
-    };
     let Some(text) = rest.map(str::trim).filter(|text| !text.is_empty()) else {
         // Only a word that sounds like the name, or nothing after it.
         calm(app, "");
@@ -303,20 +301,35 @@ fn finished(app: &AppHandle, shown: worker::Shown, by_voice: bool) {
 
 fn show_settings(app: &AppHandle, note: &str) {
     *lock(&app.state::<Hukum>().note) = note.into();
+    // Nothing should lie on top of it.
+    stage::tell(app, "away", ());
     stage::open_page(app, "settings");
 }
 
-fn build_tray(app: &AppHandle, private: &CheckMenuItem<Wry>) -> tauri::Result<()> {
+fn build_tray(app: &AppHandle, private: &CheckMenuItem<Wry>) -> tauri::Result<Menu<Wry>> {
     let open = MenuItem::with_id(app, "open", "Open", true, None::<&str>)?;
+    let hide = MenuItem::with_id(app, "hide", "Hide", true, None::<&str>)?;
+    let forget = MenuItem::with_id(
+        app,
+        "forget",
+        "Forget what we talked about",
+        true,
+        None::<&str>,
+    )?;
     let settings = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, private, &settings, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &hide, private, &forget, &settings, &quit])?;
     let mut tray = TrayIconBuilder::with_id("hukum")
         .tooltip("Hukum")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => stage::open(app),
+            "hide" => stage::hide(app),
+            "forget" => {
+                // While it works, it needs what was said.
+                let _ = app.state::<Hukum>().start(Job::Forget);
+            }
             "settings" => show_settings(app, ""),
             "private" => {
                 let hukum = app.state::<Hukum>();
@@ -350,7 +363,7 @@ fn build_tray(app: &AppHandle, private: &CheckMenuItem<Wry>) -> tauri::Result<()
         tray = tray.icon(icon.clone());
     }
     tray.build(app)?;
-    Ok(())
+    Ok(menu)
 }
 
 fn set_up(app: &AppHandle) -> tauri::Result<()> {
@@ -368,7 +381,7 @@ fn set_up(app: &AppHandle) -> tauri::Result<()> {
         choices.private_mode,
         None::<&str>,
     )?;
-    build_tray(app, &private_item)?;
+    let menu = build_tray(app, &private_item)?;
     // It starts in the background and starts again by itself after a crash.
     let engine = Arc::new(Engine::start(
         Engine::folder(),
@@ -378,26 +391,29 @@ fn set_up(app: &AppHandle) -> tauri::Result<()> {
     let downloads = Downloads::default();
     let needs_setup = !downloads.is_complete() && !choices.setup_seen;
     let (hotkey, wake) = (choices.hotkey.clone(), choices.wake);
+    let never_ask = Arc::new(AtomicBool::new(choices.never_ask));
     app.manage(Hukum {
         worker: worker::start(
             app.clone(),
             Arc::clone(&gate),
             Arc::clone(&engine),
             Arc::clone(&waiting),
+            Arc::clone(&never_ask),
         ),
         ears: Ears::new(),
         gate,
         choices: Mutex::new(choices),
+        never_ask,
         engine,
         waiting,
         mouth,
         downloads,
-        stage: Mutex::new(Stage::Full),
         mic_problem: Mutex::default(),
         note: Mutex::default(),
         private_item,
+        menu,
     });
-    stage::start(app);
+    stage::start();
     // Only now: a page asks for its state as soon as it loads.
     for config in &app.config().app.windows {
         if matches!(config.label.as_str(), "settings" | "setup") {
@@ -415,10 +431,11 @@ fn set_up(app: &AppHandle) -> tauri::Result<()> {
     }
     let hukum = app.state::<Hukum>();
     hukum.ears.start(app, Arc::clone(&hukum.mouth), wake);
-    stage::set(app, Stage::Full);
+    stage::appear(app);
     if needs_setup {
         stage::open_page(app, "setup");
     }
+    hukum.downloads.start(app);
 
     let registered =
         check_hotkey(&hotkey).is_ok_and(|key| app.global_shortcut().register(key).is_ok());
@@ -453,14 +470,13 @@ fn main() {
             pages::run,
             pages::pick,
             pages::stop,
-            pages::forget,
             pages::has_glass,
-            pages::quit,
             pages::set_private,
             pages::give_consent,
             pages::question,
             pages::answer,
             pages::answer_text,
+            pages::set_never_ask,
             pages::settings,
             pages::local_status,
             pages::set_hotkey,
@@ -471,12 +487,9 @@ fn main() {
             pages::history_delete,
             pages::history_clear,
             stage::shape,
-            stage::set_stage,
+            stage::pull,
+            stage::menu,
             stage::bar_done,
-            stage::expand,
-            stage::open_settings,
-            stage::open_setup,
-            stage::overview,
             ears::listen,
             ears::stop_listening,
             ears::set_wake,
@@ -492,16 +505,16 @@ fn main() {
         .setup(|app| Ok(set_up(app.handle())?))
         .on_window_event(|window, event| match (event, window.label()) {
             // Alt+F4. Settings and Setup really close, which frees memory.
-            (WindowEvent::CloseRequested { api, .. }, "head" | "bar" | "ask") => {
+            (WindowEvent::CloseRequested { api, .. }, "bar" | "ask") => {
                 api.prevent_close();
                 if window.label() == "ask" {
                     window.state::<Hukum>().waiting.dismiss();
                     stage::show(window.app_handle(), "ask", false);
                 } else {
-                    stage::set(window.app_handle(), Stage::Hidden);
+                    stage::hide(window.app_handle());
                 }
             }
-            (WindowEvent::ScaleFactorChanged { .. }, "head" | "bar") => {
+            (WindowEvent::ScaleFactorChanged { .. }, "bar" | "ask") => {
                 // The page then measures itself again.
                 let _ = window.emit_to(window.label(), "measure", ());
             }

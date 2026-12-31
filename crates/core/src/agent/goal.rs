@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use super::{Agent, RESUME_LIMIT};
 use crate::apps;
-use crate::brain::{self, Brain, Step, View};
+use crate::brain::plan::{self, Planned};
+use crate::brain::{self, Brain, Step, Talk, View};
 use crate::capture::{self, Shot};
 use crate::commands::Command;
 use crate::history::{Level, Summary};
@@ -21,8 +22,11 @@ use crate::types::{
 };
 use crate::verify::{self, Seen};
 use crate::window;
+use serde_json::json;
 
 const HISTORY: usize = 5;
+/// After this many actions the cloud AI may take over from the local one.
+const LOCAL_ACTIONS: u32 = 10;
 /// Actions in a row that did not work.
 const MAX_FAILURES: u32 = 3;
 /// With fewer controls than this, a picture is sent too.
@@ -33,7 +37,8 @@ const TAKEN_OVER: &str = "you used the mouse or keyboard. The last action may al
 pub(super) const NO_CLOUD: &str = "This needs the cloud AI, which is not set up. Save a key and turn \
     off Private Mode in Settings, or use one simple command, such as: open notepad.";
 
-/// The models Hukum may ask, if they are set up.
+/// The models Hukum may ask, if they are set up. The local one always comes
+/// first. The cloud helps if that did not work, or if the user asks for it.
 #[derive(Default)]
 pub struct Brains<'a> {
     pub local: Option<&'a mut dyn Brain>,
@@ -68,6 +73,10 @@ struct Goal {
     done: u32,
     /// The model said it is done.
     finished: bool,
+    /// It said so, but something the user named is not on the screen.
+    unseen: bool,
+    /// Only one action is wanted.
+    single: bool,
 }
 
 impl Goal {
@@ -110,11 +119,10 @@ impl Agent {
         brains: Brains,
         one_step: bool,
     ) -> Result<Outcome> {
-        // The small local model is only good enough for one action.
         let mut problem = None;
         let mut local = brains
             .local
-            .filter(|b| one_step && b.ready().map_err(|error| problem = Some(error)).is_ok());
+            .filter(|b| b.ready().map_err(|error| problem = Some(error)).is_ok());
         let mut cloud = brains.cloud;
         let cloud_ready = match &cloud {
             Some(brain) => brain.ready(),
@@ -150,20 +158,33 @@ impl Agent {
             doubted: false,
             done: 0,
             finished: false,
+            unseen: false,
+            single: one_step,
         };
         self.orders = Some(goal.text.clone());
         self.summary = Summary::default();
         let result = self.task(|agent| {
             if let Some(brain) = local.as_deref_mut() {
                 agent.summary.level = Level::Local;
-                let result = agent.work_once(&mut goal, brain);
+                let most = cloud.as_ref().map(|_| LOCAL_ACTIONS);
+                let result = if one_step {
+                    agent.work_once(&mut goal, brain)
+                } else {
+                    match agent.by_plan(&mut goal, brain) {
+                        Ok(Some(outcome)) => Ok(outcome),
+                        // Something was different from the plan. Now the
+                        // model looks at the screen for each step.
+                        Ok(None) => agent.work_on(&mut goal, brain, most),
+                        Err(error) => Err(error),
+                    }
+                };
                 let Some(brain) = cloud.as_deref_mut() else {
                     return result;
                 };
                 // Not blindly again: the goal remembers what was done, and
                 // the cloud model gets a new look at the screen.
                 let give_up = match &result {
-                    Ok(Outcome::Unconfirmed(_)) => goal.finished,
+                    Ok(Outcome::Unconfirmed(_)) => goal.finished && !goal.unseen,
                     Err(Error::Failed(_)) => agent.declined,
                     Err(Error::Refused(_)) => agent.declined,
                     _ => true,
@@ -171,15 +192,18 @@ impl Agent {
                 if give_up {
                     return result;
                 }
+                log::network("local AI gave up, cloud AI goes on");
                 goal.correction = None;
                 goal.failures = 0;
+                goal.doubted = false;
+                goal.single = false;
                 agent.summary.level = Level::Cloud;
-                return agent.work_on(&mut goal, brain);
+                return agent.work_on(&mut goal, brain, None);
             }
             match cloud.as_deref_mut() {
                 Some(brain) => {
                     agent.summary.level = Level::Cloud;
-                    agent.work_on(&mut goal, brain)
+                    agent.work_on(&mut goal, brain, None)
                 }
                 None => Err(Error::failed(NO_CLOUD)),
             }
@@ -221,8 +245,137 @@ impl Agent {
         }
     }
 
-    fn work_on(&mut self, goal: &mut Goal, brain: &mut dyn Brain) -> Result<Outcome> {
+    /// The model plans everything at once, and Rust does it. `None`: it did
+    /// not go as planned. The goal remembers what was done.
+    fn by_plan(&mut self, goal: &mut Goal, brain: &mut dyn Brain) -> Result<Option<Outcome>> {
+        let planned = match brain.plan(&goal.text) {
+            Ok(planned) => planned,
+            Err(Error::Failed(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let list = apps::list()?;
+        let mut steps = plan::tidy(&goal.text, planned, &|name| {
+            apps::choose(name, &list).is_ok()
+        });
+        let path = |folder| {
+            Some(
+                apps::folder_path(folder)
+                    .ok()?
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        };
+        if let (Some(path), Some(orders)) = (
+            plan::save_place(&goal.text, &mut steps, &path),
+            &mut self.orders,
+        ) {
+            // The user named the file and the folder, and Rust made the path.
+            *orders += &format!("\n{path}");
+        }
+        let mut sure = true;
+        let mut opened = false;
+        for planned in &steps {
+            let writes = matches!(planned, Planned::Type(_) | Planned::Write(_));
+            loop {
+                match self.do_planned(goal, brain, planned, opened && writes) {
+                    Ok(true) => break,
+                    Ok(false) => return Ok(None),
+                    Err(Error::TakenOver) => self.pause_goal(goal, TAKEN_OVER.into())?,
+                    Err(Error::Paused(why)) => self.pause_goal(goal, why)?,
+                    Err(Error::Failed(_)) if !self.declined => return Ok(None),
+                    Err(error) => return Err(error),
+                }
+            }
+            sure &= goal.last.as_ref().is_none_or(|(_, confirmed)| *confirmed);
+            opened = matches!(planned, Planned::Open(_));
+        }
+        let look = self.look(goal)?;
+        let outcome = self.finish(goal, &look, "")?;
+        goal.finished = outcome.is_some();
+        Ok(outcome.map(|outcome| match outcome {
+            Outcome::Unconfirmed(_) if sure && !goal.unseen => {
+                Outcome::Done(goal.history.last().cloned().unwrap_or_default())
+            }
+            other => other,
+        }))
+    }
+
+    /// One step of the plan. False: the model has to look at the screen.
+    fn do_planned(
+        &mut self,
+        goal: &mut Goal,
+        brain: &mut dyn Brain,
+        planned: &Planned,
+        just_opened: bool,
+    ) -> Result<bool> {
+        stop::check()?;
+        self.budget.check_time(Instant::now())?;
+        self.plan_again()?;
+        if just_opened && let Some(home) = &goal.home {
+            self.make_room(Some(home.info.id))?;
+        }
+        let look = self.look(goal)?;
+        let step = match planned {
+            Planned::Open(what) => json!({"action": "open", "text": what}),
+            Planned::Type(text) => json!({"action": "type", "text": text}),
+            Planned::Write(what) => {
+                let talk = Talk {
+                    question: format!(
+                        "Write this for me: {what}. The whole request was: {}. Answer with \
+                         nothing but the finished text, without a title or markdown.",
+                        goal.text
+                    ),
+                    before: Vec::new(),
+                    long: true,
+                };
+                json!({"action": "type", "text": brain.answer(&talk, &mut |_| {})?})
+            }
+            Planned::Press(keys) => json!({"action": "press", "keys": keys}),
+            Planned::Click(name) => {
+                let names: Vec<&str> = look.view.controls.iter().map(|c| c.name.as_str()).collect();
+                match router::match_name(name, &names) {
+                    router::Match::One(at) => {
+                        json!({"action": "click", "control_id": look.view.controls[at].id})
+                    }
+                    _ => {
+                        goal.note(format!("click \"{name}\": there is no such control here"));
+                        return Ok(false);
+                    }
+                }
+            }
+            Planned::Search(_) | Planned::SearchOn(..) => json!(null),
+            Planned::Look(question) => {
+                goal.note(format!(
+                    "Only this is left: read the answer from the screen, then use done with it. \
+                     The question: {question}"
+                ));
+                return Ok(false);
+            }
+        };
+        let step = match planned {
+            Planned::Search(words) => Step::Open(Command::Search(words.clone())),
+            Planned::SearchOn(site, words) => Step::Open(plan::search_on(site, words)),
+            _ => match brain::check_reply(&step.to_string(), &look.view, &look.offered) {
+                Ok(step) => step,
+                Err(_) => return Ok(false),
+            },
+        };
+        let failures = goal.failures;
+        self.carry_out(goal, &look, step)?;
+        Ok(goal.failures == failures)
+    }
+
+    /// Until it is done, or for `most` actions.
+    fn work_on(
+        &mut self,
+        goal: &mut Goal,
+        brain: &mut dyn Brain,
+        most: Option<u32>,
+    ) -> Result<Outcome> {
         loop {
+            if most.is_some_and(|most| goal.done >= most) {
+                return Err(Error::failed("this needs too many steps for the local AI."));
+            }
             let why = match self.one_step(goal, brain) {
                 Ok(Some(outcome)) => return Ok(outcome),
                 Ok(None) => continue,
@@ -304,7 +457,12 @@ impl Agent {
             }
             _ => {}
         }
+        self.carry_out(goal, &look, step)?;
+        Ok(None)
+    }
 
+    /// Do one checked step, and remember what happened.
+    fn carry_out(&mut self, goal: &mut Goal, look: &Look, step: Step) -> Result<()> {
         let what = describe(&step, look.snapshot.as_ref());
         let may_repeat = matches!(step, Step::Wait | Step::Scroll { .. } | Step::Open(_));
         if !may_repeat && goal.last == Some((what.clone(), false)) {
@@ -319,13 +477,13 @@ impl Agent {
                      window.",
                 ));
             }
-            return Ok(None);
+            return Ok(());
         }
 
         self.prompt.tell(&Status::Step(what.clone()));
         self.declined = false;
         let actions = self.budget.actions();
-        let result = self.perform(goal, &step, &look);
+        let result = self.perform(goal, &step, look);
         let acted = self.budget.actions() > actions;
         if acted {
             self.summary.kinds.push(kind(&step));
@@ -343,7 +501,7 @@ impl Agent {
                 goal.note(format!("{what}: {text}"));
                 goal.last = Some((what, confirmed));
                 goal.done += 1;
-                Ok(None)
+                Ok(())
             }
             Err(error) => {
                 if acted {
@@ -360,7 +518,7 @@ impl Agent {
                     return Err(error);
                 }
                 goal.note(format!("{what}: did not work: {why}"));
-                Ok(None)
+                Ok(())
             }
         }
     }
@@ -429,6 +587,7 @@ impl Agent {
                 answers: goal.answers.clone(),
                 history: goal.history.clone(),
                 correction: goal.correction.clone(),
+                single: goal.single,
                 ..View::default()
             },
             target,
@@ -576,7 +735,8 @@ impl Agent {
             Some(c) => format!("click at {x}, {y} on \"{}\"", c.name.trim()),
             None => format!("click at {x}, {y} (0 to 1000) in the window"),
         };
-        let (cleared, asked) = self.permission(target, verdict, action, &subject)?;
+        let ordered = self.was_ordered(&subject);
+        let (cleared, asked) = self.permission(target, verdict, action, ordered)?;
         let before = if asked {
             let fresh = self.screen.read(target.id)?;
             let names = |list: &[&Control]| -> Vec<(String, crate::types::Bounds)> {
@@ -608,7 +768,10 @@ impl Agent {
 
     fn open_for(&mut self, goal: &mut Goal, command: &Command) -> Result<Outcome> {
         match command {
-            Command::OpenUrl(url) if !router::names_site(&self.orders_text(), url) => {
+            Command::OpenUrl(url)
+                if !router::names_site(&self.orders_text(), url)
+                    && !plan::is_named_search(&self.orders_text(), url) =>
+            {
                 // A web page could talk the model into sending data away.
                 let request = Request {
                     app: "your web browser".into(),
@@ -689,9 +852,12 @@ impl Agent {
                 ));
                 None
             }
-            Seen::Missing(word) => Some(Outcome::Unconfirmed(format!(
-                "The AI says it is finished, but I cannot see \"{word}\". Please check.{says}"
-            ))),
+            Seen::Missing(word) => {
+                goal.unseen = true;
+                Some(Outcome::Unconfirmed(format!(
+                    "The AI says it is finished, but I cannot see \"{word}\". Please check.{says}"
+                )))
+            }
             _ => Some(Outcome::Unconfirmed(format!(
                 "Finished, please check.{says}"
             ))),

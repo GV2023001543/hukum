@@ -72,6 +72,9 @@ pub enum Folder {
     Downloads,
     Documents,
     Desktop,
+    Pictures,
+    Music,
+    Videos,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,6 +298,10 @@ pub fn parse(text: &str) -> Result<Command> {
         ("open", "downloads" | "downloads folder") => Command::OpenFolder(Folder::Downloads),
         ("open", "documents" | "documents folder") => Command::OpenFolder(Folder::Documents),
         ("open", "desktop" | "desktop folder") => Command::OpenFolder(Folder::Desktop),
+        ("open", "pictures" | "pictures folder") => Command::OpenFolder(Folder::Pictures),
+        ("open", "videos" | "videos folder") => Command::OpenFolder(Folder::Videos),
+        // "Open music" means an app.
+        ("open", "music folder") => Command::OpenFolder(Folder::Music),
         ("open", "bluetooth" | "bluetooth settings") => {
             Command::OpenSettings(SettingsPage::Bluetooth)
         }
@@ -358,6 +365,9 @@ mod tests {
             ("open downloads", Command::OpenFolder(Folder::Downloads)),
             ("Open  Documents", Command::OpenFolder(Folder::Documents)),
             ("open desktop", Command::OpenFolder(Folder::Desktop)),
+            ("open pictures", Command::OpenFolder(Folder::Pictures)),
+            ("open music folder", Command::OpenFolder(Folder::Music)),
+            ("open music", Command::OpenApp("music".into())),
             (
                 "open bluetooth settings",
                 Command::OpenSettings(SettingsPage::Bluetooth),

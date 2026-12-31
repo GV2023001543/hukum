@@ -49,12 +49,24 @@ impl Agent {
     ) -> Result<Outcome> {
         let target = target.or_else(window::foreground);
         self.summary = Summary::default();
-        let text = intent::clean(text);
+        let mut text = intent::clean(text);
+        // "Ask the cloud AI why the sky is blue": the user wants it.
+        if let Some(rest) = intent::for_cloud(text) {
+            match brains.cloud.as_ref().map(|brain| brain.ready()) {
+                Some(Ok(())) => brains.local = None,
+                Some(Err(error)) => return Err(error),
+                None => return Err(Error::failed(NO_CLOUD)),
+            }
+            text = intent::clean(rest);
+        }
         if text.is_empty() {
             return Err(Error::failed("tell me what to do, such as: open notepad."));
         }
         let list = self.apps()?;
         let exists = |name: &str| apps::choose(name, &list).is_ok();
+        if self.by_voice {
+            text = intent::clean(intent::without_others(text, &exists));
+        }
         // What the rules refuse never reaches a model.
         let exact = router::route(text);
         if let Err(Error::Refused(why)) = &exact
@@ -186,7 +198,7 @@ impl Agent {
 
     /// After opening an app to type in it: wait for its text box, and do not
     /// write into an old note that Notepad brought back.
-    fn make_room(&mut self, target: Option<WindowId>) -> Result<()> {
+    pub(super) fn make_room(&mut self, target: Option<WindowId>) -> Result<()> {
         let target = self.target(target)?;
         let id = target.id;
         let screen = &mut self.screen;
@@ -236,17 +248,13 @@ impl Agent {
         Ok(Outcome::Answer(answer))
     }
 
-    /// Short questions stay on this computer. Hard ones go to the better
-    /// model, if the user allowed that.
+    /// Questions stay on this computer. The cloud AI only helps if the local
+    /// one does not know or does not work, and if the user allowed that.
     fn ask_brains(&mut self, text: &str, brains: Brains, long: bool) -> Result<String> {
         let mut cloud = brains.cloud.filter(|brain| brain.ready().is_ok());
         let mut local = brains.local;
-        let mut order = [Level::Local, Level::Cloud];
-        if long {
-            order.reverse();
-        }
         let mut problem = None;
-        for level in order {
+        for level in [Level::Local, Level::Cloud] {
             let brain = match level {
                 Level::Cloud => cloud.as_deref_mut(),
                 _ => local.as_deref_mut(),
@@ -265,7 +273,7 @@ impl Agent {
             let prompt = &mut self.prompt;
             match brain.answer(&talk, &mut |status| prompt.tell(&status)) {
                 // The better model may know more.
-                Ok(answer) if !of_cloud && !long && cloud.is_some() && is_unsure(&answer) => {
+                Ok(answer) if !of_cloud && cloud.is_some() && is_unsure(&answer) => {
                     problem = Some(Ok(answer));
                 }
                 Ok(answer) => {
@@ -400,7 +408,7 @@ impl Agent {
         let cleared = if named {
             Verdict::MEDIUM.clear(true).ok_or_else(super::expired)?
         } else {
-            self.permission(&target, Verdict::MEDIUM, action, "run")?.0
+            self.permission(&target, Verdict::MEDIUM, action, false)?.0
         };
         let before = self.screen.read(id)?;
         self.confirm_target(&target)?;

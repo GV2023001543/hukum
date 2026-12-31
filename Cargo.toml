@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/core", "crates/cli", "app/src-tauri"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.2.0"
@@ -30,8 +31,14 @@ rpassword = "8.0.0"
 clap = { version = "4.6.10", features = ["derive"] }
 cpal = "0.18.2"
 sha2 = "0.11.3"
-whisper-rs = "0.16.0"
+tinyasr = { path = "vendor/tinyasr" }
 sherpa-onnx = "2.0.4"
+# The declarations only: the ONNX Runtime itself comes with sherpa-onnx.
+ort-sys = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "api-17", "disable-linking"] }
+
+# Speech to text is only quick enough to test when it is optimized.
+[profile.dev.package.tinyasr]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

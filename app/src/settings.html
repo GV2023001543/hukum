@@ -19,14 +19,22 @@
         <p class="result" id="voice-result" role="status"></p>
       </section>
       <section>
+        <h2>Permissions</h2>
+        <label class="toggle">Do everything without asking <input type="checkbox" id="never-ask" role="switch" /></label>
+        <p class="soft">While this is off, Hukum asks before it sends, deletes, installs or changes something important. While it is on, it does all of that at once, even if it misheard you.</p>
+        <p class="soft">Hukum never touches passwords, payments, terminals and administrator windows.</p>
+        <p class="result" id="never-ask-result" role="status"></p>
+      </section>
+      <section>
         <h2>On this PC</h2>
-        <p class="soft">Simple requests and short questions stay on this PC. The two files come from huggingface.co. A download sends nothing about you, and it also works in Private Mode.</p>
+        <p class="soft">Simple requests and short questions stay on this PC. The file comes from huggingface.co. The download sends nothing about you, and it also works in Private Mode.</p>
         <div id="models"></div>
         <p class="result soft" id="local-result" role="status"></p>
       </section>
       <section id="private-section">
         <h2>Private Mode</h2>
         <label class="toggle">Never use the cloud AI <input type="checkbox" id="private" role="switch" /></label>
+        <p class="soft">The AI on this PC always comes first. The cloud AI only helps when that one could not do something, or when you ask for it.</p>
         <p class="soft">While this is on, nothing is sent to the cloud AI. Websites and apps that you ask Hukum to open still use the internet.</p>
         <div class="consent" id="consent" hidden>
           <p id="consent-text"></p>
@@ -50,7 +58,7 @@
       </section>
       <section>
         <h2>Hotkey</h2>
-        <p class="soft">Opens the command bar from any app. Click the box and press the keys you want.</p>
+        <p class="soft">Opens Hukum from any app, ready for typing. Click the box and press the keys you want.</p>
         <div class="row">
           <input id="hotkey" readonly aria-label="Hotkey" />
           <button id="hotkey-save">Save hotkey</button>

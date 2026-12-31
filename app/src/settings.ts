@@ -2,12 +2,13 @@ import { find, invoke, listen, make, words } from "./common.js";
 import { showModels } from "./models.js";
 
 interface Settings {
-  hotkey: string; private: boolean; wake: boolean; speak: boolean; has_key: boolean; mic_problem: string; note: string;
+  hotkey: string; private: boolean; never_ask: boolean; wake: boolean; speak: boolean; has_key: boolean; mic_problem: string; note: string;
 }
 interface Local { text: string; ready: boolean; memory: number; on_graphics_card: boolean; restarts: number }
 interface Row { id: number; time: number; level: string; actions: string; count: number; result: string }
 
 const privateBox = find<HTMLInputElement>("private");
+const neverAsk = find<HTMLInputElement>("never-ask");
 const hotkey = find<HTMLInputElement>("hotkey");
 const key = find<HTMLInputElement>("key");
 
@@ -38,6 +39,7 @@ async function refresh(): Promise<void> {
 /** Reading the settings also takes the note, so it must be shown each time. */
 function showNow(now: Settings): void {
   privateBox.checked = now.private;
+  neverAsk.checked = now.never_ask;
   find<HTMLInputElement>("wake").checked = now.wake;
   find<HTMLInputElement>("speak").checked = now.speak;
   find("mic-line").hidden = !now.mic_problem;
@@ -96,6 +98,15 @@ find("consent-no").addEventListener("click", () => {
   privateBox.focus();
 });
 listen("changed", () => void invoke<Settings>("settings").then(showNow));
+
+// ----- Permissions -----
+neverAsk.addEventListener("change", () => {
+  const on = neverAsk.checked;
+  const done = on ? "Hukum does not ask any more." : "Hukum asks before risky steps.";
+  void attempt("never-ask-result", "", done, () => invoke("set_never_ask", { on })).then((ok) => {
+    if (!ok) neverAsk.checked = !on;
+  });
+});
 
 // ----- Key -----
 find("key-form").addEventListener("submit", (e) => {

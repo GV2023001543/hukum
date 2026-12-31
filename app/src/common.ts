@@ -34,18 +34,22 @@ export const words = (error: unknown): string =>
 /** What Hukum is doing now. */
 export interface Phase { kind: "idle" | "listening" | "recognizing" | "working" | "speaking"; text: string }
 
+/** A part of a floating window. `light` is the space around it for its shine. */
+export interface Place { x: number; y: number; width: number; height: number; corner: number; glass: boolean; light: number }
+
 /**
  * A floating window is larger than what it shows. This tells Windows where
  * the glass is, so that clicks beside it reach the apps behind.
  */
-export function float(parts: () => HTMLElement[]): void {
+export function float(parts: () => (HTMLElement | Place)[]): { measure: () => void } {
   let last = "";
   const measure = (): void => {
     const shapes = parts()
-      .filter((part) => part.offsetParent !== null || part.getClientRects().length > 0)
-      .map((part) => {
+      .filter((part) => !(part instanceof HTMLElement) || part.getClientRects().length > 0)
+      .map((part): Place => {
+        if (!(part instanceof HTMLElement)) return part;
         const { x, y, width, height } = part.getBoundingClientRect();
-        return { x, y, width, height, corner: parseFloat(getComputedStyle(part).borderTopLeftRadius) || 0 };
+        return { x, y, width, height, corner: parseFloat(getComputedStyle(part).borderTopLeftRadius) || 0, glass: true, light: 12 };
       });
     const now = JSON.stringify([shapes, devicePixelRatio]);
     if (now === last) return;
@@ -53,13 +57,14 @@ export function float(parts: () => HTMLElement[]): void {
     void invoke("shape", { parts: shapes });
   };
   const watcher = new ResizeObserver(measure);
-  for (const part of parts()) watcher.observe(part);
+  for (const part of parts()) if (part instanceof HTMLElement) watcher.observe(part);
   listen("measure", () => {
     last = "";
     measure();
   });
   window.addEventListener("resize", measure);
   void invoke<boolean>("has_glass").then((glass) => document.body.classList.toggle("solid", !glass));
+  return { measure };
 }
 
 // Release builds should not offer Reload or Back.

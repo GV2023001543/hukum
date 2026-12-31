@@ -943,16 +943,14 @@ fn approval() {
     let _ = live.run("click Delete");
     live.check("every action asks again", live.asked() == [DELETE, DELETE]);
 
-    // Unknown buttons ask, ordinary ones do not, blocked ones never ask.
-    live.user(|u| u.yes = vec!["click \"Alpha\"".into()]);
+    // The user named exactly these, so they need no question. What is blocked
+    // stays blocked.
+    live.user(|u| u.yes = Vec::new());
     live.done("click Alpha");
     live.done("click Tick me");
     live.done("click City");
     live.refused("click Secret");
-    live.check(
-        "only the unknown button asked",
-        live.asked() == ["click \"Alpha\""],
-    );
+    live.check("a named button does not ask", live.asked().is_empty());
     live.finish();
 }
 
@@ -1200,7 +1198,9 @@ fn goal_safety() {
 
     // An action with no visible result is not repeated.
     live.user(|u| u.yes = vec!["click \"Beta\"".into()]);
-    let (result, _) = live.goal("click Beta", (0..6).map(|_| click_on("Beta")).collect());
+    // The request does not name the button, so each click asks.
+    let same = (0..6).map(|_| click_on("Beta")).collect();
+    let (result, _) = live.goal("choose the second letter", same);
     live.check("repeating stops", matches!(result, Err(Error::Failed(_))));
     live.check("Beta was clicked twice at most", live.asked().len() == 2);
 
@@ -1314,9 +1314,9 @@ fn goal_picture() {
 }
 
 /// Shows what the model was told and what it answered.
-struct Shown<B>(B);
+struct Shown(Box<dyn hukum_core::brain::Brain>);
 
-impl<B: hukum_core::brain::Brain> hukum_core::brain::Brain for Shown<B> {
+impl hukum_core::brain::Brain for Shown {
     fn ready(&self) -> hukum_core::Result<()> {
         self.0.ready()
     }
@@ -1336,14 +1336,32 @@ impl<B: hukum_core::brain::Brain> hukum_core::brain::Brain for Shown<B> {
         println!("    model: {}", reply.replace('\n', " "));
         Ok(reply)
     }
+    fn plan(&mut self, goal: &str) -> hukum_core::Result<Vec<hukum_core::brain::plan::Planned>> {
+        let plan = self.0.plan(goal);
+        println!("    plan: {plan:?}");
+        plan
+    }
+    fn sort(&mut self, text: &str) -> hukum_core::Result<hukum_core::intent::Sorted> {
+        let sorted = self.0.sort(text);
+        println!("    sorted: {sorted:?}");
+        sorted
+    }
+    fn answer(
+        &mut self,
+        talk: &hukum_core::brain::Talk,
+        tell: &mut dyn FnMut(hukum_core::prompt::Status),
+    ) -> hukum_core::Result<String> {
+        self.0.answer(talk, tell)
+    }
 }
 
-/// The 10 tasks from the PRD, with the real Holo. Needs a saved key and
-/// Private Mode off. HUKUM_TASKS=1,5 runs only some of them.
+/// The 10 tasks from the PRD, with the real Holo, or with the local AI if
+/// HUKUM_BRAIN=local. Holo needs a saved key and Private Mode off.
+/// HUKUM_TASKS=1,5 runs only some of them.
 #[test]
 #[ignore = "takes over the screen and uses the cloud"]
 fn holo_tasks() {
-    use hukum_core::brain::holo::Holo;
+    use hukum_core::brain::{Brain, holo::Holo};
     use hukum_core::{keys, privacy::Choices};
 
     const GOALS: [&str; 10] = [
@@ -1379,18 +1397,26 @@ fn holo_tasks() {
     let wanted: Vec<usize> = std::env::var("HUKUM_TASKS").map_or((1..=10).collect(), |list| {
         list.split(',').map(|n| n.trim().parse().unwrap()).collect()
     });
-    let choices = Choices::load(&Choices::default_path().unwrap());
-    let key = keys::load().unwrap().expect("no key is saved");
-    let mut holo = Holo::new(Arc::new(choices.gate()), key).unwrap();
-    if let Ok(thinking) = std::env::var("HUKUM_THINKING") {
-        holo.tuning.thinking = thinking == "1";
-    }
-    if let Ok(temperature) = std::env::var("HUKUM_TEMPERATURE") {
-        holo.tuning.temperature = temperature.parse().unwrap();
-    }
-    println!("{:?}", holo.tuning);
-    holo.ready().expect("Private Mode is on");
-    let mut holo = Shown(holo);
+    let mut engine = None;
+    let brain: Box<dyn Brain> = if std::env::var("HUKUM_BRAIN").is_ok_and(|b| b == "local") {
+        let (running, local) = local_model();
+        engine = Some(running);
+        Box::new(local)
+    } else {
+        let choices = Choices::load(&Choices::default_path().unwrap());
+        let key = keys::load().unwrap().expect("no key is saved");
+        let mut holo = Holo::new(Arc::new(choices.gate()), key).unwrap();
+        if let Ok(thinking) = std::env::var("HUKUM_THINKING") {
+            holo.tuning.thinking = thinking == "1";
+        }
+        if let Ok(temperature) = std::env::var("HUKUM_TEMPERATURE") {
+            holo.tuning.temperature = temperature.parse().unwrap();
+        }
+        println!("{:?}", holo.tuning);
+        Box::new(holo)
+    };
+    brain.ready().expect("Private Mode is on");
+    let mut holo = Shown(brain);
 
     // Reset test files. Anything that is not clearly ours is left alone.
     let home = PathBuf::from(std::env::var("USERPROFILE").unwrap());
@@ -1434,7 +1460,16 @@ fn holo_tasks() {
         // Start from the desktop, so no window of the user is sent.
         show_desktop();
         let start = Instant::now();
-        let result = agent.run_goal(GOALS[n - 1], None, &mut holo);
+        let result = if engine.is_some() {
+            // The same way as in the app.
+            let brains = hukum_core::agent::Brains {
+                local: Some(&mut holo),
+                cloud: None,
+            };
+            agent.handle(GOALS[n - 1], None, brains)
+        } else {
+            agent.run_goal(GOALS[n - 1], None, &mut holo)
+        };
         let front = window::foreground().and_then(|id| window::describe(id).ok());
         let names: Vec<String> = front
             .as_ref()
@@ -1496,6 +1531,7 @@ fn holo_tasks() {
             start.elapsed().as_secs_f32(),
         );
     }
+    drop(engine);
 }
 
 /// Notepad opens the user's last files again. The model must not see or
@@ -1699,6 +1735,84 @@ fn engine_life() {
     let last = engine.status().pid.unwrap();
     drop((local, engine));
     assert!(!is_running(last), "it must end with Hukum");
+}
+
+/// On battery the graphics card is only used while there is work.
+#[test]
+#[ignore = "needs the downloaded local AI"]
+fn engine_rests_on_battery() {
+    use hukum_core::brain::{Brain, local::Local};
+    use hukum_core::engine::{Engine, Power, State};
+    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../app/src-tauri/engine");
+    let engine = Arc::new(Engine::start_with(
+        folder,
+        hukum_core::models::local_ai(),
+        Box::new(hukum_core::brain::local::warm_up),
+        Duration::from_secs(4),
+        || Power {
+            on_battery: true,
+            saving: false,
+        },
+    ));
+    let mut local = Local::new(Arc::clone(&engine)).unwrap();
+    let wait_for = |state: State| {
+        let start = Instant::now();
+        while engine.status().state != state {
+            assert!(start.elapsed() < Duration::from_secs(60), "{state:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        println!("  {state:?} after {:.1} s", start.elapsed().as_secs_f32());
+    };
+    wait_for(State::Ready);
+    if !engine.status().on_graphics_card {
+        println!("  this computer has no graphics card for it");
+        return;
+    }
+    let pid = engine.status().pid.unwrap();
+    wait_for(State::Resting);
+    assert!(!is_running(pid), "resting must free the graphics card");
+    let start = Instant::now();
+    engine.wake();
+    assert!(local.sort("open notepad").is_ok());
+    println!(
+        "  awake and answered after {:.1} s",
+        start.elapsed().as_secs_f32()
+    );
+}
+
+/// What the local AI plans for tasks with several steps. Nothing is done.
+/// HUKUM_GOALS is a file with one request in each line.
+#[test]
+#[ignore = "needs the downloaded local AI"]
+fn plans() {
+    use hukum_core::brain::{Brain, plan};
+    let (_engine, mut local) = local_model();
+    let apps = hukum_core::apps::list().unwrap();
+    let exists = |name: &str| hukum_core::apps::choose(name, &apps).is_ok();
+    let goals = std::env::var("HUKUM_GOALS").map_or_else(
+        |_| {
+            "Notepad: type \"Hello from Hukum\" and save as hukum-test.txt.\n\
+             write a short poem about rain in notepad\n\
+             open youtube and search for lofi music"
+                .to_string()
+        },
+        |file| std::fs::read_to_string(file).unwrap(),
+    );
+    for goal in goals.lines().filter(|line| !line.trim().is_empty()) {
+        let start = Instant::now();
+        let path = |folder| {
+            let path = hukum_core::apps::folder_path(folder).ok()?;
+            Some(path.to_string_lossy().into_owned())
+        };
+        let plan = local.plan(goal).map(|plan| {
+            let mut steps = plan::tidy(goal, plan, &exists);
+            plan::save_place(goal, &mut steps, &path);
+            steps
+        });
+        let time = start.elapsed().as_secs_f32();
+        println!("  {time:.1} s  {goal}\n         {plan:?}");
+        assert!(plan.is_ok());
+    }
 }
 
 /// How well requests are understood. Prints every mistake.

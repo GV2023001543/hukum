@@ -40,6 +40,9 @@ const VIDEO_MEMORY: u64 = 800;
 /// Loading from a slow disk, and the first start on a graphics card.
 const LOAD_LIMIT: Duration = Duration::from_secs(90);
 const LOOK: Duration = Duration::from_millis(500);
+/// A graphics card with a model in it never sleeps, and that empties the
+/// battery. So after this time without work the model leaves it.
+const IDLE: Duration = Duration::from_secs(180);
 /// Crashes in this time before giving up.
 const CRASH_TIME: Duration = Duration::from_secs(600);
 const MAX_CRASHES: usize = 5;
@@ -51,6 +54,8 @@ pub enum State {
     Missing,
     Starting,
     Ready,
+    /// On battery, and not needed for some time. It starts when it is needed.
+    Resting,
     /// Not enough free memory. It starts by itself later.
     LowMemory,
     /// The model file is broken. Download it again.
@@ -83,10 +88,23 @@ struct Inner {
     status: Status,
     connection: Option<Connection>,
     wanted: bool,
+    /// Somebody has a question while it rests.
+    needed: bool,
+    last_use: Instant,
     /// Try again now, also after giving up.
     retry: bool,
     quit: bool,
     job: Option<Job>,
+}
+
+impl Inner {
+    fn use_now(&mut self) {
+        self.last_use = Instant::now();
+        if self.status.state == State::Resting {
+            self.needed = true;
+            self.retry = true;
+        }
+    }
 }
 
 struct Shared {
@@ -109,6 +127,7 @@ impl Shared {
                 State::Missing => "model missing",
                 State::Starting => "starting",
                 State::Ready => "ready",
+                State::Resting => "resting",
                 State::LowMemory => "low memory",
                 State::Damaged => "model damaged",
                 State::Failed(_) => "failed",
@@ -143,6 +162,17 @@ pub struct Engine {
 impl Engine {
     /// `folder` holds the server program.
     pub fn start(folder: PathBuf, model: &'static Model, warm_up: WarmUp) -> Self {
+        Self::start_with(folder, model, warm_up, IDLE, power)
+    }
+
+    /// Tests use another time and pretend to be on battery.
+    pub fn start_with(
+        folder: PathBuf,
+        model: &'static Model,
+        warm_up: WarmUp,
+        idle: Duration,
+        power: fn() -> Power,
+    ) -> Self {
         let shared = Arc::new(Shared {
             inner: Mutex::new(Inner {
                 status: Status {
@@ -154,6 +184,8 @@ impl Engine {
                 },
                 connection: None,
                 wanted: true,
+                needed: false,
+                last_use: Instant::now(),
                 retry: false,
                 quit: false,
                 job: None,
@@ -170,7 +202,9 @@ impl Engine {
                     model,
                     warm_up,
                     crashes: Vec::new(),
-                    avoid_card: false,
+                    card_crashes: 0,
+                    idle,
+                    power,
                 }
                 .run();
             })
@@ -216,6 +250,12 @@ impl Engine {
         self.shared.changed.notify_all();
     }
 
+    /// A question will come in a moment.
+    pub fn wake(&self) {
+        self.shared.lock().use_now();
+        self.shared.changed.notify_all();
+    }
+
     /// It did not answer in time. End it, so that a fresh one starts.
     pub fn restart(&self) {
         if let Some(job) = &self.shared.lock().job {
@@ -227,11 +267,16 @@ impl Engine {
     pub fn connection(&self, limit: Duration) -> Result<Connection> {
         let end = Instant::now() + limit;
         let mut inner = self.shared.lock();
+        inner.use_now();
+        self.shared.changed.notify_all();
         loop {
             if let Some(connection) = &inner.connection {
                 return Ok(connection.clone());
             }
-            let waiting = matches!(inner.status.state, State::Starting | State::Off);
+            let waiting = matches!(
+                inner.status.state,
+                State::Starting | State::Resting | State::Off
+            );
             if !waiting || !inner.wanted || Instant::now() >= end {
                 return Err(Error::failed(explain(&inner.status.state)));
             }
@@ -263,6 +308,9 @@ impl Drop for Engine {
 pub fn explain(state: &State) -> String {
     match state {
         State::Ready => "The local AI is ready.".into(),
+        State::Resting => {
+            "The local AI rests to save the battery. It wakes up when you need it.".into()
+        }
         State::Starting => "the local AI is still starting. Try again in a moment.".into(),
         State::Off => "the local AI is off.".into(),
         State::Missing => "the local AI is not downloaded yet. Get it in Settings.".into(),
@@ -282,13 +330,18 @@ struct Supervisor {
     model: &'static Model,
     warm_up: WarmUp,
     crashes: Vec<Instant>,
-    /// It crashed on the graphics card, so use the processor.
-    avoid_card: bool,
+    /// How often it crashed on the graphics card. Once can be a driver that
+    /// started again, twice means: use the processor.
+    card_crashes: usize,
+    idle: Duration,
+    power: fn() -> Power,
 }
 
 enum End {
     /// Hukum closes, or the user turned it off.
     Asked,
+    /// Nobody needs it, and the battery is in use.
+    Idle,
     LowMemory,
     Crashed,
 }
@@ -296,9 +349,10 @@ enum End {
 impl Supervisor {
     fn run(&mut self) {
         loop {
-            let (wanted, quit) = {
+            let (wanted, quit, rests) = {
                 let inner = self.shared.lock();
-                (inner.wanted, inner.quit)
+                let rests = inner.status.state == State::Resting && !inner.needed;
+                (inner.wanted, inner.quit, rests)
             };
             if quit {
                 return;
@@ -314,12 +368,18 @@ impl Supervisor {
                     "a part of Hukum is missing. Install Hukum again. Your settings stay.".into(),
                 ));
                 Duration::from_secs(3600)
+            } else if rests && (self.power)().on_battery {
+                Duration::from_secs(5)
             } else if free_memory() < self.model.size + START_MEMORY {
                 self.shared.set(State::LowMemory);
                 Duration::from_secs(10)
             } else {
                 match self.run_once() {
                     End::Asked => Duration::ZERO,
+                    End::Idle => {
+                        self.shared.set(State::Resting);
+                        Duration::ZERO
+                    }
                     End::LowMemory => {
                         self.shared.set(State::LowMemory);
                         Duration::from_secs(30)
@@ -358,7 +418,9 @@ impl Supervisor {
 
     fn run_once(&mut self) -> End {
         self.shared.set(State::Starting);
-        let card = if self.avoid_card || on_battery() {
+        self.shared.lock().needed = false;
+        let saving = (self.power)().saving;
+        let card = if self.card_crashes >= 2 || saving {
             None
         } else {
             find_card(&self.exe, self.model.size / MB + VIDEO_MEMORY)
@@ -372,9 +434,14 @@ impl Supervisor {
             inner.status.pid = Some(child.id());
         }
         let end = if self.load(&mut child, &connection) {
-            self.shared.lock().connection = Some(connection);
+            {
+                let mut inner = self.shared.lock();
+                inner.connection = Some(connection);
+                // Loading was not a rest.
+                inner.last_use = Instant::now();
+            }
             self.shared.set(State::Ready);
-            self.watch(&mut child)
+            self.watch(&mut child, card.is_some(), saving)
         } else {
             self.why(&mut child)
         };
@@ -390,7 +457,7 @@ impl Supervisor {
         let _ = child.kill();
         let _ = child.wait();
         if matches!(end, End::Crashed) {
-            self.avoid_card |= card.is_some();
+            self.card_crashes += usize::from(card.is_some());
         }
         end
     }
@@ -474,13 +541,22 @@ impl Supervisor {
         inner.wanted && !inner.quit
     }
 
-    fn watch(&mut self, child: &mut Child) -> End {
+    fn watch(&mut self, child: &mut Child, on_card: bool, was_saving: bool) -> End {
         let mut low = 0;
         loop {
             if !matches!(child.try_wait(), Ok(None)) {
                 return self.why(child);
             }
             if !self.is_wanted() {
+                return End::Asked;
+            }
+            let idle = self.shared.lock().last_use.elapsed() > self.idle;
+            let power = (self.power)();
+            if on_card && idle && power.on_battery {
+                return End::Idle;
+            }
+            // Now the graphics card may be used again.
+            if idle && was_saving && !power.saving {
                 return End::Asked;
             }
             // Other apps need the memory more. Twice, because it jumps.
@@ -566,10 +642,20 @@ fn memory_of(child: &Child) -> u64 {
     }
 }
 
-/// A graphics card would empty the battery sooner.
-fn on_battery() -> bool {
+#[derive(Debug, Clone, Copy)]
+pub struct Power {
+    pub on_battery: bool,
+    /// The battery saver of Windows is on.
+    pub saving: bool,
+}
+
+fn power() -> Power {
     let mut status = SYSTEM_POWER_STATUS::default();
-    unsafe { GetSystemPowerStatus(&mut status) }.is_ok() && status.ACLineStatus == 0
+    let known = unsafe { GetSystemPowerStatus(&mut status) }.is_ok();
+    Power {
+        on_battery: known && status.ACLineStatus == 0,
+        saving: known && status.SystemStatusFlag == 1,
+    }
 }
 
 fn find_card(exe: &Path, need: u64) -> Option<String> {

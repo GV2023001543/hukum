@@ -6,14 +6,15 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
-# Voice input. It needs a C++ compiler and CMake to build.
-voice = ["dep:cpal", "dep:whisper-rs", "dep:sherpa-onnx"]
+# Voice input.
+voice = ["dep:cpal", "dep:tinyasr", "dep:sherpa-onnx", "dep:ort-sys"]
 
 [dependencies]
 cpal = { workspace = true, optional = true }
 sha2.workspace = true
-whisper-rs = { workspace = true, optional = true }
+tinyasr = { workspace = true, optional = true }
 sherpa-onnx = { workspace = true, optional = true }
+ort-sys = { workspace = true, optional = true }
 base64.workspace = true
 jpeg-encoder.workspace = true
 keyring.workspace = true

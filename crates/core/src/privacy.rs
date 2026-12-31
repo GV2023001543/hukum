@@ -70,6 +70,12 @@ pub struct Choices {
     /// The user saw the setup window and does not need it again.
     #[serde(default)]
     pub setup_seen: bool,
+    /// Get missing model files without asking, until the user says no.
+    #[serde(default = "yes")]
+    pub get_models: bool,
+    /// Do everything without a question. Only the user turns this on.
+    #[serde(default)]
+    pub never_ask: bool,
 }
 
 fn yes() -> bool {
@@ -89,6 +95,8 @@ impl Default for Choices {
             wake: true,
             speak: true,
             setup_seen: false,
+            get_models: true,
+            never_ask: false,
         }
     }
 }

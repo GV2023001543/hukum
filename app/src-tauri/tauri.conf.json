@@ -11,31 +11,12 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "label": "head",
-        "create": false,
-        "title": "Hukum",
-        "url": "head.html",
-        "width": 360,
-        "height": 420,
-        "visible": false,
-        "focus": false,
-        "decorations": false,
-        "transparent": true,
-        "shadow": false,
-        "resizable": false,
-        "maximizable": false,
-        "minimizable": false,
-        "alwaysOnTop": true,
-        "skipTaskbar": true,
-        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --no-pings --host-resolver-rules=\"MAP * ~NOTFOUND\""
-      },
-      {
         "label": "bar",
         "create": false,
         "title": "Hukum",
         "url": "bar.html",
-        "width": 820,
-        "height": 640,
+        "width": 460,
+        "height": 560,
         "visible": false,
         "focus": false,
         "decorations": false,
@@ -80,7 +61,12 @@
         "center": true,
         "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --no-pings --host-resolver-rules=\"MAP * ~NOTFOUND\"",
         "theme": "Dark",
-        "backgroundColor": "#14162a"
+        "transparent": true,
+        "windowEffects": {
+          "effects": [
+            "acrylic"
+          ]
+        }
       },
       {
         "label": "setup",
@@ -94,15 +80,19 @@
         "resizable": false,
         "maximizable": false,
         "theme": "Dark",
-        "backgroundColor": "#14162a",
-        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --no-pings --host-resolver-rules=\"MAP * ~NOTFOUND\""
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --no-pings --host-resolver-rules=\"MAP * ~NOTFOUND\"",
+        "transparent": true,
+        "windowEffects": {
+          "effects": [
+            "acrylic"
+          ]
+        }
       }
     ],
     "security": {
       "csp": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src ipc: http://ipc.localhost",
       "freezePrototype": true,
       "capabilities": [
-        "head",
         "bar",
         "ask",
         "settings",

@@ -22,20 +22,22 @@ use crate::{Hukum, Reply, glass, lock, said, stage};
 
 #[derive(Serialize)]
 pub struct BarState {
-    target: Option<stage::Target>,
     busy: bool,
     /// Saying "Hukum" works.
     hears: bool,
+    /// Empty if the microphone works or is not used.
+    mic_problem: String,
+    mic_denied: bool,
 }
 
 #[tauri::command]
 pub fn bar_state(hukum: State<Hukum>) -> BarState {
+    let mic_problem = lock(&hukum.mic_problem).clone();
     BarState {
-        target: stage::shown_target(),
         busy: hukum.worker.busy.load(SeqCst),
-        hears: lock(&hukum.choices).wake
-            && hukum_core::models::SPEECH.is_ready()
-            && lock(&hukum.mic_problem).is_empty(),
+        hears: lock(&hukum.choices).wake && mic_problem.is_empty(),
+        mic_denied: !hukum_core::voice::mic::is_allowed(),
+        mic_problem,
     }
 }
 
@@ -70,19 +72,12 @@ pub fn stop(hukum: State<Hukum>) {
     hukum.mouth.stop();
 }
 
-/// The user cleared the conversation.
-#[tauri::command]
-pub fn forget(hukum: State<Hukum>) -> Reply<()> {
-    hukum.start(Job::Forget)
-}
-
 /// Is there glass, or should the page be darker?
 #[tauri::command]
 pub fn has_glass() -> bool {
     glass::is_wanted()
 }
 
-#[tauri::command]
 pub fn quit(app: AppHandle) {
     stop::stop_now();
     app.exit(0);
@@ -124,9 +119,24 @@ pub fn question(hukum: State<Hukum>) -> Option<prompt::Shown> {
     hukum.waiting.shown()
 }
 
+/// `always`: and never ask again.
 #[tauri::command]
-pub fn answer(hukum: State<Hukum>, id: u64, yes: bool) {
+pub fn answer(app: AppHandle, hukum: State<Hukum>, id: u64, yes: bool, always: bool) {
+    if yes && always {
+        // If it cannot be saved, this one answer still counts.
+        let _ = set_never_ask(app, hukum.clone(), true);
+    }
     hukum.waiting.answer(id, yes);
+}
+
+/// Only the user turns this on, in Settings or with the button in a question.
+#[tauri::command]
+pub fn set_never_ask(app: AppHandle, hukum: State<Hukum>, on: bool) -> Reply<()> {
+    hukum
+        .change(|choices| choices.never_ask = on)
+        .map_err(said)?;
+    let _ = app.emit_to("settings", "changed", ());
+    Ok(())
 }
 
 #[tauri::command]
@@ -140,6 +150,7 @@ pub fn answer_text(hukum: State<Hukum>, id: u64, text: String) {
 pub struct Settings {
     hotkey: String,
     private: bool,
+    never_ask: bool,
     wake: bool,
     speak: bool,
     has_key: bool,
@@ -153,6 +164,7 @@ pub fn settings(hukum: State<Hukum>) -> Settings {
     Settings {
         hotkey: choices.hotkey,
         private: hukum.gate.private_mode(),
+        never_ask: choices.never_ask,
         wake: choices.wake,
         speak: choices.speak,
         has_key: matches!(keys::load(), Ok(Some(_))),

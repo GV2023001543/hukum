@@ -1,10 +1,12 @@
 import { find, invoke, words } from "./common.js";
+import { Flower } from "./flower.js";
 import { showModels, type Model } from "./models.js";
 
 interface Settings { wake: boolean; speak: boolean }
 
 const get = find<HTMLButtonElement>("get");
 const later = find<HTMLButtonElement>("later");
+const flower = new Flower(find<HTMLCanvasElement>("picture"));
 let models: Model[] = [];
 
 const left = (): Model[] => models.filter((model) => !model.ready);
@@ -13,12 +15,14 @@ const done = (): boolean => models.length > 0 && left().length === 0 && !busy();
 
 showModels("models", false, (now) => {
   models = now;
-  document.body.dataset.phase = busy() ? "working" : "idle";
-  find("title").textContent = done() ? "Hukum is ready" : "Hukum needs two files, once";
+  flower.set(busy() ? "working" : "idle");
+  find("title").textContent = done() ? "Hukum is ready" : busy() ? "Hukum is getting its AI" : "Hukum needs one file, once";
   find("about").textContent = done()
     ? "Say “Hukum” and then what you want, such as: Hukum, open Notepad."
-    : "They stay on this PC and come from huggingface.co. The download sends nothing about you.";
-  find("hint").textContent = busy() ? "You can close this window. The download goes on." : "";
+    : "It stays on this PC and comes from huggingface.co. The download sends nothing about you.";
+  find("hint").textContent = busy()
+    ? "You can close this window. The download goes on, also after a restart."
+    : left().some((model) => model.problem) ? "Hukum tries again by itself." : "";
   get.textContent = done() ? "Start" : busy() ? "Cancel" : left().some((m) => m.received > 0) ? "Continue" : "Download";
   get.classList.toggle("main", !busy());
   later.hidden = done() || busy();

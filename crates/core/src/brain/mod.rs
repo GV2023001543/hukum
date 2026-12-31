@@ -4,6 +4,7 @@
 pub mod holo;
 pub mod local;
 pub(crate) mod net;
+pub mod plan;
 
 use std::collections::HashSet;
 
@@ -27,6 +28,11 @@ pub trait Brain: Send {
 
     /// Suggest one action, as JSON text.
     fn next(&mut self, view: &View, tell: &mut dyn FnMut(Status)) -> Result<String>;
+
+    /// The whole task as a list of steps. Only the local AI does this.
+    fn plan(&mut self, _goal: &str) -> Result<Vec<plan::Planned>> {
+        Err(Error::failed("this AI does not make plans."))
+    }
 
     /// Choose a label for a request. Only the local AI does this.
     fn sort(&mut self, _text: &str) -> Result<Sorted> {
@@ -107,6 +113,8 @@ pub struct View {
     pub history: Vec<String>,
     /// Why the last reply was not accepted.
     pub correction: Option<String>,
+    /// The goal is one action, not a task with several.
+    pub single: bool,
     pub shot: Option<Shot>,
 }
 

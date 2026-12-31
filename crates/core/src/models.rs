@@ -1,5 +1,4 @@
-//! The files Hukum gets once, during setup: the local AI and the speech
-//! model. A download can be cancelled and goes on later from the same place.
+//! The file Hukum gets once, during setup: the local AI. A download can be cancelled and goes on later from the same place.
 //! A file only gets its real name after its checksum was right.
 
 use std::io::{Read, Write};
@@ -45,14 +44,17 @@ pub const SMALL_LOCAL_AI: Model = Model {
     sha256: "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
 };
 
-/// Turns speech into text. MIT License.
-pub const SPEECH: Model = Model {
-    name: "speech model",
-    file: "ggml-base.en.bin",
-    url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.en.bin",
-    size: 147_964_211,
-    sha256: "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002",
-};
+/// Earlier versions downloaded their speech model.
+const OLD: [&str; 2] = ["ggml-base.en.bin", "ggml-base.en.part"];
+
+/// Give the user back the space of files that nothing needs any more.
+pub fn remove_old() {
+    if let Ok(folder) = folder() {
+        for file in OLD {
+            let _ = std::fs::remove_file(folder.join(file));
+        }
+    }
+}
 
 /// Below this much memory the small one is used.
 const ENOUGH_MEMORY: u64 = 11_000_000_000;
@@ -470,7 +472,7 @@ mod tests {
     #[test]
     fn a_download_stays_at_the_known_site() {
         let may = |url: &str| privacy::may_download(&Url::parse(url).unwrap());
-        for model in [&SPEECH, &LOCAL_AI, &SMALL_LOCAL_AI] {
+        for model in [&LOCAL_AI, &SMALL_LOCAL_AI] {
             assert!(may(model.url));
             assert!(model.sha256.len() == 64 && model.url.ends_with(model.file));
         }

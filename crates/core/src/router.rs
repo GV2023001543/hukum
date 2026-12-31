@@ -133,6 +133,45 @@ pub fn mentions(orders: &str, subject: &str) -> bool {
     !subject.trim().is_empty() && spoken(orders).contains(&subject)
 }
 
+/// Did the user say "click Download" or "hit the button named Start"? The name
+/// must come right after the word for clicking.
+pub fn says_click(orders: &str, name: &str) -> bool {
+    const CLICKS: [&str; 10] = [
+        "click", "press", "tap", "hit", "push", "select", "choose", "pick", "tick", "untick",
+    ];
+    const SMALL: [&str; 9] = [
+        "on ", "the ", "button ", "link ", "tab ", "item ", "box ", "called ", "named ",
+    ];
+    let name = spoken(name);
+    let name = name.trim_start();
+    !name.is_empty()
+        && CLICKS.iter().any(|click| {
+            let click = format!(" {click} ");
+            let orders = spoken(orders);
+            orders.match_indices(&click).any(|(at, _)| {
+                let mut rest = &orders[at + click.len()..];
+                loop {
+                    // A button can be called "Link settings".
+                    if rest.starts_with(name) {
+                        return true;
+                    }
+                    match SMALL.iter().find_map(|small| rest.strip_prefix(small)) {
+                        Some(shorter) => rest = shorter,
+                        None => return false,
+                    }
+                }
+            })
+        })
+}
+
+/// Did the user ask Hukum to find the words itself?
+pub fn asks_to_write(orders: &str) -> bool {
+    let orders = spoken(orders);
+    [" write ", " draft ", " compose "]
+        .iter()
+        .any(|word| orders.contains(word))
+}
+
 /// Seen with the cloud AI: "Hukum" in the user's quotes came back as an Arabic
 /// word. If a text is what the user quoted, except for words in another
 /// alphabet, give back exactly what the user wrote.
@@ -231,6 +270,31 @@ fn same_control(found: &[usize], controls: &[Control]) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::types::testing::control;
+
+    #[test]
+    fn a_button_must_be_named_after_a_word_for_clicking() {
+        for orders in [
+            "click Download",
+            "open the page and press the Download button",
+            "Hukum, click on Download, please",
+            "now hit the button named Download",
+            "press the link called Download",
+        ] {
+            assert!(says_click(orders, "Download"), "{orders}");
+        }
+        for orders in [
+            "download the file",
+            "click Save and open downloads",
+            "click Downloads",
+            "",
+        ] {
+            assert!(!says_click(orders, "Download"), "{orders}");
+        }
+        assert!(!says_click("click on the first one", ""));
+        assert!(says_click("click the link settings", "Link settings"));
+        assert!(asks_to_write("open Notepad and write a poem"));
+        assert!(!asks_to_write("type hello and rewrite nothing"));
+    }
 
     #[test]
     fn simple_commands_stay_local_and_goals_go_to_a_model() {

@@ -4,7 +4,6 @@ export interface Model { id: number; size: number; received: number; ready: bool
 
 const ABOUT: [name: string, text: string][] = [
   ["AI on this PC", "Understands what you want and answers simple questions. It works without internet."],
-  ["Voice", "Turns your speech into text."],
 ];
 const mb = (bytes: number): string =>
   bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${Math.round(bytes / 1e6)} MB`;
@@ -16,7 +15,7 @@ function state(model: Model): string {
   return model.received > 0 ? `${mb(model.received)} of ${mb(model.size)} is here` : mb(model.size);
 }
 
-/** Both files with their progress, and with buttons if `full`. */
+/** The file with its progress, and with buttons if `full`. */
 export function showModels(place: string, full: boolean, changed: (models: Model[]) => void): void {
   const show = (models: Model[]): void => {
     find(place).replaceChildren(...models.map((model) => one(model, full)));

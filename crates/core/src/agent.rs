@@ -7,6 +7,7 @@ mod goal;
 pub use goal::Brains;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 use crate::apps;
@@ -78,6 +79,11 @@ pub struct Agent {
     pub summary: Summary,
     /// Nothing on the screen had the name in the last click command.
     name_unknown: bool,
+    /// The request was spoken, so words of other people can be in it.
+    pub by_voice: bool,
+    /// The user decided in Settings that nothing needs a question. What is
+    /// blocked stays blocked.
+    pub never_ask: Arc<AtomicBool>,
     state: TaskState,
     budget: Budget,
     /// How long an approval question stays open. Tests make it shorter.
@@ -111,6 +117,8 @@ impl Agent {
             declined: false,
             summary: Summary::default(),
             name_unknown: false,
+            by_voice: false,
+            never_ask: Arc::default(),
             state: TaskState::Idle,
             budget: Budget::start(Instant::now()),
             approval_limit: APPROVAL_LIMIT,
@@ -247,16 +255,18 @@ impl Agent {
 
     // ----- Asking the user -----
 
-    /// Get permission for one action. Returns true if the user was asked;
+    /// Get permission for one action. `ordered`: the user's own words asked
+    /// for it. Returns true if the user was asked;
     /// the caller must then look at the screen again.
     fn permission(
         &mut self,
         target: &WindowInfo,
         verdict: Verdict,
         action: String,
-        subject: &str,
+        ordered: bool,
     ) -> Result<(Cleared, bool)> {
-        if let Some(cleared) = verdict.clear(self.was_ordered(subject)) {
+        let cleared = verdict.clear(ordered);
+        if let Some(cleared) = cleared.or_else(|| self.standing_permission(verdict)) {
             return Ok((cleared, false));
         }
         let request = Request {
@@ -282,6 +292,11 @@ impl Agent {
         Ok((cleared, true))
     }
 
+    fn standing_permission(&self, verdict: Verdict) -> Option<Cleared> {
+        let given = self.never_ask.load(SeqCst);
+        given.then(|| verdict.approved_by_user()).flatten()
+    }
+
     /// Ask, and give permission only for a clear yes.
     fn approve(
         &mut self,
@@ -289,6 +304,9 @@ impl Agent {
         request: Request,
         still_valid: impl Fn() -> bool,
     ) -> Result<Cleared> {
+        if let Some(cleared) = self.standing_permission(verdict) {
+            return Ok(cleared);
+        }
         self.set_state(TaskState::WaitingApproval)?;
         let question = Question::Approve(request);
         let allowed = self.ask(&question, self.approval_limit, still_valid);
@@ -306,6 +324,13 @@ impl Agent {
 
     fn orders_text(&self) -> String {
         self.orders.clone().unwrap_or_default()
+    }
+
+    /// The user named exactly this button.
+    fn said_to_click(&self, name: &str) -> bool {
+        self.orders
+            .as_ref()
+            .is_none_or(|orders| router::says_click(orders, name))
     }
 
     /// Did the user's own words ask for this? The AI cannot change them.
@@ -523,10 +548,13 @@ impl Agent {
     }
 
     fn click_control(&mut self, mut before: Snapshot, mut control: Control) -> Result<Outcome> {
-        let verdict = safety::check_click(&before.window, &control)?;
+        let mut verdict = safety::check_click(&before.window, &control)?;
+        if self.said_to_click(&control.name) {
+            verdict = verdict.named_by_user();
+        }
         let action = format!("click \"{}\"", control.name.trim());
-        let (cleared, asked) =
-            self.permission(&before.window.clone(), verdict, action, &control.name)?;
+        let ordered = self.was_ordered(&control.name);
+        let (cleared, asked) = self.permission(&before.window.clone(), verdict, action, ordered)?;
         if asked {
             // The approval is for exactly what the user saw.
             let fresh = self.screen.read(before.window.id)?;
@@ -637,11 +665,13 @@ impl Agent {
         })?;
         let verdict = safety::check_text_target(target, &focus)?;
         safety::check_text(text, focus.multiline)?;
+        // "Write a poem": then the words of the AI are what the user wants.
+        let ordered = self.was_ordered(text) || router::asks_to_write(&self.orders_text());
         let (cleared, _) = self.permission(
             target,
             verdict,
             format!("type \"{}\"", text.replace('\n', " [new line] ")),
-            text,
+            ordered,
         )?;
         let before = self.screen.focused_text(target.id)?;
         self.confirm_target(target)?;
@@ -749,7 +779,8 @@ impl Agent {
         } else {
             &combo.label
         };
-        let (cleared, _) = self.permission(target, verdict, action, subject)?;
+        let ordered = self.was_ordered(subject);
+        let (cleared, _) = self.permission(target, verdict, action, ordered)?;
         let before = self.screen.read(target.id)?;
         // Time has passed, so make sure the keyboard is in the same place
         // and the text is still the text the user saw.

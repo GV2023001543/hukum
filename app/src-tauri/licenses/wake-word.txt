@@ -1,0 +1,16 @@
+voice\hukum.onnx finds the word "Hukum". It was made for Hukum and contains
+no recordings. It learned from:
+
+  Kokoro voices, by hexgrad           Apache License 2.0
+    huggingface.co/hexgrad/Kokoro-82M
+  CSTR VCTK Corpus                    CC BY 4.0
+    University of Edinburgh; Yamagishi, Veaux, MacDonald
+  LibriSpeech                         CC BY 4.0
+    Panayotov, Chen, Povey, Khudanpur; www.openslr.org/12
+  FLEURS                              CC BY 4.0
+    Google; huggingface.co/datasets/google/fleurs
+  AMI Meeting Corpus                  CC BY 4.0
+    groups.inf.ed.ac.uk/ami
+
+The recordings were mixed with each other and with noise.
+CC BY 4.0: creativecommons.org/licenses/by/4.0

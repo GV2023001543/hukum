@@ -29,27 +29,23 @@ try {
     $wanted = 'LICENSE-LLVM-OpenMP', 'ggml*.dll', 'libomp.dll', 'llama-common.dll', 'llama-server-impl.dll', 'llama-server.exe', 'llama.dll', 'mtmd.dll'
     Get-ChildItem (Join-Path $work 'engine') -Recurse -File -Include $wanted -Exclude 'ggml-rpc.dll' | Copy-Item -Destination $engine
 
-    # Finding "Hukum" in sound, speech or not, and less noise.
+    # Speech or not, and the two general parts for finding "Hukum" in sound.
+    # The last part, hukum.onnx, was made for Hukum: see voice-training.
     $voice = New-Item -ItemType Directory -Force (Join-Path $app 'voice')
-    $base = 'https://github.com/k2-fsa/sherpa-onnx/releases/download'
-    $tar = Get-Part "$base/kws-models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20.tar.bz2"
-    & "$env:SystemRoot\System32\tar.exe" -xf $tar -C $work
-    $kws = Join-Path $work 'sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20'
-    Copy-Item (Join-Path $kws 'encoder*chunk-8-left-64.int8.onnx') (Join-Path $voice 'encoder.onnx')
-    Copy-Item (Join-Path $kws 'decoder*chunk-8-left-64.onnx') (Join-Path $voice 'decoder.onnx')
-    Copy-Item (Join-Path $kws 'joiner*chunk-8-left-64.int8.onnx') (Join-Path $voice 'joiner.onnx')
-    Copy-Item (Join-Path $kws 'tokens.txt') $voice
-    Copy-Item (Get-Part "$base/asr-models/silero_vad.onnx") (Join-Path $voice 'vad.onnx')
-    Copy-Item (Get-Part "$base/speech-enhancement-models/gtcrn_simple.onnx") (Join-Path $voice 'clean.onnx')
-    $sums = @{
-        'encoder.onnx' = '2ca84d6bfe73e1ea3c9c49f600f7cad1c9ddd423c53c906b8bfe802444dd78d5'
-        'decoder.onnx' = '63a22dd60f40fff082ac3e09afa507f6787da36df76ded2fbe145fa233e22c21'
-        'joiner.onnx'  = '190d4067b4cc20b72a42a1916e69d92052000fb7051a427ebb1bc72a69207dc1'
-        'tokens.txt'   = '2d3f32311f9b692b964da3c90e830258d3e78e013cb0c992dbfb15cd5a1a71b0'
-        'vad.onnx'     = '9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6'
-        'clean.onnx'   = 'e77603ac0c23dac3227dd2d7135b3a585cbee2679048aecfa886657d3ae1b534'
-    }
-    foreach ($name in $sums.Keys) { Assert-Sum (Join-Path $voice $name) $sums[$name] }
+    $sherpa = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models'
+    $words = 'https://github.com/dscripka/openWakeWord/releases/download/v0.5.1'
+    Copy-Item (Get-Part "$sherpa/silero_vad.onnx" '9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6') (Join-Path $voice 'vad.onnx')
+    Copy-Item (Get-Part "$words/melspectrogram.onnx" 'ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f') (Join-Path $voice 'pitches.onnx')
+    Copy-Item (Get-Part "$words/embedding_model.onnx" '70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f') (Join-Path $voice 'describe.onnx')
+    Copy-Item (Join-Path $PSScriptRoot '..\voice-training\hukum.onnx') $voice
+
+    # TinyASR turns speech into text. This is its pack with English.
+    $packed = Get-Part 'https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/en-ru-uk.tzf.gz' '5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53'
+    $speech = Join-Path $voice 'speech.tzf'
+    $from = New-Object IO.Compression.GZipStream ([IO.File]::OpenRead($packed)), ([IO.Compression.CompressionMode]::Decompress)
+    $to = [IO.File]::Create($speech)
+    try { $from.CopyTo($to) } finally { $to.Dispose(); $from.Dispose() }
+    Assert-Sum $speech '78ab8bfdf294829dcc804ec9403283bb9ce4e69483ea59812c49ea5934b7ee69'
     'All parts are here.'
 } finally {
     Remove-Item $work -Recurse -Force

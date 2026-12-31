@@ -1,75 +1,62 @@
-//! Speech to text on this computer, with Whisper.
+//! Speech to text on this computer, with TinyASR.
 
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+use std::path::Path;
+
+use tinyasr::{DEFAULT_BEAM, Expected, Models};
 
 use super::RATE;
-use crate::models::SPEECH;
+use crate::intent::{self, Sounded};
 use crate::types::{Error, Result};
 
-const FRAME: usize = RATE as usize / 50;
-/// The recognizer looks at this much sound, in steps of 20 ms. The full 30
-/// seconds would take twice as long.
-const WINDOW: i32 = 832;
-/// Examples make short commands and the name much clearer to the model.
-const HINT: &str = "Hukum, open Notepad. Hukum, open VS Code and run my project. Hukum, what time \
-                    is it? Open downloads. Open Bluetooth settings. Click Save. Click 3. Type \
-                    hello. Press Ctrl+S. Scroll down. Volume up. Mute. Minimize window. Search \
-                    weather. Show numbers. Hukum, stop.";
+/// How much likelier the expected words get.
+const WORD: f32 = 1.5;
+/// And the name, after it was heard once.
+const AGAIN: f32 = 1.0;
+/// The model takes at most 20 seconds at once.
+const LONGEST: usize = RATE as usize * 19;
+/// What people say to Hukum and what a model for ordinary talk does not expect.
+const EXPECTED: [&str; 4] = ["Notepad", "Calculator", "YouTube", "screenshot"];
 
-pub struct Ear(WhisperContext);
+pub struct Ear {
+    models: Models,
+}
 
 impl Ear {
     /// Takes a moment, so keep it for the next command.
-    pub fn new() -> Result<Self> {
-        if !SPEECH.is_ready() {
-            return Err(Error::failed(
-                "voice needs its speech model. Get it in Settings.",
-            ));
-        }
-        let path = SPEECH.path()?;
-        // The library prints a lot otherwise.
-        whisper_rs::install_logging_hooks();
-        let mut params = WhisperContextParameters::default();
-        params.use_gpu(false);
-        WhisperContext::new_with_params(&path, params)
-            .map(Self)
-            .map_err(|_| {
-                Error::failed(
-                    "the speech model did not load. Delete it in Settings and download it again.",
-                )
-            })
+    pub fn new(folder: &Path) -> Result<Self> {
+        let broken =
+            |_| Error::failed("the speech model is missing or damaged. Install Hukum again.");
+        let mut models = Models::for_requests(&folder.join("speech.tzf")).map_err(broken)?;
+        let cores = std::thread::available_parallelism().map_or(4, usize::from);
+        models.set_threads((cores / 2).clamp(1, 4));
+        Ok(Self { models })
     }
 
-    /// 16 kHz mono sound to text.
-    pub fn recognize(&self, sound: &[f32]) -> Result<String> {
-        let failed = |_| Error::failed("the speech could not be recognized. Try again.");
-        let mut params = FullParams::new(SamplingStrategy::BeamSearch {
-            beam_size: 5,
-            patience: -1.0,
-        });
-        let cores = std::thread::available_parallelism().map_or(4, usize::from);
-        params.set_n_threads((cores / 2).clamp(1, 8) as i32);
-        params.set_language(Some("en"));
-        params.set_initial_prompt(HINT);
-        params.set_audio_ctx(WINDOW);
-        params.set_no_context(true);
-        params.set_no_timestamps(true);
-        params.set_single_segment(true);
-        params.set_suppress_nst(true);
-        params.set_print_special(false);
-        params.set_print_progress(false);
-        params.set_print_realtime(false);
-        params.set_print_timestamps(false);
-
-        // Very short sound is not accepted, so add silence.
-        let mut sound = sound.to_vec();
-        sound.resize(sound.len().max(RATE as usize * 3 / 2) + FRAME * 10, 0.0);
-        let mut state = self.0.create_state().map_err(failed)?;
-        state.full(params, &sound).map_err(failed)?;
-        let text: String = state.as_iter().map(|part| part.to_string()).collect();
-        let text = tidy(&text);
+    /// 16 kHz mono sound to text. `name` says how much the beginning sounded
+    /// like the name, or nothing if the user pressed a button.
+    pub fn recognize(&self, sound: &[f32], name: Option<Sounded>) -> Result<String> {
+        let failed = || Error::failed("I did not understand that. Say it again.");
+        let expected = Expected {
+            names: &["Hukum", "Hukum,"],
+            // Measured: more finds it in more noise, but also in other words.
+            once: match name {
+                None => AGAIN,
+                Some(Sounded::Perhaps) => 4.0,
+                Some(Sounded::Likely) => 5.0,
+                Some(Sounded::Surely) => 6.0,
+            },
+            again: AGAIN,
+            words: &EXPECTED.map(|word| (word, WORD)),
+        };
+        let sound = &sound[..sound.len().min(LONGEST)];
+        let done = self
+            .models
+            .decode(sound, "en", DEFAULT_BEAM, &expected)
+            .map_err(|_| failed())?;
+        let words: Vec<String> = done.into_iter().map(|word| word.text).collect();
+        let text = tidy(&words.join(" "));
         if text.is_empty() {
-            return Err(Error::failed("I did not understand that. Say it again."));
+            return Err(failed());
         }
         Ok(text)
     }
@@ -87,8 +74,14 @@ fn tidy(text: &str) -> String {
         }
     }
     let words: Vec<&str> = out.split_whitespace().collect();
-    words
-        .join(" ")
+    let text = words.join(" ");
+    // Sometimes the model writes the same sentence twice.
+    let mut all = intent::sentences(&text);
+    all.dedup_by_key(|sentence| {
+        let letters = sentence.chars().filter(|c| c.is_alphanumeric());
+        letters.collect::<String>().to_lowercase()
+    });
+    all.join(" ")
         .trim_matches(|c: char| ".,!?\"".contains(c) || c.is_whitespace())
         .to_string()
 }
@@ -103,5 +96,10 @@ mod tests {
         assert_eq!(tidy(" [BLANK_AUDIO] (music) "), "");
         assert_eq!(tidy("\"Search  weather\"!"), "Search weather");
         assert_eq!(tidy("Open wikipedia.org"), "Open wikipedia.org");
+        assert_eq!(
+            tidy("Hukum, volume up. Hukum, volume up."),
+            "Hukum, volume up"
+        );
+        assert_eq!(tidy("Type 3.5. Press enter."), "Type 3.5. Press enter");
     }
 }
