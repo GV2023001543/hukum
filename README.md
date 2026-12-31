@@ -231,3 +231,9 @@ and 10 needed a second or third try, after a fix or a better check.
 ```powershell
 cargo test -p hukum-core --test live calculator -- --ignored --nocapture --exact
 ```
+
+## Licence
+
+Hukum is under the [MIT License](LICENSE). The parts made by others keep their
+own licences, for example `vendor/tinyasr` (Apache License 2.0). They are listed
+in [app/src-tauri/licenses](app/src-tauri/licenses/README.txt).
