@@ -1,44 +1,67 @@
 # Hukum
 
-You say it. Your PC does it. See [PRD.md](PRD.md) for the full plan.
+**You say it. Your PC does it.** Hukum is a voice assistant for Windows 11. Say
+"Hukum, open Notepad" and it happens. No button, no Enter, no account.
 
-Say "Hukum, open Notepad". Nothing else is needed: no button, no Enter.
+**[Download Hukum for Windows](https://github.com/GV2023001543/hukum/releases/latest)**
+
+| It answers | It asks before something risky |
+|---|---|
+| ![Hukum explains how rainbows form](docs/answer.png) | ![Hukum asks before it clicks Delete](docs/ask.png) |
 
 ## Install
 
-Run `target\release\bundle\nsis\Hukum_0.2.0_x64-setup.exe` (see Build). It
-installs for your user only and needs no administrator. It is not signed yet,
-so Windows may warn you.
+You need Windows 11 on a 64-bit Intel or AMD PC, about 2 GB of free space, a
+microphone for speaking, and the internet for the first start.
 
-At the end of the installation Hukum opens and gets its local AI by itself:
-1.3 GB, or a smaller one on a PC with less than 11 GB of memory. The window
-shows how much space it needs and how much is free. Hukum checks the
+1. Open the [latest release](https://github.com/GV2023001543/hukum/releases/latest)
+   and download the file that ends with `x64-setup.exe`.
+2. Open it. Hukum is not signed yet, so Windows may show "Windows protected
+   your PC". If you downloaded the file from this page, click **More info**, then
+   **Run anyway**.
+3. Click through the installer. It installs for your user only and needs no
+   administrator.
+4. Hukum opens and gets its local AI by itself. Wait for it, or start already:
+   voice and simple commands work without it.
+5. Say "Hukum, open Notepad".
+
+To check the file first, compare this with `SHA256.txt` of the release:
+
+```powershell
+Get-FileHash "$HOME\Downloads\Hukum_*_x64-setup.exe"
+```
+
+To update, install the new version over the old one. Your settings stay.
+
+The local AI is 1.3 GB, or smaller on a PC with less than 11 GB of memory. The
+window shows how much space it needs and how much is free. Hukum checks the
 file and starts it, and from then on it starts together with Hukum. A lost
 connection or a restart does not matter, the download goes on. You can cancel
-it, and repair or delete the file in Settings. Voice and simple commands work
-without any download.
+it, and repair or delete the file in Settings. Hukum was tested on one PC, with
+16 GB of memory and an RTX 3050. If something does not work on yours, please
+[open an issue](https://github.com/GV2023001543/hukum/issues).
 
 Hukum is a blue drop of light at the top of the screen. It becomes small when you do
 not need it. Pull it to another place, click it or press Ctrl+Alt+Space to
 type, and right-click it for the menu. There is also an icon next to the clock.
 It answers in writing. If you want it to speak too, turn that on in Settings.
 
-Uninstalling keeps your settings, history and models in
-`%LOCALAPPDATA%\Hukum`, and your keys. To remove them too, first use the
-Remove and Delete buttons in Settings.
+To remove Hukum, open Windows Settings, Apps, Installed apps. That keeps your
+settings, history and models in `%LOCALAPPDATA%\Hukum`, and your keys. To remove
+them too, first use the Remove and Delete buttons in Settings.
 
 ## Use it
 
-| You say | What does it |
+| You say | What happens |
 |---|---|
-| "Hukum, open Notepad and type hello" | Rust, without any AI |
-| "Hukum, open VS Code and run my project" | Rust. It presses Ctrl+F5 in VS Code |
-| "Hukum, silence the PC", "which planet is the biggest" | The local AI |
-| "Hukum, open YouTube", then "play any Telugu comedy movie" | Rust. It searches in the open YouTube page, picks a whole movie and checks that it plays |
-| Then "pause", "play another one", "play the second one" | Rust, in the same page |
-| "Hukum, search for running shoes" | Rust. In the open website if it has a search (YouTube, Amazon, Wikipedia ...), or in the app that Hukum just opened. Otherwise on Google |
-| "Hukum, search the web for running shoes" | Always Google |
-| Long questions, tasks with several steps | The local AI. If it cannot do it, the service you chose goes on |
+| "Hukum, open Notepad and type hello" | Hukum does it itself, without any AI |
+| "Hukum, open VS Code and run my project" | It presses Ctrl+F5 in VS Code |
+| "Hukum, silence the PC", "which planet is the biggest" | The AI on your PC answers or finds the right command |
+| "Hukum, open YouTube", then "play any Telugu comedy movie" | It searches in the open YouTube page, picks a whole movie and checks that it plays |
+| Then "pause", "play another one", "play the second one" | The same page goes on |
+| "Hukum, search for running shoes" | It searches in the open website if that has a search (YouTube, Amazon, Wikipedia ...), or in the app that Hukum just opened. Otherwise on Google |
+| "Hukum, search the web for running shoes" | It always uses Google |
+| Long questions, tasks with several steps | The AI on your PC tries. If it cannot do it, the service you chose goes on, if you chose one |
 | "Hukum, ask the cloud AI why the sky is blue" | The service you chose |
 | "Hukum, ask Gemini why the sky is blue" | Google Gemini, if you set it up. Never another one instead |
 | "Hukum, stop" | Stops the task. Esc does too |
@@ -53,9 +76,10 @@ Remove and Delete buttons in Settings.
 - Settings turn off the name, the voice or the microphone.
 - Answers of the local AI can be wrong.
 
-## Build
+## Build it yourself
 
-Needs Rust stable, the Microsoft C++ Build Tools and Node.js:
+You do not need this to use Hukum. It needs Rust stable, the Microsoft C++
+Build Tools and Node.js. The plan and all rules are in [PRD.md](PRD.md).
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File app\get-parts.ps1   # once: engine and voice files
@@ -64,6 +88,11 @@ cd app
 npm install
 npx tauri build          # the app and its installer
 ```
+
+The installer is then in `target\release\bundle\nsis`. GitHub builds the
+releases in the same way, see
+[release.yml](.github/workflows/release.yml). To publish a version, change it in
+`app/src-tauri/tauri.conf.json`, commit, and push a tag such as `v0.2.1`.
 
 The command line tool alone needs only Rust and the C++ Build Tools:
 
