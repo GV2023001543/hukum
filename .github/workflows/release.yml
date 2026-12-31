@@ -1,0 +1,71 @@
+# Builds the installer and publishes it as a release.
+# Start it with a tag that has the version of app/src-tauri/tauri.conf.json:
+#   git tag v0.2.0
+#   git push origin v0.2.0
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  installer:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: 1.101.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The tag must be the version of the app
+        shell: pwsh
+        run: |
+          $version = (Get-Content app/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_NAME -ne "v$version") {
+            Write-Output "::error::The tag is $env:GITHUB_REF_NAME, but the app has version $version"
+            exit 1
+          }
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Rust
+        shell: pwsh
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
+
+      - name: Engine and voice files, with fixed checksums
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File app\get-parts.ps1
+
+      - name: Build
+        shell: pwsh
+        working-directory: app
+        run: |
+          npm ci
+          if ($LASTEXITCODE) { exit 1 }
+          npx tauri build 2>&1 | Tee-Object -FilePath $env:RUNNER_TEMP\build.txt
+          if ($LASTEXITCODE) {
+            $lines = Select-String -Path $env:RUNNER_TEMP\build.txt -Pattern '^\s*(error|Error)' -Context 0, 6 |
+              Select-Object -First 5 | ForEach-Object { $_.ToString() }
+            $text = ($lines -join "`n")
+            $text = $text.Substring(0, [Math]::Min(3000, $text.Length)).Replace('%', '%25').Replace("`r", '').Replace("`n", '%0A')
+            Write-Output "::error::$text"
+            exit 1
+          }
+
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $file = Get-Item target/release/bundle/nsis/Hukum_*_x64-setup.exe
+          $sum = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
+          "$sum  $($file.Name)" | Out-File SHA256.txt -Encoding ascii
+          gh release create $env:GITHUB_REF_NAME $file.FullName SHA256.txt --verify-tag --title "Hukum $($env:GITHUB_REF_NAME.TrimStart('v'))" --notes-file .github/release-notes.md
+          if ($LASTEXITCODE) { exit 1 }
