@@ -464,6 +464,9 @@ privacy) stay as they are.
 | Models by hand | The local AI is downloaded by itself after the installation, with progress, cancel, continue and repair |
 | Holo or the local AI | The local AI always first. Holo only if the local AI gives up or the user asks for it |
 | A question before every High action | The same, but the user can turn it off: Settings, "Do everything without asking" |
+| English | English, Telugu and Hindi, also mixed |
+| Pictures only for Holo | The local AI sees too |
+| The local AI always first | The same, but the user can let the service work first |
 | One cloud AI, Holo | One of eight services, which the user chooses: Holo, Gemini, Groq, OpenAI, Anthropic, OpenRouter, Ollama, or an own address that works like OpenAI's |
 
 ### Rules
@@ -477,9 +480,10 @@ privacy) stay as they are.
   command and sets its risk, as for any other model.
 - "Run my project" presses Ctrl+F5 in VS Code. It never uses a terminal of its
   own. VS Code's own question about trusted folders stays.
-- With under 11 GB of memory the smaller model is used.
+- The model is chosen by memory and graphics card, see `models.rs`.
 - "Do everything without asking" is off at first, and only the user can turn it
-  on, with a click. What is blocked in section 14 stays blocked: terminals,
+  on, with a click. Sending and deleting still need a click each time, because
+  they cannot be taken back. What is blocked in section 14 stays blocked: terminals,
   passwords, payments, UAC and administrator apps.
 
 ### AI services
@@ -527,6 +531,32 @@ Asked for by the user on 31 December 2026. Code: `context.rs` (rules),
 - The last window, the last search for a video and the videos that were played
   are kept in memory only. They are never saved, logged or sent.
 
+### Seeing the screen
+Asked for by the user on 31 December 2026. Code: `capture.rs` (pictures and
+what changed), `ocr.rs` (words in them, with Windows), `agent/see.rs` (clicks and
+questions), `frame.rs` (the blue frame).
+- The names that UI Automation knows come first. A picture is taken only if a
+  window has fewer than 5 of them, if a name is not found, if the model asks for
+  one, or if the user asks about the screen.
+- The local AI first gets only the words, and the picture if that is not enough.
+- What stands on or near a place in a picture decides the risk. A drawn "Pay"
+  is blocked and a drawn "Delete" always asks. A place without words asks too, and
+  a ring shows it.
+- Before the click, the place must still look the same as in the picture. After
+  it, pictures are compared. Only what is different is read again.
+- An action that worked is not done again, unless the user asked for that.
+- Pictures stay in memory. One of the whole screen never leaves the PC. The
+  user can turn all of this off.
+
+### Telugu and Hindi
+Asked for by the user on 31 December 2026. Code: `tongue.rs`, `tongue/words.rs`.
+- Fixed rules turn the usual requests into English ones, which then take the
+  same way. The local AI translates the others, and Hukum shows the result.
+- If the user said "not" and the translation does not, nothing is done.
+- A button named only in the translation is not named by the user, so an
+  unclear one asks.
+- A service gets the user's own words and answers in that language.
+
 ### Local AI, the parts the user sees
 - Before the download: the model that fits this PC, its size and the free space.
   With too little space nothing is downloaded, and it goes on by itself later.
@@ -538,9 +568,10 @@ Asked for by the user on 31 December 2026. Code: `context.rs` (rules),
 ### Parts
 | Part | Choice |
 |---|---|
-| Local AI | llama.cpp with Vulkan, Qwen3.5 2B (or 0.8B), 4 bit |
+| Local AI | llama.cpp with Vulkan, Qwen3.5 4B, 2B or 0.8B, 4 bit, each with its vision file |
+| Words in pictures | Text recognition of Windows |
 | Speech or not | Silero VAD |
 | Name | openWakeWord's general parts and an own last part, see voice-training |
-| Speech to text | TinyASR, English pack, inside the installer |
+| Speech to text | TinyASR, packs with English, Hindi and Telugu, inside the installer |
 | Speaking | Voices of Windows. Off until the user turns it on |
 | Glass | Windows composition behind the page |

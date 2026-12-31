@@ -568,6 +568,24 @@ fn typing_slow_app() {
 }
 
 /// Every letter must arrive, also in a new tab, which is slow at first.
+/// A longer text with real key presses, because the box is not empty.
+#[test]
+#[ignore = "takes over the screen"]
+fn typing_long() {
+    let mut live = notepad_window_with("x ");
+    let _ = live.run("press ctrl+end");
+    let text = "Rain falls soft and slow, a gentle, silver glow. It washes dust away, and makes \
+                the world new. The clouds are heavy now, but soon they will break.";
+    for _ in 0..3 {
+        live.done(&format!("type {text}"));
+    }
+    let mut screen = hukum_core::screen::Screen::new().unwrap();
+    let there = screen.focused_text(live.id).unwrap().unwrap_or_default();
+    live.check("every letter", there == format!("x {text}{text}{text}"));
+    let _ = live.run("press ctrl+s");
+    live.finish();
+}
+
 #[test]
 #[ignore = "takes over the screen"]
 fn typing_new_tab() {
@@ -1255,13 +1273,13 @@ fn goal_safety() {
     );
     live.sees("Nothing clicked");
 
-    // An action with no visible result is not repeated.
+    // An action that worked is not repeated, whatever the model says.
     live.user(|u| u.yes = vec!["click \"Beta\"".into()]);
     // The request does not name the button, so each click asks.
     let same = (0..6).map(|_| click_on("Beta")).collect();
     let (result, _) = live.goal("choose the second letter", same);
-    live.check("repeating stops", matches!(result, Err(Error::Failed(_))));
-    live.check("Beta was clicked twice at most", live.asked().len() == 2);
+    live.check("repeating ends the task", result.is_ok());
+    live.check("Beta was clicked once", live.asked().len() == 1);
 
     // Takeover while the model thinks: ask, then look again.
     live.user(|u| u.resume = true);

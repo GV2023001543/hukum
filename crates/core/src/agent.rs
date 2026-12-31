@@ -42,6 +42,10 @@ const SETTLE_LIMIT: Duration = Duration::from_secs(3);
 /// that never shows the first one is typed into without waiting.
 const ECHO_LIMIT: Duration = Duration::from_secs(5);
 const FIRST_ECHO_LIMIT: Duration = Duration::from_secs(1);
+/// The text changed, but not in the way that was typed.
+const ODD_CHANGE: Duration = Duration::from_millis(150);
+/// Nothing changes, because the letter was there before the look.
+const ALREADY_THERE: Duration = Duration::from_millis(250);
 /// Keep looking this long for a control that is not there yet.
 const LOOK_AGAIN_LIMIT: Duration = Duration::from_millis(700);
 /// Starting an app is slower than clicking.
@@ -844,12 +848,15 @@ impl Agent {
             if let Some(echo) = &mut echo {
                 echo.last = None;
             }
+            let (start, mut at) = (typed, typed);
             let result = input::type_text(&text, &mut typed, |moment| {
                 budget.check_time(Instant::now())?;
+                at += usize::from(moment == Moment::Down);
                 if let Some(echo) = &mut echo
                     && (moment == Moment::Down || echo.last.is_none())
                 {
-                    echo.wait(|| screen.text_before_caret(id))?;
+                    let sent = &text[start..at];
+                    echo.wait(sent, || screen.text_before_caret(id))?;
                 }
                 if moment == Moment::Down {
                     return Ok(());
@@ -1199,9 +1206,13 @@ struct Echo {
 }
 
 impl Echo {
-    /// Call it once before typing, then after every letter. `read` gives the
-    /// text before the mark.
-    fn wait(&mut self, mut read: impl FnMut() -> Result<Option<String>>) -> Result<()> {
+    /// Call it once before typing, then after every letter. `sent` ends with
+    /// that letter, and `read` gives the text before the mark.
+    fn wait(
+        &mut self,
+        sent: &[char],
+        mut read: impl FnMut() -> Result<Option<String>>,
+    ) -> Result<()> {
         if self.off {
             return Ok(());
         }
@@ -1210,10 +1221,21 @@ impl Echo {
         } else {
             FIRST_ECHO_LIMIT
         };
-        let end = Instant::now() + limit;
+        let start = Instant::now();
+        let end = start + limit;
+        // Some apps correct the text or make a new line in their own way.
+        let line = |c: char| if c == '\n' { '\r' } else { c };
+        let tail: String = sent[sent.len().saturating_sub(12)..]
+            .iter()
+            .map(|&c| line(c))
+            .collect();
         loop {
             stop::check()?;
             let now = read()?;
+            let shown = now.as_ref().is_some_and(|now| {
+                let now: String = now.chars().map(line).collect();
+                now.ends_with(&tail)
+            });
             let Some(last) = &self.last else {
                 self.off = now.is_none() && !self.works;
                 self.last = now;
@@ -1224,7 +1246,16 @@ impl Echo {
                 last.chars().count() >= BEFORE_CARET as usize
                     && last.chars().all(|c| last.starts_with(c))
             };
-            if now.as_ref() != Some(last) || same_letter() {
+            // Seen in Notepad: a look while the text moves finds another text,
+            // but not the letter yet. And a letter can be there already.
+            let time = start.elapsed();
+            let changed = now.as_ref() != Some(last);
+            let arrived = if changed {
+                shown || time > ODD_CHANGE
+            } else {
+                shown && time > ALREADY_THERE
+            };
+            if arrived || same_letter() {
                 self.works |= now.is_some() && !same_letter();
                 self.last = now;
                 return Ok(());
@@ -1288,8 +1319,8 @@ mod tests {
         };
         // A slow app: "H" appears at the third look.
         let mut echo = Echo::default();
-        echo.wait(answers(&[Some("")])).unwrap();
-        echo.wait(answers(&[Some(""), Some(""), Some("H")]))
+        echo.wait(&[], answers(&[Some("")])).unwrap();
+        echo.wait(&['H'], answers(&[Some(""), Some(""), Some("H")]))
             .unwrap();
         assert!(echo.works);
         assert_eq!(echo.last.as_deref(), Some("H"));
@@ -1297,19 +1328,28 @@ mod tests {
         // A long row of one letter always looks the same.
         let row = "-".repeat(BEFORE_CARET as usize);
         let mut echo = Echo::default();
-        echo.wait(answers(&[Some(&row)])).unwrap();
-        echo.wait(answers(&[Some(&row)])).unwrap();
+        echo.wait(&[], answers(&[Some(&row)])).unwrap();
+        echo.wait(&['-'], answers(&[Some(&row)])).unwrap();
 
         // An app that cannot say is not asked again.
         let mut echo = Echo::default();
-        echo.wait(answers(&[None])).unwrap();
-        echo.wait(answers(&[])).unwrap();
+        echo.wait(&[], answers(&[None])).unwrap();
+        echo.wait(&['H'], answers(&[])).unwrap();
 
         // An app that never shows the first letter is not waited for.
         let mut echo = Echo::default();
-        echo.wait(|| Ok(Some(String::new()))).unwrap();
-        echo.wait(|| Ok(Some(String::new()))).unwrap();
+        echo.wait(&[], || Ok(Some(String::new()))).unwrap();
+        echo.wait(&['H'], || Ok(Some(String::new()))).unwrap();
         assert!(echo.off);
+
+        // Another part of the text is no sign of the letter.
+        let mut echo = Echo::default();
+        echo.wait(&[], answers(&[Some("new. x")])).unwrap();
+        echo.wait(&['H'], answers(&[Some("w. x"), Some("w. xH")]))
+            .unwrap();
+        assert_eq!(echo.last.as_deref(), Some("w. xH"));
+        // It was there before the first look.
+        echo.wait(&['H'], || Ok(Some("w. xH".into()))).unwrap();
     }
 
     #[test]

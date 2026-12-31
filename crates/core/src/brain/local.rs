@@ -745,7 +745,9 @@ mod tests {
     }
 
     /// The real one. HUKUM_SET is `large`, `normal` or `small`.
+    /// HUKUM_CPU=1 leaves the graphics card alone, as with the battery saver.
     fn real() -> (Arc<Engine>, Local) {
+        use crate::engine::Power;
         use crate::models::{LARGE, NORMAL, SMALL, Set, usable};
         fn pick() -> Option<&'static Set> {
             match std::env::var("HUKUM_SET").as_deref() {
@@ -757,7 +759,13 @@ mod tests {
         }
         let folder =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src-tauri/engine");
-        let engine = Arc::new(Engine::start(folder, pick, Box::new(warm_up)));
+        let power = || Power {
+            on_battery: false,
+            saving: std::env::var_os("HUKUM_CPU").is_some(),
+        };
+        let hour = Duration::from_secs(3600);
+        let engine = Engine::start_with(folder, pick, Box::new(warm_up), hour, power);
+        let engine = Arc::new(engine);
         let local = Local::new(Arc::clone(&engine)).unwrap();
         while engine.status().state != crate::engine::State::Ready {
             std::thread::sleep(Duration::from_millis(50));
@@ -813,7 +821,8 @@ mod tests {
         let screens = std::env::var("HUKUM_SCREENS").unwrap();
         let list = std::fs::read_to_string(Path::new(&screens).join("list.tsv")).unwrap();
         let (mut right, mut first, mut second) = (0, Vec::new(), Vec::new());
-        for line in list.lines() {
+        let most = std::env::var("HUKUM_MOST").map_or(usize::MAX, |n| n.parse().unwrap());
+        for line in list.lines().take(most) {
             let parts: Vec<&str> = line.split('\t').collect();
             let number = |at: usize| parts[at].parse::<u32>().unwrap();
             let pixels = std::fs::read(Path::new(&screens).join(parts[0])).unwrap();
@@ -839,6 +848,38 @@ mod tests {
             first.last().unwrap(),
             second[second.len() / 2]
         );
+    }
+
+    /// The longest page text in other letters and a picture have to fit into
+    /// the memory of one question.
+    #[test]
+    #[ignore = "needs the downloaded local AI"]
+    fn a_long_page_fits() {
+        let (engine, mut local) = real();
+        println!("  {:?}", engine.status());
+        let line = "ఈరోజు వాతావరణం బాగుంది, రేపు వర్షం పడే అవకాశం ఉంది. ";
+        let hindi = "आज मौसम अच्छा है, कल बारिश हो सकती है। ";
+        let english = "The weather is fine today, and it may rain tomorrow. ";
+        for words in [line, hindi, english] {
+            let mut sight = Sight {
+                question: "what does this page say about tomorrow".into(),
+                windows: vec!["Weather".into()],
+                text: String::new(),
+                page: Some(words.repeat(400)),
+                shot: Some(capture::testing::picture(
+                    vec![255; 1920 * 1080 * 4],
+                    1920,
+                    1080,
+                )),
+            };
+            for _ in 0..2 {
+                let start = std::time::Instant::now();
+                let answer = local.see(&sight, &mut |_| {});
+                println!("  {:.2?}  {answer:?}", start.elapsed());
+                assert!(answer.unwrap().to_lowercase().contains("rain"));
+                sight.shot = None;
+            }
+        }
     }
 
     #[test]

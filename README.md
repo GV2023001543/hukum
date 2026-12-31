@@ -1,7 +1,9 @@
 # Hukum
 
 **You say it. Your PC does it.** Hukum is a voice assistant for Windows 11. Say
-"Hukum, open Notepad" and it happens. No button, no Enter, no account.
+"Hukum, open Notepad" and it happens. No button, no Enter, no account. It
+understands English, Telugu and Hindi, sees what is on the screen, and its AI
+runs on your own PC.
 
 **[Download Hukum for Windows](https://github.com/GV2023001543/hukum/releases/latest)**
 
@@ -39,11 +41,12 @@ Get-FileHash "$HOME\Downloads\Hukum_*_x64-setup.exe"
 
 To update, install the new version over the old one. Your settings stay.
 
-The local AI is 1.3 GB, or smaller on a PC with less than 11 GB of memory. The
-window shows how much space it needs and how much is free. Hukum checks the
-file and starts it, and from then on it starts together with Hukum. A lost
+The local AI has two files, one for words and one for pictures. Hukum chooses
+them for your memory and graphics card, see [Local AI](#local-ai-screen-and-voice).
+On most PCs that is 1.6 GB. The window shows how much space they need and how
+much is free. Hukum checks the files and starts the AI, and from then on it starts together with Hukum. A lost
 connection or a restart does not matter, the download goes on. You can cancel
-it, and repair or delete the file in Settings. Hukum was tested on one PC, with
+it, and repair or delete the files in Settings. Hukum was tested on one PC, with
 16 GB of memory and an RTX 3050. If something does not work on yours, please
 [open an issue](https://github.com/GV2023001543/hukum/issues).
 
@@ -67,6 +70,9 @@ them too, first use the Remove and Delete buttons in Settings.
 | Then "pause", "play another one", "play the second one" | The same page goes on |
 | "Hukum, search for running shoes" | It searches in the open website if that has a search (YouTube, Amazon, Wikipedia ...), or in the app that Hukum just opened. Otherwise on Google |
 | "Hukum, search the web for running shoes" | It always uses Google |
+| "హుకుం, నోట్‌ప్యాడ్ తెరువు", "हुकुम, कैलकुलेटर खोलो" | The same as in English. You can also mix the languages |
+| "Hukum, what is on this screen?" | It looks at the screen and tells you |
+| "Hukum, click the red circle" | It also finds what has no name, and shows you the place before it clicks |
 | Long questions, tasks with several steps | The AI on your PC tries. If it cannot do it, the service you chose goes on, if you chose one |
 | "Hukum, ask the cloud AI why the sky is blue" | The service you chose |
 | "Hukum, ask Gemini why the sky is blue" | Google Gemini, if you set it up. Never another one instead |
@@ -75,8 +81,8 @@ them too, first use the Remove and Delete buttons in Settings.
 - Typing works too. "Hukum" is not needed there.
 - If something is risky, Hukum asks on the screen. Only a click allows it.
 - To never be asked, turn on "Do everything without asking" in Settings, or
-  click "Always allow everything" in a question. Hukum then also deletes and
-  sends without a question. Terminals, passwords and payments stay blocked.
+  click "Always allow everything" in a question. Hukum still asks before it
+  sends or deletes something. Terminals, passwords and payments stay blocked.
 - While the PC is locked, Hukum ignores all voices.
 - No pause is needed before the name, and other people may talk meanwhile.
 - Settings turn off the name, the voice or the microphone.
@@ -126,22 +132,42 @@ High-risk or unknown buttons ask first. Type `yes` and press Enter to allow
 one action. Anything else means no, and the question expires after 60 seconds.
 If you click or type in another window while Hukum works, it pauses and asks.
 
-## Local AI and voice
+## Local AI, screen and voice
 
 Everything here runs on this computer, also in Private Mode. Hukum starts the
 local AI in the background, on the graphics card if there is one, and starts it
-again if it crashes. It uses about 1.7 GB of memory. On battery it leaves the
+again if it crashes. It uses about 1.7 GB of memory, and 2.4 GB of the graphics
+card. On battery it leaves the
 graphics card after twenty minutes without work, and comes back as soon as you
 say "Hukum". With the battery saver on, it uses the processor.
 
-Listening costs about 2 % of one processor core. Sound is never saved. Voice
-understands English.
+| Your PC | Local AI |
+|---|---|
+| 12 GB of memory or more, and a graphics card with 6 GB | Qwen3.5 4B |
+| 11 GB of memory, or 7 GB and a graphics card with 4 GB | Qwen3.5 2B |
+| Less | Qwen3.5 0.8B |
+
+**The screen.** Hukum first asks Windows for the names of buttons and texts, as a
+screen reader does. That is quick and exact. Some apps do not tell them. Then
+Hukum takes a picture of that window and reads the words in it, and if that is
+not enough, the local AI looks at the picture. After a click it looks whether
+something changed. A blue frame and an eye show when Hukum looks. Pictures are
+never saved, and a picture of the whole screen never leaves your PC. You can
+turn this off in Settings.
+
+**The voice.** Listening costs about 3 % of one processor core. Sound is never
+saved and never leaves your PC. Telugu and Hindi can be turned on and off in
+Settings. In India they are on at first. Hukum knows the usual requests in these
+languages by itself, and the local AI translates the others. It shows you what
+it understood. The local AI answers in English, and an AI service answers in
+your language. Hukum can only speak languages for which Windows has a voice.
 
 ## AI services
 
-The local AI always comes first. Another service only helps when the local one
-could not do something, or when you ask for it. You choose which one in
-Settings under "AI services", or none at all.
+The local AI comes first. Another service only helps when the local one could
+not do something, or when you ask for it. You choose which one in Settings
+under "AI services", or none at all. If you want the service to do the work
+first, change "Who works first".
 
 | Service | Usual model | Needs |
 |---|---|---|
@@ -161,8 +187,8 @@ Settings under "AI services", or none at all.
 3. Change the model if you want, and press Test. The test sends a made-up
    window and a made-up picture. It finds out whether the model answers in the
    right form, calls functions and finds things in a picture.
-4. Choose the service under "Ask first". Under "If that one does not answer"
-   you can allow a second one. Without it, Hukum asks you before another
+4. Choose it under "Service". Under "If it does not answer" you can allow a
+   second one. Without it, Hukum asks you before another
    service gets your request.
 
 Hukum shows whom it asks while it waits, with a cloud if data leaves the PC,
@@ -213,11 +239,12 @@ cargo test --workspace
 The live tests take over the screen for a few seconds each, so do not touch
 the mouse or keyboard. Names: calculator, settings, explorer, notepad, chrome,
 esc, frozen, opening, approval, takeover, goal_calculator, goal_notepad,
-goal_safety, goal_picture, youtube (plays videos without sound in its own
+goal_safety, goal_picture, drawn_buttons, telugu_and_hindi, youtube (plays videos without sound in its own
 Chrome), vscode (opens VS Code and runs a small project).
-These use a scripted model, never the cloud.
+None of them uses the cloud.
 
-These use the real local AI: `local_ai` and `context` (take over the screen), `requests`
+These use the real local AI: `local_ai`, `context`, `drawn_buttons` and
+`telugu_and_hindi` (take over the screen), `requests`
 (sorts 156 requests, runs none), `engine_life` (start, crash, restart) and
 `engine_rests_on_battery`.
 
