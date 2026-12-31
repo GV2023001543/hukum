@@ -66,6 +66,11 @@ pub fn action(risk: Risk) {
     tracing::info!(target: TARGET, ?risk, "action allowed");
 }
 
+/// What a service answered: the number, and its word for a problem.
+pub fn status(number: u16, reason: &str) {
+    tracing::info!(target: TARGET, number, reason, "service answered");
+}
+
 pub fn network(what: &'static str) {
     tracing::info!(target: TARGET, what, "AI service");
 }

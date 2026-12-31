@@ -58,7 +58,7 @@ pub static ALL: [About; 8] = [
         name: "Google Gemini",
         company: "Google",
         base: "https://generativelanguage.googleapis.com/v1beta/openai/",
-        model: "gemini-3.8-flash",
+        model: "gemini-3.5-flash-lite",
         key_page: "aistudio.google.com/apikey",
         key_name: "Google Gemini API key",
         data: "With a free key, Google may use it to improve its products, and people may read \

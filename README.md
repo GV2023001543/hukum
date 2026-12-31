@@ -106,7 +106,7 @@ Settings under "AI services", or none at all.
 | Service | Usual model | Needs |
 |---|---|---|
 | H Company Holo | holo3-1-35b-a3b | a key |
-| Google Gemini | gemini-3.8-flash | a key |
+| Google Gemini | gemini-3.5-flash-lite | a key |
 | Groq | qwen/qwen3.8-27b | a key |
 | OpenAI | gpt-6.2-sol | a key |
 | Anthropic Claude | claude-opus-5-6 | a key |

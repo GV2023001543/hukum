@@ -156,6 +156,7 @@ impl Remote {
         for tries in 0..=retries {
             let mut asking = || tell(Status::Asking(self.who()));
             let answer = self.net.send(&address, body, &headers, &mut asking)?;
+            log::status(answer.status, &reason(&answer.body));
             let says = |words: &[&str]| words.iter().any(|word| answer.body.contains(word));
             let fail = |text: String| Err(Bad::from(Error::failed(text)));
             let error = match answer.status {
@@ -181,7 +182,10 @@ impl Remote {
                     });
                 }
                 408 | 500..=599 => {
-                    format!("{name} has a problem right now. Try again later.")
+                    format!(
+                        "{name} has a problem right now (error {}). Try again later.",
+                        answer.status
+                    )
                 }
                 400 if says(&["API_KEY_INVALID", "API key not valid"]) => {
                     return fail(wrong_key(name));
@@ -439,6 +443,19 @@ fn service_name(id: Id) -> &'static str {
 
 fn wrong_key(name: &str) -> String {
     format!("{name} did not accept the API key. Save it again in Settings.")
+}
+
+/// The service's own word for the problem, such as UNAVAILABLE. Only a word
+/// like that: the text next to it could repeat what was sent.
+fn reason(body: &str) -> String {
+    let value: Value = serde_json::from_str(body).unwrap_or_default();
+    let error = value.get(0).unwrap_or(&value).get("error");
+    ["status", "code", "type"]
+        .iter()
+        .filter_map(|name| error?.get(name)?.as_str())
+        .find(|word| word.len() <= 40 && word.chars().all(|c| c.is_ascii_alphabetic() || c == '_'))
+        .unwrap_or_default()
+        .into()
 }
 
 /// Google says in the text how long to wait: `"retryDelay": "34s"`.

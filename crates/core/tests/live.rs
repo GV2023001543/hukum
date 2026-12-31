@@ -2053,8 +2053,23 @@ fn one_service() {
     println!("{} {} cloud: {}", who.name, who.model, who.cloud);
     let names = service.models(&mut |_| {}).unwrap();
     println!("{} models", names.len());
+    let alike = who.model.split(['-', '/']).next().unwrap_or_default();
+    println!(
+        "{}",
+        names
+            .iter()
+            .filter(|n| n.contains(alike))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    hukum_core::log::start();
     let start = Instant::now();
-    let able = service.check(&mut |_| {}).unwrap();
+    let mut tell = |status: Status| match status {
+        Status::Waiting(pause) => println!("{:?} waiting {pause:?}", start.elapsed()),
+        _ => println!("{:?} asking", start.elapsed()),
+    };
+    let able = service.check(&mut tell).unwrap();
     println!("{able:?} after {:?}", start.elapsed());
 
     choices.services.setups.entry(id).or_default().checked = Some(able);
