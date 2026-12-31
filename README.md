@@ -11,7 +11,8 @@ installs for your user only and needs no administrator. It is not signed yet,
 so Windows may warn you.
 
 At the end of the installation Hukum opens and gets its local AI by itself:
-1.3 GB, or a smaller one on a PC with less than 11 GB of memory. It checks the
+1.3 GB, or a smaller one on a PC with less than 11 GB of memory. The window
+shows how much space it needs and how much is free. Hukum checks the
 file and starts it, and from then on it starts together with Hukum. A lost
 connection or a restart does not matter, the download goes on. You can cancel
 it, and repair or delete the file in Settings. Voice and simple commands work
@@ -33,6 +34,10 @@ Remove and Delete buttons in Settings.
 | "Hukum, open Notepad and type hello" | Rust, without any AI |
 | "Hukum, open VS Code and run my project" | Rust. It presses Ctrl+F5 in VS Code |
 | "Hukum, silence the PC", "which planet is the biggest" | The local AI |
+| "Hukum, open YouTube", then "play any Telugu comedy movie" | Rust. It searches in the open YouTube page, picks a whole movie and checks that it plays |
+| Then "pause", "play another one", "play the second one" | Rust, in the same page |
+| "Hukum, search for running shoes" | Rust. In the open website if it has a search (YouTube, Amazon, Wikipedia ...), or in the app that Hukum just opened. Otherwise on Google |
+| "Hukum, search the web for running shoes" | Always Google |
 | Long questions, tasks with several steps | The local AI. If it cannot do it, the service you chose goes on |
 | "Hukum, ask the cloud AI why the sky is blue" | The service you chose |
 | "Hukum, ask Gemini why the sky is blue" | Google Gemini, if you set it up. Never another one instead |
@@ -91,7 +96,7 @@ If you click or type in another window while Hukum works, it pauses and asks.
 Everything here runs on this computer, also in Private Mode. Hukum starts the
 local AI in the background, on the graphics card if there is one, and starts it
 again if it crashes. It uses about 1.7 GB of memory. On battery it leaves the
-graphics card after three minutes without work, and comes back as soon as you
+graphics card after twenty minutes without work, and comes back as soon as you
 say "Hukum". With the battery saver on, it uses the processor.
 
 Listening costs about 2 % of one processor core. Sound is never saved. Voice
@@ -173,10 +178,11 @@ cargo test --workspace
 The live tests take over the screen for a few seconds each, so do not touch
 the mouse or keyboard. Names: calculator, settings, explorer, notepad, chrome,
 esc, frozen, opening, approval, takeover, goal_calculator, goal_notepad,
-goal_safety, goal_picture, vscode (opens VS Code and runs a small project).
+goal_safety, goal_picture, youtube (plays videos without sound in its own
+Chrome), vscode (opens VS Code and runs a small project).
 These use a scripted model, never the cloud.
 
-These use the real local AI: `local_ai` (takes over the screen), `requests`
+These use the real local AI: `local_ai` and `context` (take over the screen), `requests`
 (sorts 156 requests, runs none), `engine_life` (start, crash, restart) and
 `engine_rests_on_battery`.
 

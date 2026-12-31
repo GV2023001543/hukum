@@ -42,7 +42,7 @@ const LOAD_LIMIT: Duration = Duration::from_secs(90);
 const LOOK: Duration = Duration::from_millis(500);
 /// A graphics card with a model in it never sleeps, and that empties the
 /// battery. So after this time without work the model leaves it.
-const IDLE: Duration = Duration::from_secs(180);
+const IDLE: Duration = Duration::from_secs(20 * 60);
 /// Crashes in this time before giving up.
 const CRASH_TIME: Duration = Duration::from_secs(600);
 const MAX_CRASHES: usize = 5;
@@ -313,7 +313,11 @@ pub fn explain(state: &State) -> String {
         }
         State::Starting => "the local AI is still starting. Try again in a moment.".into(),
         State::Off => "the local AI is off.".into(),
-        State::Missing => "the local AI is not downloaded yet. Get it in Settings.".into(),
+        State::Missing => {
+            "the AI on this PC is not here yet. Hukum downloads it by itself. Settings shows how \
+             far it is, and what is wrong if it stopped."
+                .into()
+        }
         State::LowMemory => {
             "there is too little free memory for the local AI. Close some apps. It starts by \
              itself."

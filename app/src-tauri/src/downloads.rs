@@ -47,6 +47,13 @@ impl Default for Downloads {
 #[derive(Clone, Serialize)]
 pub struct Shown {
     id: usize,
+    /// Which model fits this computer.
+    title: &'static str,
+    /// Where it goes, and the free space there.
+    drive: String,
+    free: u64,
+    /// Free space that is needed now.
+    needs: u64,
     size: u64,
     received: u64,
     ready: bool,
@@ -61,6 +68,7 @@ impl Downloads {
     }
 
     fn shown(&self) -> Vec<Shown> {
+        let (drive, free) = models::drive().unwrap_or_default();
         self.0
             .iter()
             .enumerate()
@@ -73,6 +81,10 @@ impl Downloads {
                 let problem = lock(&item.problem).clone();
                 Shown {
                     id,
+                    title: item.model.title,
+                    drive: drive.clone(),
+                    free,
+                    needs: item.model.needs(),
                     size: item.model.size,
                     received: item.received.load(SeqCst),
                     ready,

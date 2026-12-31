@@ -505,6 +505,36 @@ the service that the user chose.
 - If a model declines a request, Hukum says so. It does not try another one.
 - A service named in the request ("ask Gemini ...") gets it, or nobody.
 
+### The open app comes first
+Asked for by the user on 31 December 2026. Code: `context.rs` (rules),
+`agent/here.rs` (actions), `media.rs` (what Windows says is playing).
+- Only fixed rules read these requests. What a page says never decides what is
+  done. The address of the page counts, never its title.
+- "Play ..." is for the YouTube page that is open, in the same tab. Without one,
+  YouTube is opened. In another player, such as Netflix or Spotify, a model looks
+  at that window instead.
+- "Search for ..." stays in the open website if it has its own search, or in the
+  app that Hukum opened in the last 10 minutes. "Search the web for ..." always
+  uses the web.
+- A video is chosen by the order of the results, the words in its title and its
+  length. A movie has at least 60 minutes. If nothing fits, the user chooses
+  from a list. Films to buy or rent, advertisements and Shorts are never chosen.
+- "Playing" is said only if the clock of the player moves, or the player itself
+  or Windows says that this video plays.
+- A page that still loads can take the keyboard away while Hukum types. Then it
+  stops, looks again and tries once more.
+- "Open YouTube" shows the window that has it, not a second tab.
+- The last window, the last search for a video and the videos that were played
+  are kept in memory only. They are never saved, logged or sent.
+
+### Local AI, the parts the user sees
+- Before the download: the model that fits this PC, its size and the free space.
+  With too little space nothing is downloaded, and it goes on by itself later.
+- After it: whether the AI runs, on what, and how much memory it uses. If it
+  stopped for good, there is a button to start it again.
+- It stays loaded while Hukum runs. Only on battery it leaves the graphics card,
+  after 20 minutes without work.
+
 ### Parts
 | Part | Choice |
 |---|---|

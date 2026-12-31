@@ -176,6 +176,14 @@ pub struct LocalStatus {
     memory: u64,
     on_graphics_card: bool,
     restarts: u32,
+    /// It stopped, and does not go on without help.
+    problem: bool,
+}
+
+/// "Start it again" in Settings.
+#[tauri::command]
+pub fn local_retry(hukum: State<Hukum>) {
+    hukum.engine.try_again();
 }
 
 #[tauri::command]
@@ -187,6 +195,10 @@ pub fn local_status(hukum: State<Hukum>) -> LocalStatus {
         memory: status.memory,
         on_graphics_card: status.on_graphics_card,
         restarts: status.restarts,
+        problem: matches!(
+            status.state,
+            engine::State::Failed(_) | engine::State::LowMemory | engine::State::Damaged
+        ),
     }
 }
 

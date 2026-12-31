@@ -482,6 +482,7 @@ fn main() {
             pages::set_never_ask,
             pages::settings,
             pages::local_status,
+            pages::local_retry,
             pages::set_hotkey,
             services::services,
             services::set_service,

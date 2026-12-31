@@ -8,11 +8,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use uiautomation::patterns::{
-    UIExpandCollapsePattern, UIInvokePattern, UIScrollPattern, UISelectionItemPattern,
-    UISelectionPattern, UITextPattern, UITogglePattern, UIValuePattern,
+    UIExpandCollapsePattern, UIInvokePattern, UIScrollItemPattern, UIScrollPattern,
+    UISelectionItemPattern, UISelectionPattern, UITextPattern, UITogglePattern, UIValuePattern,
 };
 use uiautomation::types::{
-    ExpandCollapseState, ScrollAmount, TextPatternRangeEndpoint, TextUnit, TreeScope, UIProperty,
+    ExpandCollapseState, PropertyConditionFlags, ScrollAmount, TextPatternRangeEndpoint, TextUnit,
+    TreeScope, UIProperty,
 };
 use uiautomation::{UIAutomation, UIElement};
 use windows::Win32::Foundation::HWND;
@@ -39,6 +40,17 @@ const MAX_CONTROLS: usize = 5000;
 const MAX_TEXT: i32 = 200_000;
 /// How many characters `text_before_caret` looks at.
 pub const BEFORE_CARET: i32 = 64;
+
+/// What `Screen::find` looks for.
+#[derive(Debug, Clone, Copy)]
+pub enum Wanted {
+    /// The automation ID. In a web page this is the ID of the element.
+    Id(&'static str),
+    /// A part of the class name.
+    Class(&'static str),
+    /// The whole name.
+    Name(&'static str),
+}
 
 type UiaResult<T> = uiautomation::Result<T>;
 type Job = Box<dyn FnOnce(&mut Worker) + Send>;
@@ -123,6 +135,36 @@ impl Screen {
         })
     }
 
+    /// Only the controls that fit, without reading the whole window. A big web
+    /// page has thousands of controls, and this asks for a few.
+    pub fn find(&mut self, target: WindowId, what: Wanted) -> Result<Snapshot> {
+        let info = window::describe(target)?;
+        let id = self.next_id;
+        self.next_id += 1;
+        let start = Instant::now();
+        let found = self.run(READ_LIMIT + GRACE, move |worker| {
+            worker.find(id, target, what).ok()
+        })?;
+        Ok(Snapshot {
+            id,
+            window: info,
+            complete: matches!(found, Some(Some(_))),
+            controls: found.flatten().unwrap_or_default(),
+            took: start.elapsed(),
+        })
+    }
+
+    /// The address of the web page in this window, from the page itself. A
+    /// title can say anything.
+    pub fn page_url(&mut self, target: WindowId) -> Result<Option<url::Url>> {
+        let address = self
+            .run(READ_LIMIT, move |worker| {
+                worker.page_address(target).ok().flatten()
+            })?
+            .flatten();
+        Ok(address.and_then(|address| url::Url::parse(&address).ok()))
+    }
+
     pub fn click(&mut self, control: &Control, window: &WindowInfo) -> Result<Clicked> {
         let control = control.clone();
         // Invoking a file in File Explorer would open it, and that could run
@@ -132,6 +174,28 @@ impl Screen {
             // Some apps only answer once the dialog they opened is closed.
             // The later check decides whether it worked.
             .unwrap_or(Ok(Clicked::Sent(Ability::Invoke)))
+    }
+
+    /// Give a text box the keyboard and select what is in it, so that new
+    /// text takes its place.
+    pub fn enter_box(&mut self, control: &Control) -> Result<()> {
+        let control = control.clone();
+        self.run(ACT_LIMIT, move |worker| worker.enter_box(&control))?
+            .unwrap_or(Ok(()))
+    }
+
+    /// Scroll until this control can be seen. It has a new place then, so
+    /// read it again.
+    pub fn bring_into_view(&mut self, control: &Control) -> Result<()> {
+        let id = control.id;
+        self.run(ACT_LIMIT, move |worker| {
+            if let Some(element) = worker.live(id) {
+                let _ = element
+                    .get_pattern::<UIScrollItemPattern>()
+                    .and_then(|p| p.scroll_into_view());
+            }
+        })?;
+        Ok(())
     }
 
     /// The control with the keyboard, if it is inside the target window.
@@ -413,6 +477,55 @@ impl Worker {
         Ok(complete)
     }
 
+    fn find(&mut self, id: u64, target: WindowId, what: Wanted) -> UiaResult<Vec<Control>> {
+        self.snapshot = id;
+        self.elements.clear();
+        let (property, text, flags) = match what {
+            Wanted::Id(text) => (UIProperty::AutomationId, text, None),
+            Wanted::Name(text) => (UIProperty::Name, text, None),
+            Wanted::Class(text) => (
+                UIProperty::ClassName,
+                text,
+                Some(PropertyConditionFlags::MatchSubstring),
+            ),
+        };
+        let fits = self
+            .automation
+            .create_property_condition(property, text.into(), flags)?;
+        let root = self
+            .automation
+            .element_from_handle(HWND(target as *mut _).into())?;
+        self.elements = root.find_all_build_cache(TreeScope::Descendants, &fits, &self.cache()?)?;
+        self.elements.truncate(MAX_CONTROLS);
+        let seen = self.elements.iter().enumerate();
+        Ok(seen
+            .map(|(index, element)| {
+                let id = ControlId {
+                    snapshot: id,
+                    index,
+                };
+                to_control(element, id, None)
+            })
+            .collect())
+    }
+
+    fn page_address(&self, target: WindowId) -> UiaResult<Option<String>> {
+        let is_page = self.automation.create_property_condition(
+            UIProperty::ControlType,
+            (uiautomation::types::ControlType::Document as i32).into(),
+            None,
+        )?;
+        let root = self
+            .automation
+            .element_from_handle(HWND(target as *mut _).into())?;
+        let pages = root.find_all_build_cache(TreeScope::Descendants, &is_page, &self.cache()?)?;
+        // A page can contain others, such as advertisements. It comes first.
+        let front = pages
+            .iter()
+            .find(|page| !page.is_cached_offscreen().unwrap_or(true));
+        Ok(front.and_then(|page| page.get_pattern::<UIValuePattern>().ok()?.get_value().ok()))
+    }
+
     /// Get the live element, and confirm it is still what the user saw.
     fn confirm(&self, seen: &Control) -> Result<(UIElement, Control)> {
         let changed = || {
@@ -517,6 +630,24 @@ impl Worker {
         }
         .map_err(failed)?;
         Ok(Clicked::Sent(ability))
+    }
+
+    fn live(&self, id: ControlId) -> Option<&UIElement> {
+        self.elements
+            .get(id.index)
+            .filter(|_| id.snapshot == self.snapshot)
+    }
+
+    fn enter_box(&self, seen: &Control) -> Result<()> {
+        let (element, _) = self.confirm(seen)?;
+        element
+            .set_focus()
+            .map_err(|_| Error::failed("the search box did not take the keyboard."))?;
+        let _ = element
+            .get_pattern::<UITextPattern>()
+            .and_then(|p| p.get_document_range())
+            .and_then(|range| range.select());
+        Ok(())
     }
 
     /// True for the browser's own controls, such as the address bar.

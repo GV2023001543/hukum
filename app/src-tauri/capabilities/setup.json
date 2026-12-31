@@ -7,6 +7,8 @@
   "permissions": [
     "core:event:allow-listen",
     "allow-models-state",
+    "allow-local-status",
+    "allow-local-retry",
     "allow-model-get",
     "allow-model-cancel",
     "allow-setup-seen",

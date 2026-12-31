@@ -19,6 +19,8 @@ use crate::types::{Error, Result};
 pub struct Model {
     /// How the user knows it.
     pub name: &'static str,
+    /// The name that its maker gave it.
+    pub title: &'static str,
     file: &'static str,
     url: &'static str,
     pub size: u64,
@@ -29,6 +31,7 @@ pub struct Model {
 /// Measured: 42 of 45 easy facts were right. The small one had about 38.
 pub const LOCAL_AI: Model = Model {
     name: "local AI",
+    title: "Qwen3.5 2B",
     file: "Qwen3.5-2B-Q4_K_M.gguf",
     url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf",
     size: 1_280_835_840,
@@ -38,6 +41,7 @@ pub const LOCAL_AI: Model = Model {
 /// For computers with less memory. Apache License 2.0.
 pub const SMALL_LOCAL_AI: Model = Model {
     name: "local AI",
+    title: "Qwen3.5 0.8B",
     file: "Qwen3.5-0.8B-Q4_K_M.gguf",
     url: "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-Q4_K_M.gguf",
     size: 532_517_120,
@@ -80,7 +84,26 @@ fn folder() -> Result<PathBuf> {
         .ok_or_else(|| Error::failed("Windows did not say where to save files."))
 }
 
+/// The drive for the files, such as "C:", and its free space.
+pub fn drive() -> Option<(String, u64)> {
+    let mut folder = folder().ok()?;
+    let name = folder.to_string_lossy().chars().take(2).collect();
+    // The folder is made with the first download.
+    while !folder.is_dir() {
+        folder = folder.parent()?.to_path_buf();
+    }
+    Some((name, free_disk(&folder)?))
+}
+
 impl Model {
+    /// Space that has to be free for the rest of the file.
+    pub fn needs(&self) -> u64 {
+        match self.size.saturating_sub(self.received()) {
+            0 => 0,
+            rest => rest + SPARE_DISK,
+        }
+    }
+
     pub fn path(&self) -> Result<PathBuf> {
         Ok(folder()?.join(self.file))
     }
@@ -368,6 +391,7 @@ mod tests {
     fn model(sha256: &'static str) -> Model {
         Model {
             name: "test model",
+            title: "Test",
             file: "unused",
             url: "",
             size: TEXT.len() as u64,

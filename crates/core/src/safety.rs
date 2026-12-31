@@ -2,6 +2,7 @@
 //! question; it never decides what is safe.
 
 use crate::commands::{KeyCombo, KeyRule};
+use crate::context;
 use crate::types::{Ability, Control, Error, Focus, Result, WindowInfo};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -469,6 +470,16 @@ pub fn check_click(window: &WindowInfo, control: &Control) -> Result<Verdict> {
     Ok(verdict)
 }
 
+/// A link to a video on YouTube only opens that video, whatever its name is.
+/// Rust read both addresses, so a page cannot pretend.
+pub fn check_video(window: &WindowInfo, page: &url::Url, link: &url::Url) -> Result<Verdict> {
+    check_window(window)?;
+    if context::is_youtube(page) && context::video_id(link).is_some() {
+        return Ok(Verdict::LOW);
+    }
+    Err(Error::refused("this is not a video on YouTube."))
+}
+
 /// A click at a place in a picture. `under` is every control there. One bad
 /// control is enough: a harmless name on top may hide a "Pay" button.
 pub fn check_place(window: &WindowInfo, under: &[&Control]) -> Result<Verdict> {
@@ -522,7 +533,8 @@ fn is_search_box(focus: &Focus) -> bool {
     focus.is_text()
         && !focus.multiline
         && (has_any(&control.name, &["search", "find"])
-            || has_any(&control.automation_id, &["search"]))
+            || has_any(&control.automation_id, &["search"])
+            || control.class_name.to_lowercase().contains("searchbox"))
 }
 
 /// Places where neither text nor Enter may ever go, even with approval.

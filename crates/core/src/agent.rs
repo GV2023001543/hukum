@@ -4,6 +4,7 @@
 
 mod assist;
 mod goal;
+mod here;
 pub use goal::Brains;
 
 use std::sync::Arc;
@@ -95,6 +96,10 @@ pub struct Agent {
     apps: Option<(Instant, Arc<Vec<apps::App>>)>,
     /// The last questions with their answers. Only in memory.
     talk: Vec<assist::Turn>,
+    /// The window that Hukum opened last, and when.
+    recent: Option<(WindowId, Instant)>,
+    /// What the user watched last. Only in memory.
+    watched: here::Watched,
 }
 
 /// A resume question may stay open longer than an approval.
@@ -128,6 +133,8 @@ impl Agent {
             approval_limit: APPROVAL_LIMIT,
             apps: None,
             talk: Vec::new(),
+            recent: None,
+            watched: here::Watched::default(),
         })
     }
 
@@ -163,6 +170,9 @@ impl Agent {
             // The user was typing in Hukum's own window, so go back first.
             safety::check_click(&snapshot.window, control)?;
             window::activate(snapshot.window.id)?;
+            if let Some(outcome) = agent.picked_video(snapshot, control)? {
+                return Ok(outcome);
+            }
             agent.click_control(snapshot.clone(), control.clone())
         })
     }
@@ -414,6 +424,21 @@ impl Agent {
     }
 
     fn dispatch(&mut self, command: &Command, target: Option<WindowId>) -> Result<Outcome> {
+        let outcome = self.carry(command, target)?;
+        if matches!(
+            command,
+            Command::OpenApp(_)
+                | Command::OpenFolder(_)
+                | Command::OpenSettings(_)
+                | Command::OpenUrl(_)
+        ) && matches!(outcome, Outcome::Done(_))
+        {
+            self.remember(window::foreground());
+        }
+        Ok(outcome)
+    }
+
+    fn carry(&mut self, command: &Command, target: Option<WindowId>) -> Result<Outcome> {
         match command {
             Command::OpenApp(name) => self.open_app(name),
             Command::OpenFolder(folder) => {
@@ -426,6 +451,9 @@ impl Agent {
             }
             Command::OpenSettings(page) => self.open_settings(*page),
             Command::OpenUrl(url) => {
+                if let Some(outcome) = self.show_open_site(url)? {
+                    return Ok(outcome);
+                }
                 self.begin_low_risk()?;
                 apps::launch_url(url)?;
                 self.mark_sent()?;
@@ -789,10 +817,7 @@ impl Agent {
                 }
                 // A click elsewhere is reported by the hook a moment later.
                 stop::sleep(Duration::from_millis(50))?;
-                Err(Error::paused(
-                    "another window or text box was selected while typing, so I stopped. \
-                     Part of the text may be there.",
-                ))
+                Err(Error::paused(FOCUS_LEFT))
             });
             match result {
                 Err(Error::TakenOver) => {
@@ -978,7 +1003,7 @@ impl Agent {
 
     fn open_app(&mut self, name: &str) -> Result<Outcome> {
         let app = self.find_app(name)?;
-        if let Some(open) = window::list().into_iter().find(|&id| app.owns(id)) {
+        if let Some(open) = window::main_window(|id| app.owns(id)) {
             self.begin_low_risk()?;
             window::activate(open)?;
             self.mark_sent()?;
@@ -990,9 +1015,7 @@ impl Agent {
         self.begin_low_risk()?;
         apps::launch_app(&app)?;
         self.mark_sent()?;
-        let found = stop::wait_for(OPEN_LIMIT, || {
-            Ok(window::list().into_iter().find(|&id| app.owns(id)))
-        })?;
+        let found = stop::wait_for(OPEN_LIMIT, || Ok(window::main_window(|id| app.owns(id))))?;
         let Some(id) = found else {
             return Ok(Outcome::Unconfirmed(format!(
                 "I asked Windows to open {}, but I cannot see its window yet.",
@@ -1170,6 +1193,10 @@ impl Echo {
 }
 
 /// Is the keyboard still in the same control?
+/// The keyboard went elsewhere, and it was not the user.
+const FOCUS_LEFT: &str = "another window or text box was selected while typing, so I stopped. \
+                          Part of the text may be there.";
+
 fn same_place(a: &Focus, b: &Focus) -> bool {
     // File Explorer's rename box and Chrome's address bar change their size
     // while text goes in. That is fine if it is certainly the same control.

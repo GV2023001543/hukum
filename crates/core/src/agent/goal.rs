@@ -250,12 +250,22 @@ impl Agent {
     /// The model plans everything at once, and Rust does it. `None`: it did
     /// not go as planned. The goal remembers what was done.
     fn by_plan(&mut self, goal: &mut Goal, brain: &mut dyn Brain) -> Result<Option<Outcome>> {
-        let planned = match brain.plan(&goal.text) {
+        let list = apps::list()?;
+        // "Open Notepad", then "write a poem": the poem belongs there.
+        let front = goal.home.as_ref().map(|home| home.info.id);
+        let place = self
+            .just_opened(front)
+            .map(|id| plain(window::app_name(&window::title(id))))
+            .filter(|_| !list.iter().any(|a| router::mentions(&goal.text, &a.name)));
+        let request = match place {
+            Some(app) => format!("{app}: {}", goal.text),
+            None => goal.text.clone(),
+        };
+        let planned = match brain.plan(&request) {
             Ok(planned) => planned,
             Err(Error::Failed(_)) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let list = apps::list()?;
         let mut steps = plan::tidy(&goal.text, planned, &|name| {
             apps::choose(name, &list).is_ok()
         });

@@ -1,18 +1,32 @@
 import { find, invoke, listen, make } from "./common.js";
 
-export interface Model { id: number; size: number; received: number; ready: boolean; busy: boolean; checking: boolean; problem: string }
+export interface Model {
+  id: number; title: string; drive: string; free: number; needs: number; size: number; received: number; ready: boolean; busy: boolean; checking: boolean; problem: string;
+}
+/** The program that runs the file. */
+export interface Local { text: string; ready: boolean; memory: number; on_graphics_card: boolean; restarts: number; problem: boolean }
 
 const ABOUT: [name: string, text: string][] = [
   ["AI on this PC", "Understands what you want and answers simple questions. It works without internet."],
 ];
 const mb = (bytes: number): string =>
-  bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${Math.round(bytes / 1e6)} MB`;
+  bytes >= 1e10 ? `${Math.round(bytes / 1e9)} GB` : bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${Math.round(bytes / 1e6)} MB`;
 
 function state(model: Model): string {
   if (model.checking) return "Checking the file";
   if (model.busy) return `${mb(model.received)} of ${mb(model.size)}`;
   if (model.ready) return "Ready";
   return model.received > 0 ? `${mb(model.received)} of ${mb(model.size)} is here` : mb(model.size);
+}
+
+/** How much room it takes, before and after. */
+function space(model: Model): string {
+  const drive = model.drive.replace(":", "");
+  if (model.ready) return `Uses ${mb(model.size)} on drive ${drive}. ${mb(model.free)} is free.`;
+  if (model.needs > model.free) {
+    return `Needs ${mb(model.needs)} of free space on drive ${drive}, but only ${mb(model.free)} is free. Make room, then the download goes on by itself.`;
+  }
+  return `Needs ${mb(model.size)} on drive ${drive}. ${mb(model.free)} is free.`;
 }
 
 /** The file with its progress, and with buttons if `full`. */
@@ -29,8 +43,8 @@ function one(model: Model, full: boolean): HTMLElement {
   const [name, about] = ABOUT[model.id] ?? ["", ""];
   const box = make("div", "", model.ready ? "model ready" : "model");
   const line = make("div", "", "line");
-  line.append(make("b", name), make("span", state(model), "soft state"));
-  box.append(line, make("p", about, "soft"));
+  line.append(make("b", `${name} (${model.title})`), make("span", state(model), "soft state"));
+  box.append(line, make("p", about, "soft"), make("p", space(model), model.needs > model.free ? "bad" : "soft"));
   if (!model.ready || model.busy) {
     const progress = make("progress") as HTMLProgressElement;
     progress.max = model.size;
@@ -38,7 +52,7 @@ function one(model: Model, full: boolean): HTMLElement {
     progress.setAttribute("aria-label", name);
     box.append(progress);
   }
-  if (model.problem) box.append(make("p", model.problem, "bad"));
+  if (model.problem && model.needs <= model.free) box.append(make("p", model.problem, "bad"));
   if (full) box.append(buttons(model));
   return box;
 }

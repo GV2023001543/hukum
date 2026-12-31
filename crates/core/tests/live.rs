@@ -153,6 +153,8 @@ struct Live {
     script: Scripted,
     agent: Agent,
     id: WindowId,
+    /// The user had it open already. It stays open.
+    borrowed: bool,
     task: Option<stop::Task>,
     passed: usize,
     failed: Vec<String>,
@@ -174,7 +176,10 @@ impl Live {
         open();
         let id = stop::wait_for(Duration::from_secs(20), || {
             Ok(window::list().into_iter().find(|id| {
-                let mine = |w: &WindowInfo| w.title.starts_with("hukum-live") || !old.contains(id);
+                let mine = |w: &WindowInfo| {
+                    // Windows has only one Settings window.
+                    w.title.starts_with("hukum-live") || w.title == "Settings" || !old.contains(id)
+                };
                 window::describe(*id).is_ok_and(|w| mine(&w) && is_mine(&w))
             }))
         })
@@ -186,6 +191,7 @@ impl Live {
             script,
             agent,
             id,
+            borrowed: window::title(id) == "Settings" && old.contains(&id),
             task: Some(task),
             passed: 0,
             failed: Vec::new(),
@@ -308,7 +314,7 @@ impl Live {
             if title.trim_start_matches('*').starts_with("hukum-") && window::in_front(self.id) {
                 tap_ctrl_w();
             }
-        } else {
+        } else if !self.borrowed {
             let _ = window::request(self.id, WindowChange::Close);
         }
         println!(
@@ -376,13 +382,18 @@ fn chrome_page(page: &str) -> Live {
         .join("../../tests/pages")
         .join(page);
     let page = std::fs::canonicalize(page).unwrap();
-    let url = format!(
+    chrome_at(&format!(
         "file:///{}",
         page.to_str()
             .unwrap()
             .trim_start_matches(r"\\?\")
             .replace('\\', "/")
-    );
+    ))
+}
+
+/// Chrome with an empty profile of its own. Nothing gets into the history or
+/// the account of the user.
+fn chrome_at(url: &str) -> Live {
     let chrome = std::env::var("ProgramFiles").unwrap() + r"\Google\Chrome\Application\chrome.exe";
     Live::open(
         || {
@@ -394,9 +405,10 @@ fn chrome_page(page: &str) -> Live {
                 .args([
                     "--disable-extensions",
                     "--no-first-run",
+                    "--mute-audio",
                     "--no-default-browser-check",
                     "--new-window",
-                    &url,
+                    url,
                 ])
                 .spawn()
                 .unwrap();
@@ -2081,4 +2093,181 @@ fn one_service() {
     let answer = service.answer(&talk, &mut |_| {}).unwrap();
     println!("{answer}");
     assert!(answer.contains("Tokyo"));
+}
+
+/// What the user sees in the browser, read without the code under test.
+struct Page {
+    url: String,
+    tabs: usize,
+    title: String,
+}
+
+fn page_of(t: &Live) -> Page {
+    let mut screen = hukum_core::screen::Screen::new().unwrap();
+    let all = screen.read(t.id).unwrap();
+    let tabs = all
+        .controls
+        .iter()
+        .filter(|c| c.kind == "TabItem" && c.class_name.contains("Tab"));
+    Page {
+        tabs: tabs.count(),
+        url: screen
+            .page_url(t.id)
+            .unwrap()
+            .map(String::from)
+            .unwrap_or_default(),
+        title: window::title(t.id),
+    }
+}
+
+/// The user's own example: YouTube is open, "play any Telugu comedy movie".
+#[test]
+#[ignore = "plays videos in its own Chrome, needs the internet"]
+fn youtube() {
+    use hukum_core::agent::Brains;
+    let mut t = chrome_at("https://www.youtube.com/");
+    std::thread::sleep(Duration::from_secs(3));
+    let windows = window::list().len();
+    let say = |t: &mut Live, text: &str| {
+        let start = Instant::now();
+        let result = t.agent.handle(text, Some(t.id), Brains::default());
+        let shown = match &result {
+            Ok(Outcome::Choices {
+                message, controls, ..
+            }) => format!("CHOICES x{} {message}", controls.len()),
+            other => format!("{other:?}"),
+        };
+        println!(
+            "  {text}  ({:.1} s)\n    => {shown}",
+            start.elapsed().as_secs_f32()
+        );
+        t.rearm();
+        result
+    };
+    let done = |r: &Result<Outcome>| matches!(r, Ok(Outcome::Done(_)));
+
+    let r = say(&mut t, "play any Telugu comedy movie");
+    let first = page_of(&t);
+    println!("    {} | {} | tabs {}", first.url, first.title, first.tabs);
+    t.check(
+        "a video is open",
+        done(&r) && first.url.contains("/watch?v="),
+    );
+    t.check(
+        "in the same tab",
+        first.tabs == 1 && window::list().len() == windows,
+    );
+
+    let r = say(&mut t, "pause the video");
+    t.check("paused", done(&r));
+    let r = say(&mut t, "pause");
+    t.check(
+        "already paused",
+        matches!(&r, Ok(Outcome::Done(text)) if text.contains("already")),
+    );
+    let r = say(&mut t, "resume the video");
+    t.check("playing again", done(&r));
+
+    let r = say(&mut t, "play another one");
+    let second = page_of(&t);
+    println!("    {} | {}", second.url, second.title);
+    t.check(
+        "another video",
+        done(&r) && second.url.contains("/watch?v=") && second.url != first.url,
+    );
+
+    let r = say(&mut t, "search for lofi music");
+    let list = page_of(&t);
+    println!("    {}", list.url);
+    t.check(
+        "searched in YouTube",
+        done(&r) && list.url.contains("youtube.com/results?search_query=lofi"),
+    );
+    let r = say(&mut t, "play the second one");
+    let third = page_of(&t);
+    println!("    {} | {}", third.url, third.title);
+    t.check(
+        "the second one plays",
+        done(&r) && third.url.contains("/watch?v="),
+    );
+
+    let r = say(&mut t, "open YouTube");
+    t.check(
+        "no second YouTube",
+        done(&r) && page_of(&t).url == third.url,
+    );
+    let r = say(&mut t, "play the movie Qzxwv Blorptag Nonexistent");
+    t.check(
+        "plays nothing else if nothing fits",
+        match &r {
+            // YouTube shows other videos at times, and at times none.
+            Ok(Outcome::Choices { .. }) => true,
+            Err(Error::Failed(why)) => why.contains("no videos"),
+            _ => false,
+        },
+    );
+    t.check(
+        "still one tab",
+        page_of(&t).tabs == 1 && window::list().len() == windows,
+    );
+    t.finish();
+}
+
+/// Commands that belong together: the second one is for the app that the first
+/// one opened.
+#[test]
+#[ignore = "opens Settings and Notepad, needs the downloaded local AI"]
+fn context() {
+    use hukum_core::agent::Brains;
+    let (_engine, mut local) = local_model();
+    let mut t = settings_window();
+    let mut say = |t: &mut Live, text: &str| {
+        let start = Instant::now();
+        let brains = Brains {
+            local: Some(&mut local),
+            cloud: None,
+        };
+        let result = t.agent.handle(text, window::foreground(), brains);
+        println!(
+            "  {text}  ({:.1} s)\n    => {result:?}",
+            start.elapsed().as_secs_f32()
+        );
+        t.rearm();
+        result
+    };
+    let done = |r: &Result<Outcome>| matches!(r, Ok(Outcome::Done(_)));
+
+    let r = say(&mut t, "open settings");
+    t.check("settings", done(&r));
+    let r = say(&mut t, "search for bluetooth");
+    let front = window::foreground().unwrap();
+    println!("    in front: {}", window::title(front));
+    t.check(
+        "searched in Settings",
+        done(&r) && window::title(front) == "Settings",
+    );
+    t.sees("Bluetooth");
+
+    let r = say(&mut t, "open notepad");
+    t.check("notepad", done(&r));
+    let pad = window::foreground().unwrap();
+    let mut screen = hukum_core::screen::Screen::new().unwrap();
+    let before = screen.focused_text(pad).unwrap().unwrap_or_default();
+    let r = say(&mut t, "write a short poem about rain");
+    let text = screen.focused_text(pad).unwrap().unwrap_or_default();
+    println!("    {} letters in {}", text.len(), window::title(pad));
+    t.check(
+        "the poem is in that Notepad",
+        done(&r) && window::foreground() == Some(pad) && text.to_lowercase().contains("rain"),
+    );
+    // Only what this test wrote goes away.
+    if before.is_empty() && window::foreground() == Some(pad) {
+        for keys in ["ctrl+a", "delete"] {
+            let keys = hukum_core::commands::parse_keys(keys).unwrap();
+            hukum_core::input::press(&keys.keys).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        tap_ctrl_w();
+    }
+    t.finish();
 }

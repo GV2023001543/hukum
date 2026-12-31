@@ -1,11 +1,10 @@
 import { find, invoke, listen, make, words } from "./common.js";
-import { showModels } from "./models.js";
+import { showModels, type Local } from "./models.js";
 import { showServices } from "./services.js";
 
 interface Settings {
   hotkey: string; private: boolean; never_ask: boolean; wake: boolean; speak: boolean; mic_problem: string; note: string;
 }
-interface Local { text: string; ready: boolean; memory: number; on_graphics_card: boolean; restarts: number }
 interface Row { id: number; time: number; level: string; actions: string; count: number; result: string }
 
 const privateBox = find<HTMLInputElement>("private");
@@ -126,7 +125,9 @@ async function showLocal(): Promise<void> {
   find("local-result").textContent = local.ready
     ? `${local.text} It runs on ${place} and uses ${local.memory} MB of memory.${crashes}`
     : local.text;
+  find("local-again").hidden = !local.problem;
 }
+find("local-again").addEventListener("click", () => void invoke("local_retry").then(showLocal));
 setInterval(() => void showLocal(), 2000);
 
 // ----- History -----

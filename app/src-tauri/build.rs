@@ -14,6 +14,7 @@ fn main() {
         "set_never_ask",
         "settings",
         "local_status",
+        "local_retry",
         "set_hotkey",
         "services",
         "set_service",

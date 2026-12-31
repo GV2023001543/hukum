@@ -251,12 +251,12 @@ pub enum Sounded {
     Surely,
 }
 
-fn is_edge(c: char) -> bool {
+pub(crate) fn is_edge(c: char) -> bool {
     c.is_whitespace() || ",.!?;:\u{2026}-\u{2013}\u{2014}\"".contains(c)
 }
 
 /// The rest after `start`, if the text begins with these whole words.
-fn after<'a>(text: &'a str, start: &str) -> Option<&'a str> {
+pub(crate) fn after<'a>(text: &'a str, start: &str) -> Option<&'a str> {
     let text = text.trim_start_matches(is_edge);
     let head = text.get(..start.len())?;
     let rest = &text[start.len()..];
@@ -267,7 +267,7 @@ fn after<'a>(text: &'a str, start: &str) -> Option<&'a str> {
     (head.eq_ignore_ascii_case(start) && whole).then_some(rest)
 }
 
-fn before<'a>(text: &'a str, end: &str) -> Option<&'a str> {
+pub(crate) fn before<'a>(text: &'a str, end: &str) -> Option<&'a str> {
     let text = text.trim_end_matches(is_edge);
     let at = text.len().checked_sub(end.len())?;
     let tail = text.get(at..)?;
@@ -279,7 +279,7 @@ fn before<'a>(text: &'a str, end: &str) -> Option<&'a str> {
     (tail.eq_ignore_ascii_case(end) && whole).then_some(rest)
 }
 
-fn after_any<'a>(text: &'a str, starts: &[&str]) -> Option<&'a str> {
+pub(crate) fn after_any<'a>(text: &'a str, starts: &[&str]) -> Option<&'a str> {
     starts
         .iter()
         .filter_map(|s| after(text, s))
@@ -510,7 +510,7 @@ pub fn for_cloud(text: &str) -> Option<(Option<Id>, &str)> {
 }
 
 /// Lower case, single spaces, no marks at the edges of words.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     text.to_lowercase()
         .replace('\u{2019}', "'")
         .split_whitespace()
@@ -522,7 +522,7 @@ fn plain(text: &str) -> String {
 
 const ARTICLES: &[&str] = &["the", "my", "a", "an", "your", "this", "that"];
 
-fn no_article(text: &str) -> &str {
+pub(crate) fn no_article(text: &str) -> &str {
     let mut text = text.trim_matches(is_edge);
     while let Some(rest) = after_any(text, ARTICLES) {
         let rest = rest.trim_matches(is_edge);
@@ -627,6 +627,15 @@ const SITES: &[(&str, &str, &str)] = &[
     ("wikipedia", "Wikipedia", "https://www.wikipedia.org/"),
     ("amazon", "Amazon", "https://www.amazon.com/"),
 ];
+
+/// The name of the website, if this is exactly its start page. A Google page
+/// can be any search, so it does not count.
+pub fn site_of_home(url: &str) -> Option<&'static str> {
+    SITES
+        .iter()
+        .find(|(_, name, home)| *home == url && !name.starts_with("Google"))
+        .map(|(_, name, _)| *name)
+}
 
 /// The name and address of a website, for an app that is not installed.
 pub fn site(name: &str) -> Option<(&'static str, &'static str)> {
@@ -1316,7 +1325,7 @@ const VERBS: &[&str] = &[
 ];
 
 /// Is there more than one thing to do? "terms and conditions" is one.
-fn has_second_verb(text: &str) -> bool {
+pub(crate) fn has_second_verb(text: &str) -> bool {
     split(text).iter().skip(1).any(|(_, part)| {
         let part = plain(clean(part));
         VERBS.contains(&part.split(' ').next().unwrap_or_default())

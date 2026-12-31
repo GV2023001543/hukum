@@ -9,10 +9,12 @@ use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 use super::goal::{Brains, NO_CLOUD};
+use super::here::Here;
 use super::{Agent, OPEN_LIMIT, SETTLE_LIMIT};
 use crate::apps::{self, App};
 use crate::brain::{Brain, Talk};
 use crate::commands::{Command, Folder, KeyCombo, KeyRule, parse_keys};
+use crate::context::{self, Wish};
 use crate::files;
 use crate::history::{Level, Summary};
 use crate::input;
@@ -84,6 +86,22 @@ impl Agent {
         {
             return Err(Error::Refused(why.clone()));
         }
+        // Something for the page or the app that is open now?
+        if let Some(wish) = context::wish(text, &exists) {
+            match self.do_wish(&wish, text, target)? {
+                Here::Finished(outcome) => return Ok(outcome),
+                Here::Look(id) if brains.any_ready() => {
+                    return self.with_brains(text, Some(id), brains, false);
+                }
+                // Without a model that can look, say what is missing here.
+                Here::Look(_) if matches!(wish, Wish::Play(_) | Wish::Another | Wish::Pick(_)) => {
+                    return Err(Error::failed(
+                        "I see no videos for that here. Please try other words.",
+                    ));
+                }
+                Here::Look(_) | Here::Usual => {}
+            }
+        }
         let mut helped = false;
         let plan = intent::plan(text, &exists, &mut |part| {
             let sorted = brains.local.as_deref_mut()?.sort(part).ok();
@@ -91,6 +109,15 @@ impl Agent {
             sorted
         });
         stop::check_esc()?;
+        let plan = match plan {
+            // Not an answer in the bar: the user opened an app for writing.
+            Plan::Explain | Plan::Chat
+                if router::asks_to_write(text) && self.can_write_in(target) =>
+            {
+                Plan::Task
+            }
+            plan => plan,
+        };
         match plan {
             Plan::Commands { list, sure: true } if list.len() == 1 => {
                 self.name_unknown = false;
@@ -102,6 +129,7 @@ impl Agent {
                 {
                     let done = self.run(&Command::OpenUrl(url.into()), target)?;
                     return Ok(match done {
+                        Outcome::Done(text) if text.contains("already open") => Outcome::Done(text),
                         Outcome::Done(_) => Outcome::Done(format!(
                             "{site} is not in the Start menu, so I opened its website."
                         )),
@@ -355,6 +383,8 @@ impl Agent {
     /// Forget earlier questions, for example when Private Mode changes.
     pub fn forget_talk(&mut self) {
         self.talk.clear();
+        self.watched = Default::default();
+        self.recent = None;
     }
 
     // ----- Apps and windows -----
@@ -380,9 +410,7 @@ impl Agent {
 
     pub(super) fn close_app(&mut self, name: &str) -> Result<Outcome> {
         let app = self.find_app(name)?;
-        let open = window::list()
-            .into_iter()
-            .find(|&id| app.owns(id) && !window::is_ours(id));
+        let open = window::main_window(|id| app.owns(id) && !window::is_ours(id));
         let Some(id) = open else {
             return Ok(Outcome::Done(format!("{} is not open.", app.name)));
         };

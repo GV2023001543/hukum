@@ -29,6 +29,7 @@ button.main, button.main:hover:not(:disabled) { background: #fff; color: #242528
 .model .line b { flex: 1; font-weight: 600; }
 .model p { margin: 6px 0 0; }
 .model .row { margin-top: 10px; }
+#local-again { margin-top: 10px; }
 progress { display: block; appearance: none; width: 100%; height: 6px; margin-top: 10px; border: 0; }
 progress::-webkit-progress-bar { background: var(--raised); border-radius: 3px; }
 progress::-webkit-progress-value { background: linear-gradient(90deg, var(--deep), var(--blue)); border-radius: 3px; transition: width 0.2s linear; }

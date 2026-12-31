@@ -237,6 +237,17 @@ pub fn list() -> Vec<WindowId> {
     all
 }
 
+/// The first window that fits. Apps also have small windows for a moment, such
+/// as the hint over a tab in Chrome. They have no title or belong to another
+/// window, so they only count if there is nothing else.
+pub fn main_window(fits: impl Fn(WindowId) -> bool) -> Option<WindowId> {
+    let minor = |&id: &WindowId| {
+        let owned = unsafe { GetWindow(hwnd(id), GW_OWNER) }.is_ok_and(|w| !w.is_invalid());
+        (title(id).trim().is_empty(), owned)
+    };
+    list().into_iter().filter(|&id| fits(id)).min_by_key(minor)
+}
+
 /// True if `id` is `target`, sits inside it, or is a dialog or menu it owns.
 pub fn belongs_to(id: WindowId, target: WindowId) -> bool {
     let mut current = unsafe { GetAncestor(hwnd(id), GA_ROOT) };

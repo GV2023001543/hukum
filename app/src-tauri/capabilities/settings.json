@@ -16,6 +16,7 @@
     "allow-list-models",
     "allow-choose-services",
     "allow-local-status",
+    "allow-local-retry",
     "allow-set-private",
     "allow-give-consent",
     "allow-set-never-ask",
