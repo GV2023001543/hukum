@@ -23,8 +23,8 @@ type, and right-click it for the menu. There is also an icon next to the clock.
 It answers in writing. If you want it to speak too, turn that on in Settings.
 
 Uninstalling keeps your settings, history and models in
-`%LOCALAPPDATA%\Hukum`, and your cloud key. To remove them too, first use the
-delete buttons in Settings.
+`%LOCALAPPDATA%\Hukum`, and your keys. To remove them too, first use the
+Remove and Delete buttons in Settings.
 
 ## Use it
 
@@ -33,8 +33,9 @@ delete buttons in Settings.
 | "Hukum, open Notepad and type hello" | Rust, without any AI |
 | "Hukum, open VS Code and run my project" | Rust. It presses Ctrl+F5 in VS Code |
 | "Hukum, silence the PC", "which planet is the biggest" | The local AI |
-| Long questions, tasks with several steps | The local AI. If it cannot do it, the cloud AI goes on, if you allowed it |
-| "Hukum, ask the cloud AI why the sky is blue" | The cloud AI, if you allowed it |
+| Long questions, tasks with several steps | The local AI. If it cannot do it, the service you chose goes on |
+| "Hukum, ask the cloud AI why the sky is blue" | The service you chose |
+| "Hukum, ask Gemini why the sky is blue" | Google Gemini, if you set it up. Never another one instead |
 | "Hukum, stop" | Stops the task. Esc does too |
 
 - Typing works too. "Hukum" is not needed there.
@@ -96,29 +97,59 @@ say "Hukum". With the battery saver on, it uses the processor.
 Listening costs about 2 % of one processor core. Sound is never saved. Voice
 understands English.
 
-## Cloud AI
+## AI services
 
-Off by default. The local AI always comes first. The cloud AI only helps when
-the local one could not do something, or when you ask for it. To allow that,
-get a key at https://platform.hcompany.ai. Save it in Settings
-and turn off Private Mode there, or run:
+The local AI always comes first. Another service only helps when the local one
+could not do something, or when you ask for it. You choose which one in
+Settings under "AI services", or none at all.
+
+| Service | Usual model | Needs |
+|---|---|---|
+| H Company Holo | holo3-1-35b-a3b | a key |
+| Google Gemini | gemini-3.8-flash | a key |
+| Groq | qwen/qwen3.8-27b | a key |
+| OpenAI | gpt-6.2-sol | a key |
+| Anthropic Claude | claude-opus-5-6 | a key |
+| OpenRouter | you choose | a key |
+| Ollama | you choose | Ollama on this PC |
+| Other service | you choose | an address that works like OpenAI's |
+
+1. Open the service in Settings. Read what is sent to that company and agree.
+   The consent is for this company only.
+2. Save your key. Windows Credential Manager keeps it. Hukum never shows it
+   again and never writes it anywhere else.
+3. Change the model if you want, and press Test. The test sends a made-up
+   window and a made-up picture. It finds out whether the model answers in the
+   right form, calls functions and finds things in a picture.
+4. Choose the service under "Ask first". Under "If that one does not answer"
+   you can allow a second one. Without it, Hukum asks you before another
+   service gets your request.
+
+Hukum shows whom it asks while it waits, with a cloud if data leaves the PC,
+and names the service and the model under the answer. In Private Mode nothing
+goes to a cloud service. One on this PC still works. Models that Ollama runs in
+its own cloud are refused. "Remove" deletes the key and takes the consent back.
+
+The same without the app:
 
 ```powershell
-hukum-cli key set        # the key stays hidden, kept in Windows Credential Manager
-hukum-cli private off    # shows what may be sent, and asks first
-hukum-cli key test
-hukum-cli run "Calculator: work out 25 x 4 and check that it shows 100"
+hukum-cli services                      # what is set up, and what is chosen
+hukum-cli key set --service gemini      # the key stays hidden
+hukum-cli key test --service gemini
+hukum-cli key delete --service gemini
+hukum-cli private on                    # stops all cloud requests
 ```
 
-`hukum-cli private on` stops all cloud requests again, and
-`hukum-cli key delete` removes the key.
+Without `--service`, the key is the one of H Company. Consent, models and the
+choice are in Settings.
 
 The AI only suggests one action at a time. Hukum checks each one. It asks you
 before text, buttons or web pages that you did not name in your command.
 
 ## What uses the internet
 
-- The cloud AI, only with your consent and never in Private Mode.
+- The AI services in the cloud, each only with your consent and never in
+  Private Mode.
 - The download of the local AI, once, after the installation. It comes from
   huggingface.co and sends nothing about you.
 - Websites and apps that you ask Hukum to open.
@@ -156,7 +187,7 @@ cargo test --release -p hukum-core --features voice --test voice -- --ignored --
 ```
 
 [tests/tasks.md](tests/tasks.md) lists the test tasks. `holo_tasks` runs the
-10 tasks of the PRD with the real cloud AI. It needs a
+10 tasks of the PRD with the service you chose. It needs its
 key and Private Mode off. `$env:HUKUM_BRAIN = "local"` uses the local AI
 instead. `$env:HUKUM_TASKS = "1,5"` picks some of them.
 On 30 December 2026 each of the 10 tasks passed, but not all in one run: 1, 4

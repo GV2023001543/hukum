@@ -3,11 +3,9 @@
 
 use std::str::FromStr;
 use std::sync::atomic::Ordering::SeqCst;
-use std::sync::mpsc;
 
+use hukum_core::brain::services::{Id, consent};
 use hukum_core::history::{History, Row};
-use hukum_core::keys::{self, Key};
-use hukum_core::privacy::CONSENT;
 use hukum_core::types::{Error, Result};
 use hukum_core::{engine, stop};
 use serde::Serialize;
@@ -83,27 +81,27 @@ pub fn quit(app: AppHandle) {
     app.exit(0);
 }
 
-/// Returns the consent text if the user has to read it first.
+/// What the user has to read and agree to first.
+#[derive(Serialize)]
+pub struct Consent {
+    id: Id,
+    text: String,
+}
+
+/// Turning it off needs consent for the service that the user chose.
 #[tauri::command]
-pub fn set_private(app: AppHandle, hukum: State<Hukum>, on: bool) -> Reply<Option<&'static str>> {
-    if !on && !lock(&hukum.choices).cloud_consent {
-        return Ok(Some(CONSENT));
+pub fn set_private(app: AppHandle, hukum: State<Hukum>, on: bool) -> Reply<Option<Consent>> {
+    let all = lock(&hukum.choices).services.clone();
+    let missing = all
+        .first
+        .filter(|&id| !on && !all.is_local(id) && !all.agreed(id));
+    if let Some(id) = missing {
+        let text = consent(id, all.base(id));
+        return Ok(Some(Consent { id, text }));
     }
     hukum.change(|c| c.private_mode = on).map_err(said)?;
     private_changed(&app, &hukum);
     Ok(None)
-}
-
-#[tauri::command]
-pub fn give_consent(app: AppHandle, hukum: State<Hukum>) -> Reply<()> {
-    hukum
-        .change(|c| {
-            c.cloud_consent = true;
-            c.private_mode = false;
-        })
-        .map_err(said)?;
-    private_changed(&app, &hukum);
-    Ok(())
 }
 
 pub fn private_changed(app: &AppHandle, hukum: &Hukum) {
@@ -153,7 +151,6 @@ pub struct Settings {
     never_ask: bool,
     wake: bool,
     speak: bool,
-    has_key: bool,
     mic_problem: String,
     note: String,
 }
@@ -167,7 +164,6 @@ pub fn settings(hukum: State<Hukum>) -> Settings {
         never_ask: choices.never_ask,
         wake: choices.wake,
         speak: choices.speak,
-        has_key: matches!(keys::load(), Ok(Some(_))),
         mic_problem: lock(&hukum.mic_problem).clone(),
         note: std::mem::take(&mut *lock(&hukum.note)),
     }
@@ -225,27 +221,6 @@ pub fn set_hotkey(app: AppHandle, hukum: State<Hukum>, hotkey: String) -> Reply<
         let _ = app.global_shortcut().unregister(old);
     }
     Ok(())
-}
-
-#[tauri::command]
-pub fn save_key(key: String) -> Reply<()> {
-    Key::new(&key)
-        .and_then(|key| keys::save(&key))
-        .map_err(said)
-}
-
-#[tauri::command(async)]
-pub fn test_key(hukum: State<Hukum>) -> Reply<()> {
-    let (tx, rx) = mpsc::channel();
-    hukum.start(Job::TestKey(tx))?;
-    rx.recv()
-        .unwrap_or_else(|_| Err(Error::failed("the test did not finish. Try again.")))
-        .map_err(said)
-}
-
-#[tauri::command]
-pub fn delete_key() -> Reply<()> {
-    keys::delete().map(drop).map_err(said)
 }
 
 fn open_history() -> Result<History> {

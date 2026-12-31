@@ -4,7 +4,7 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
 
-use hukum_core::prompt::{Prompt, Question, Status};
+use hukum_core::prompt::{Prompt, Question, Status, Who};
 use hukum_core::types::{WindowId, plain};
 use hukum_core::window;
 use windows::Win32::System::Console::{FlushConsoleInputBuffer, GetStdHandle, STD_INPUT_HANDLE};
@@ -64,6 +64,11 @@ pub fn confirm(question: &str) -> bool {
     can_answer() && ask_line(question).recv().is_ok_and(|line| is_yes(&line))
 }
 
+pub fn describe(who: &Who) -> String {
+    let place = if who.cloud { "cloud" } else { "this PC" };
+    format!("{}, {} ({place})", who.name, who.model)
+}
+
 pub struct TerminalPrompt;
 
 impl Prompt for TerminalPrompt {
@@ -78,6 +83,10 @@ impl Prompt for TerminalPrompt {
                 println!("  Why:    {}", request.reason);
             }
             Question::Resume(why) => println!("Paused: {}", plain(why)),
+            Question::Switch { why, next } => {
+                println!("{}", plain(why));
+                println!("  Another one: {}", describe(next));
+            }
         }
         if !can_answer() {
             return rx;
@@ -85,6 +94,9 @@ impl Prompt for TerminalPrompt {
         let line = ask_line(match question {
             Question::Approve(_) => "Allow once? Type yes and press Enter. Just Enter means No: ",
             Question::Resume(_) => "Go on? Type yes and press Enter. Just Enter means No: ",
+            Question::Switch { .. } => {
+                "Send this to it instead? Type yes and press Enter. Just Enter means No: "
+            }
         });
         std::thread::spawn(move || {
             if let Ok(line) = line.recv() {
@@ -106,10 +118,10 @@ impl Prompt for TerminalPrompt {
 
     fn tell(&mut self, status: &Status) {
         match status {
-            Status::Sending => println!("[cloud] Sending to H Company..."),
+            Status::Asking(who) => println!("[AI] Asking {}...", describe(who)),
             Status::Waiting(time) => {
                 println!(
-                    "[cloud] Waiting {} s, the service is busy.",
+                    "[AI] Waiting {} s, the service is busy.",
                     time.as_secs().max(1)
                 );
             }

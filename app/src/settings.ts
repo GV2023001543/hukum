@@ -1,8 +1,9 @@
 import { find, invoke, listen, make, words } from "./common.js";
 import { showModels } from "./models.js";
+import { showServices } from "./services.js";
 
 interface Settings {
-  hotkey: string; private: boolean; never_ask: boolean; wake: boolean; speak: boolean; has_key: boolean; mic_problem: string; note: string;
+  hotkey: string; private: boolean; never_ask: boolean; wake: boolean; speak: boolean; mic_problem: string; note: string;
 }
 interface Local { text: string; ready: boolean; memory: number; on_graphics_card: boolean; restarts: number }
 interface Row { id: number; time: number; level: string; actions: string; count: number; result: string }
@@ -10,7 +11,6 @@ interface Row { id: number; time: number; level: string; actions: string; count:
 const privateBox = find<HTMLInputElement>("private");
 const neverAsk = find<HTMLInputElement>("never-ask");
 const hotkey = find<HTMLInputElement>("hotkey");
-const key = find<HTMLInputElement>("key");
 
 /** Run a command and say how it went, next to its button. */
 async function attempt(place: string, waiting: string, done: string, job: () => Promise<unknown>): Promise<boolean> {
@@ -32,8 +32,7 @@ async function refresh(): Promise<void> {
   const now = await invoke<Settings>("settings");
   hotkey.value = now.hotkey;
   showNow(now);
-  showKey(now.has_key);
-  await showHistory();
+  await Promise.all([showServices(), showHistory()]);
 }
 
 /** Reading the settings also takes the note, so it must be shown each time. */
@@ -49,12 +48,6 @@ function showNow(now: Settings): void {
     find("notice").textContent = now.note;
     find("notice").hidden = false;
   }
-}
-
-function showKey(saved: boolean): void {
-  key.placeholder = saved ? "A key is saved" : "Paste your key";
-  find<HTMLButtonElement>("key-test").disabled = !saved;
-  find<HTMLButtonElement>("key-delete").disabled = !saved;
 }
 
 // ----- Hotkey -----
@@ -73,11 +66,13 @@ find("hotkey-save").addEventListener("click", () =>
 );
 
 // ----- Private Mode -----
+let consentFor = "";
 async function askConsent(): Promise<void> {
-  const text = await invoke<string | null>("set_private", { on: false });
-  if (!text) return;
+  const ask = await invoke<{ id: string; text: string } | null>("set_private", { on: false });
+  if (!ask) return;
+  consentFor = ask.id;
   privateBox.checked = true;
-  find("consent-text").textContent = text;
+  find("consent-text").textContent = ask.text;
   find("consent").hidden = false;
   find("private-section").scrollIntoView();
   find("consent-no").focus();
@@ -91,13 +86,16 @@ privateBox.addEventListener("change", () => {
 });
 find("consent-yes").addEventListener("click", () => {
   find("consent").hidden = true;
-  void attempt("private-result", "", "Private Mode is off. Turn it on again at any time.", () => invoke("give_consent"));
+  void attempt("private-result", "", "Private Mode is off. Turn it on again at any time.", () => invoke("give_consent", { id: consentFor }));
 });
 find("consent-no").addEventListener("click", () => {
   find("consent").hidden = true;
   privateBox.focus();
 });
-listen("changed", () => void invoke<Settings>("settings").then(showNow));
+listen("changed", () => {
+  void invoke<Settings>("settings").then(showNow);
+  void showServices();
+});
 
 // ----- Permissions -----
 neverAsk.addEventListener("change", () => {
@@ -107,22 +105,6 @@ neverAsk.addEventListener("change", () => {
     if (!ok) neverAsk.checked = !on;
   });
 });
-
-// ----- Key -----
-find("key-form").addEventListener("submit", (e) => {
-  e.preventDefault();
-  const value = key.value;
-  key.value = "";
-  void attempt("key-result", "", "Saved in Windows Credential Manager.", () => invoke("save_key", { key: value })).then(
-    (ok) => { if (ok) showKey(true); },
-  );
-});
-find("key-test").addEventListener("click", () =>
-  void attempt("key-result", "Testing", "The key works.", () => invoke("test_key")),
-);
-find("key-delete").addEventListener("click", () =>
-  void attempt("key-result", "", "Deleted.", () => invoke("delete_key")).then((ok) => { if (ok) showKey(false); }),
-);
 
 // ----- Voice and the local AI -----
 for (const name of ["wake", "speak"] as const) {

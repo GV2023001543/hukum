@@ -4,17 +4,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, RETRY_AFTER};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue, RETRY_AFTER};
 use serde_json::Value;
 
 use crate::keys::Key;
 use crate::log;
 use crate::privacy::Gate;
-use crate::prompt::Status;
 use crate::stop;
 use crate::types::{Error, Result};
 
-const MAX_REPLY_BYTES: usize = 1_000_000;
+/// OpenRouter's list of models has almost a million.
+const MAX_REPLY_BYTES: usize = 8_000_000;
 
 pub struct Net {
     gate: Arc<Gate>,
@@ -22,9 +22,21 @@ pub struct Net {
     runtime: tokio::runtime::Runtime,
     /// How the user knows this service, for error messages.
     service: &'static str,
-    unreachable: &'static str,
+    unreachable: String,
     /// Esc ends a request of the task, but not the work behind it.
     background: bool,
+}
+
+/// The key as a header that never shows up in logs.
+pub fn secret(key: &Key, before: &str) -> Result<HeaderValue> {
+    let mut value = HeaderValue::from_str(&format!("{before}{}", key.expose()))
+        .map_err(|_| Error::failed("the saved API key is damaged. Save it again."))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+pub fn bearer(key: &Key) -> Result<(HeaderName, HeaderValue)> {
+    Ok((AUTHORIZATION, secret(key, "Bearer ")?))
 }
 
 pub struct Answer {
@@ -38,7 +50,7 @@ impl Net {
         gate: Arc<Gate>,
         timeout: Duration,
         service: &'static str,
-        unreachable: &'static str,
+        unreachable: String,
     ) -> Result<Self> {
         let failed = || Error::failed("the network part of Hukum did not start. Restart Hukum.");
         let client = reqwest::Client::builder()
@@ -71,7 +83,7 @@ impl Net {
             gate,
             timeout,
             "the local AI",
-            "the local AI is not running.",
+            "the local AI is not running.".into(),
         )?;
         Ok(Self {
             background: true,
@@ -88,17 +100,15 @@ impl Net {
         &self,
         address: &str,
         body: Option<&Value>,
-        key: Option<&Key>,
-        tell: &mut dyn FnMut(Status),
+        headers: &[(HeaderName, HeaderValue)],
+        starts: &mut dyn FnMut(),
     ) -> Result<Answer> {
         if !self.background {
             stop::check()?;
         }
         let permit = self.gate.permit(address)?;
         let cloud = permit.is_cloud();
-        if cloud {
-            tell(Status::Sending);
-        }
+        starts();
         if !self.background {
             log::network(if cloud {
                 "cloud request"
@@ -115,11 +125,8 @@ impl Net {
                 .body(body.to_string()),
             None => self.client.get(url),
         };
-        if let Some(key) = key {
-            let mut value = HeaderValue::from_str(&format!("Bearer {}", key.expose()))
-                .map_err(|_| Error::failed("the saved API key is damaged. Save it again."))?;
-            value.set_sensitive(true);
-            request = request.header(AUTHORIZATION, value);
+        for (name, value) in headers {
+            request = request.header(name, value);
         }
 
         // Never pass on the library's text: it can contain addresses.
@@ -127,7 +134,7 @@ impl Net {
             Error::failed(if error.is_timeout() {
                 format!("{} did not answer in time. Try again.", self.service)
             } else {
-                self.unreachable.to_string()
+                self.unreachable.clone()
             })
         };
         let work = async {
@@ -278,7 +285,7 @@ mod tests {
         let net = Net::in_background(gate, Duration::from_secs(2)).unwrap();
         for pause in [0, 100, 5500] {
             std::thread::sleep(Duration::from_millis(pause));
-            let answer = net.send(&address, None, None, &mut |_| {});
+            let answer = net.send(&address, None, &[], &mut || {});
             assert_eq!(answer.unwrap().body, "ok", "after {pause} ms");
         }
     }

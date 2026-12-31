@@ -68,6 +68,10 @@ impl Prompt for Scripted {
                 script.asked.push("resume".into());
                 script.resume
             }
+            Question::Switch { next, .. } => {
+                script.asked.push(next.name.clone());
+                false
+            }
         };
         if script.silent {
             std::mem::forget(tx); // Never answers.
@@ -80,7 +84,7 @@ impl Prompt for Scripted {
 
 type Say = Box<dyn FnMut(&View) -> String + Send>;
 
-/// Stands in for Holo. Gives fixed replies, so nothing goes to the cloud.
+/// Stands in for a service. Gives fixed replies, so nothing goes to the cloud.
 struct Fake {
     replies: std::collections::VecDeque<Say>,
     views: Vec<View>,
@@ -1382,6 +1386,15 @@ impl hukum_core::brain::Brain for Shown {
         println!("    model: {}", reply.replace('\n', " "));
         Ok(reply)
     }
+    fn who(&self) -> hukum_core::prompt::Who {
+        self.0.who()
+    }
+    fn other(&self) -> Option<(hukum_core::prompt::Who, bool)> {
+        self.0.other()
+    }
+    fn switch(&mut self) {
+        self.0.switch();
+    }
     fn plan(&mut self, goal: &str) -> hukum_core::Result<Vec<hukum_core::brain::plan::Planned>> {
         let plan = self.0.plan(goal);
         println!("    plan: {plan:?}");
@@ -1401,14 +1414,15 @@ impl hukum_core::brain::Brain for Shown {
     }
 }
 
-/// The 10 tasks from the PRD, with the real Holo, or with the local AI if
-/// HUKUM_BRAIN=local. Holo needs a saved key and Private Mode off.
+/// The 10 tasks from the PRD, with the service chosen in Settings, or with
+/// the local AI if HUKUM_BRAIN=local. A service needs a saved key and Private
+/// Mode off.
 /// HUKUM_TASKS=1,5 runs only some of them.
 #[test]
 #[ignore = "takes over the screen and uses the cloud"]
 fn holo_tasks() {
-    use hukum_core::brain::{Brain, holo::Holo};
-    use hukum_core::{keys, privacy::Choices};
+    use hukum_core::brain::{Brain, remote::Chain};
+    use hukum_core::privacy::Choices;
 
     const GOALS: [&str; 10] = [
         "Chrome: open a new tab and search for \"weather\".",
@@ -1450,16 +1464,8 @@ fn holo_tasks() {
         Box::new(local)
     } else {
         let choices = Choices::load(&Choices::default_path().unwrap());
-        let key = keys::load().unwrap().expect("no key is saved");
-        let mut holo = Holo::new(Arc::new(choices.gate()), key).unwrap();
-        if let Ok(thinking) = std::env::var("HUKUM_THINKING") {
-            holo.tuning.thinking = thinking == "1";
-        }
-        if let Ok(temperature) = std::env::var("HUKUM_TEMPERATURE") {
-            holo.tuning.temperature = temperature.parse().unwrap();
-        }
-        println!("{:?}", holo.tuning);
-        Box::new(holo)
+        let chain = Chain::new(&choices, &Arc::new(choices.gate())).unwrap();
+        Box::new(chain.expect("no key is saved"))
     };
     brain.ready().expect("Private Mode is on");
     let mut holo = Shown(brain);
@@ -2017,4 +2023,47 @@ fn vscode() {
         let _ = program.kill();
     }
     live.finish();
+}
+
+/// One service with real requests, but no window of yours. By default the one
+/// chosen in Settings. HUKUM_SERVICE, HUKUM_MODEL and HUKUM_BASE take another
+/// one, which needs its consent and key in Settings if it is in the cloud.
+#[test]
+#[ignore = "asks a real AI service"]
+fn one_service() {
+    use hukum_core::brain::remote::Remote;
+    use hukum_core::brain::{Brain, Talk};
+    use hukum_core::privacy::Choices;
+
+    let set = |name: &str| std::env::var(name).unwrap_or_default();
+    let mut choices = Choices::load(&Choices::default_path().unwrap());
+    let all = &mut choices.services;
+    let id = match set("HUKUM_SERVICE").as_str() {
+        "" => all.first.expect("a service is chosen in Settings"),
+        name => name.parse().expect("a known service"),
+    };
+    if !set("HUKUM_MODEL").is_empty() {
+        all.set(id, &set("HUKUM_MODEL"), &set("HUKUM_BASE"))
+            .unwrap();
+    }
+    let gate = Arc::new(choices.gate());
+    let open = |all: &_| Remote::new(id, all, Arc::clone(&gate)).unwrap().unwrap();
+    let mut service = open(&choices.services);
+    let who = service.who();
+    println!("{} {} cloud: {}", who.name, who.model, who.cloud);
+    let names = service.models(&mut |_| {}).unwrap();
+    println!("{} models", names.len());
+    let start = Instant::now();
+    let able = service.check(&mut |_| {}).unwrap();
+    println!("{able:?} after {:?}", start.elapsed());
+
+    choices.services.setups.entry(id).or_default().checked = Some(able);
+    let mut service = open(&choices.services);
+    let talk = Talk {
+        question: "What is the capital of Japan?".into(),
+        ..Talk::default()
+    };
+    let answer = service.answer(&talk, &mut |_| {}).unwrap();
+    println!("{answer}");
+    assert!(answer.contains("Tokyo"));
 }

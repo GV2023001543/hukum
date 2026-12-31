@@ -34,11 +34,13 @@ const FEW_CONTROLS: usize = 5;
 const MAX_KEYBOARD_TEXT: usize = 500;
 
 const TAKEN_OVER: &str = "you used the mouse or keyboard. The last action may already be done.";
-pub(super) const NO_CLOUD: &str = "This needs the cloud AI, which is not set up. Save a key and turn \
-    off Private Mode in Settings, or use one simple command, such as: open notepad.";
+pub(super) const NO_CLOUD: &str = "This needs another AI service, and none is ready. Choose one in \
+    Settings and turn off Private Mode, or use one simple command, such as: open notepad.";
 
 /// The models Hukum may ask, if they are set up. The local one always comes
-/// first. The cloud helps if that did not work, or if the user asks for it.
+/// first. The service that the user chose helps if that did not work, or if
+/// the user asks for it. It is called `cloud`, but it can also be a program on
+/// this PC.
 #[derive(Default)]
 pub struct Brains<'a> {
     pub local: Option<&'a mut dyn Brain>,
@@ -420,8 +422,11 @@ impl Agent {
         self.budget.check_time(Instant::now())?;
         self.plan_again()?;
         let look = self.look(goal)?;
-        let prompt = &mut self.prompt;
-        let reply = brain.next(&look.view, &mut |status| prompt.tell(&status))?;
+        let reply = self.consult(brain, &mut |brain, tell| brain.next(&look.view, tell))?;
+        if std::mem::take(&mut self.switched) {
+            // A question to the user may have been in front.
+            self.go_home(goal);
+        }
         stop::check()?;
         let checked = brain::check_reply(&reply, &look.view, &look.offered)
             .and_then(|step| check_place(step, look.snapshot.as_ref()));

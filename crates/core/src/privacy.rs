@@ -4,6 +4,8 @@
 //! for every try, including model checks and retries. They must also turn
 //! off redirects, because a redirect would skip this gate.
 
+use std::collections::BTreeSet;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 use std::path::{Path, PathBuf};
@@ -11,27 +13,14 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
+use crate::brain::services::{Id, Services, origin};
 use crate::types::{Error, Result};
-
-/// Shown before cloud AI is turned on for the first time.
-pub const CONSENT: &str = "\
-To do tasks with several steps, Hukum sends this to H Company's cloud AI:
-  - your command and your answers to its questions
-  - the name and title of the window it works in
-  - up to 50 names from that window, and the text in its text boxes
-  - the last 5 actions and their results
-  - sometimes a picture of that window
-This can include private text that is visible in the window.
-Password fields are never read or sent. Other windows are never sent.
-Hukum does not save any of this. H Company says it does not store it either.
-Websites and apps that you open yourself still use the internet.";
-
-/// The only cloud address Hukum may ever contact.
-const CLOUD_HOST: &str = "api.hcompany.ai";
 
 pub struct Gate {
     private_mode: AtomicBool,
-    cloud_consent: AtomicBool,
+    /// The user agreed to send data to exactly these, such as
+    /// `https://api.hcompany.ai`. Nothing else may ever be contacted.
+    agreed: Mutex<BTreeSet<String>>,
 }
 
 /// Permission for ONE request to ONE address. It cannot be copied.
@@ -58,7 +47,11 @@ impl Permit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choices {
     pub private_mode: bool,
-    pub cloud_consent: bool,
+    /// From versions with only one service. Now it is part of `services`.
+    #[serde(default, rename = "cloud_consent", skip_serializing)]
+    pub(crate) old_consent: bool,
+    #[serde(default)]
+    pub services: Services,
     #[serde(default = "default_hotkey")]
     pub hotkey: String,
     /// Listen for "Hukum" all the time.
@@ -91,7 +84,8 @@ impl Default for Choices {
     fn default() -> Self {
         Self {
             private_mode: true,
-            cloud_consent: false,
+            old_consent: false,
+            services: Services::default(),
             hotkey: default_hotkey(),
             wake: true,
             speak: false,
@@ -110,10 +104,14 @@ impl Choices {
     }
 
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
+        let read = std::fs::read_to_string(path).ok();
+        let mut choices: Self = read
             .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if std::mem::take(&mut choices.old_consent) {
+            choices.services.agree(Id::Holo);
+        }
+        choices
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -129,7 +127,7 @@ impl Choices {
     pub fn gate(&self) -> Gate {
         let gate = Gate::default();
         gate.set_private_mode(self.private_mode);
-        gate.set_cloud_consent(self.cloud_consent);
+        gate.set_agreed(self.services.agreed_origins());
         gate
     }
 }
@@ -139,7 +137,7 @@ impl Default for Gate {
     fn default() -> Self {
         Self {
             private_mode: AtomicBool::new(true),
-            cloud_consent: AtomicBool::new(false),
+            agreed: Mutex::default(),
         }
     }
 }
@@ -152,8 +150,8 @@ impl Gate {
         self.private_mode.load(SeqCst)
     }
     /// Only after the user saw the list of what may be sent.
-    pub fn set_cloud_consent(&self, given: bool) {
-        self.cloud_consent.store(given, SeqCst);
+    pub fn set_agreed(&self, origins: BTreeSet<String>) {
+        *self.agreed.lock().unwrap_or_else(|p| p.into_inner()) = origins;
     }
 
     pub fn permit(&self, address: &str) -> Result<Permit> {
@@ -176,14 +174,12 @@ impl Gate {
                 "this needs the cloud AI, but Private Mode is on. You can turn it off in Settings or with: hukum-cli private off.",
             );
         }
-        if !self.cloud_consent.load(SeqCst) {
-            return blocked("you have not agreed to use cloud AI yet.");
+        if url.scheme() != "https" {
+            return blocked("the AI provider address is not a secure one.");
         }
-        let known = url.scheme() == "https"
-            && url.host_str() == Some(CLOUD_HOST)
-            && url.port_or_known_default() == Some(443);
-        if !known {
-            return blocked("this is not the known cloud AI address.");
+        let agreed = self.agreed.lock().unwrap_or_else(|p| p.into_inner());
+        if !origin(url.as_str()).is_some_and(|origin| agreed.contains(&origin)) {
+            return blocked("you have not agreed to send data to this AI service yet.");
         }
         Ok(Permit { url, cloud: true })
     }
@@ -209,7 +205,7 @@ mod tests {
     fn open_gate() -> Gate {
         let gate = Gate::default();
         gate.set_private_mode(false);
-        gate.set_cloud_consent(true);
+        gate.set_agreed(["https://api.hcompany.ai".to_string()].into());
         gate
     }
 
@@ -252,16 +248,22 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("hukum-choices-{}", std::process::id()));
         let path = folder.join("settings.json");
         assert_eq!(Choices::load(&path), Choices::default());
-        let open = Choices {
+        let mut open = Choices {
             private_mode: false,
-            cloud_consent: true,
             hotkey: "F9".into(),
             ..Choices::default()
         };
+        open.services.agree(Id::Holo);
         open.save(&path).unwrap();
         assert_eq!(Choices::load(&path), open);
         assert!(Choices::load(&path).gate().permit(CLOUD).is_ok());
-        for damaged in ["", "{", "{\"private_mode\":false}", "{\"private_mode\":0}"] {
+        for damaged in [
+            "",
+            "{",
+            r#"{"private_mode":false}"#,
+            r#"{"private_mode":0}"#,
+            r#"{"private_mode":false,"cloud_consent":true,"services":{"first":"unknown"}}"#,
+        ] {
             std::fs::write(&path, damaged).unwrap();
             assert!(Choices::load(&path).gate().permit(CLOUD).is_err());
         }
@@ -273,18 +275,40 @@ mod tests {
         // A file from the version that answered with a voice.
         let old = r#"{"private_mode":false,"cloud_consent":true,"speak":true,"wake":true}"#;
         let old: Choices = serde_json::from_str(old).unwrap();
-        assert!(!old.speak && old.wake && old.cloud_consent);
+        assert!(!old.speak && old.wake && old.old_consent);
         let new = Choices { speak: true, ..old };
         let kept = serde_json::to_string(&new).unwrap();
         assert!(serde_json::from_str::<Choices>(&kept).unwrap().speak);
     }
 
     #[test]
-    fn cloud_needs_consent() {
+    fn each_service_needs_its_own_consent() {
         let gate = open_gate();
         assert!(gate.permit(CLOUD).unwrap().is_cloud());
-        gate.set_cloud_consent(false);
+        for about in crate::brain::services::ALL.iter() {
+            let agreed = matches!(about.id, Id::Holo | Id::Ollama);
+            assert_eq!(gate.permit(about.base).is_ok(), agreed, "{}", about.name);
+        }
+        gate.set_agreed(BTreeSet::new());
         assert!(gate.permit(CLOUD).is_err());
+    }
+
+    #[test]
+    fn the_consent_of_an_older_version_counts_for_its_service_only() {
+        let folder = std::env::temp_dir().join(format!("hukum-old-{}", std::process::id()));
+        let path = folder.join("settings.json");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&path, r#"{"private_mode":false,"cloud_consent":true}"#).unwrap();
+        let choices = Choices::load(&path);
+        assert_eq!(choices.services.first, Some(Id::Holo));
+        assert!(choices.gate().permit(CLOUD).is_ok());
+        assert!(choices.gate().permit("https://api.groq.com/").is_err());
+        // Once taken back, it does not return.
+        let mut choices = choices;
+        choices.services.setups.clear();
+        choices.save(&path).unwrap();
+        assert!(Choices::load(&path).gate().permit(CLOUD).is_err());
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

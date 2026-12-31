@@ -46,15 +46,15 @@
         <p class="result" id="private-result" role="status"></p>
       </section>
       <section>
-        <h2>Cloud AI key</h2>
-        <p class="soft">Hard questions and tasks with several steps use H Company's Holo. Get a key at platform.hcompany.ai. Windows Credential Manager keeps it, and Hukum never shows it again.</p>
-        <form class="row" id="key-form">
-          <input id="key" type="password" autocomplete="off" aria-label="H Company API key" />
-          <button>Save key</button>
-          <button type="button" id="key-test">Test key</button>
-          <button type="button" id="key-delete">Delete key</button>
-        </form>
-        <p class="result" id="key-result" role="status"></p>
+        <h2>AI services</h2>
+        <p class="soft">If the AI on this PC cannot do something, Hukum asks the service you choose here. Each one needs your consent, a key and a test first.</p>
+        <p id="active" role="status"></p>
+        <div class="choose">
+          <label for="first">Ask first</label><select id="first"></select>
+          <label for="then">If that one does not answer</label><select id="then"></select>
+        </div>
+        <p class="result" id="choose-result" role="status"></p>
+        <div id="services"></div>
       </section>
       <section>
         <h2>Hotkey</h2>

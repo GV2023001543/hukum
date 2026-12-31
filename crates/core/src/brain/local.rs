@@ -7,13 +7,13 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::net::Net;
+use super::net::{self, Net};
 use super::plan::{self, Planned};
 use super::{Brain, Talk, View};
 use crate::engine::{Connection, Engine};
 use crate::intent::{LABELS, Sorted};
 use crate::privacy::Gate;
-use crate::prompt::Status;
+use crate::prompt::{Status, Who};
 use crate::types::{Error, Result};
 
 /// A longer answer than this means something is wrong with it.
@@ -278,7 +278,10 @@ pub fn warm_up(connection: &Connection) -> bool {
         let limit = Duration::from_secs(90);
         let address = format!("{}v1/chat/completions", connection.base);
         Net::in_background(Arc::new(Gate::default()), limit)
-            .and_then(|net| net.send(&address, Some(body), Some(&connection.key), &mut |_| {}))
+            .and_then(|net| {
+                let key = net::bearer(&connection.key)?;
+                net.send(&address, Some(body), &[key], &mut || {})
+            })
             .is_ok_and(|answer| answer.status == 200 && text_of(&answer.body).is_some())
     };
     let works = send(connection, &sort_body("open notepad"));
@@ -311,7 +314,7 @@ impl Local {
             Arc::new(Gate::default()),
             TIMEOUT,
             "the local AI",
-            "the local AI stopped. It is starting again. Please repeat that.",
+            "the local AI stopped. It is starting again. Please repeat that.".into(),
         )?;
         Ok(Self { net, place })
     }
@@ -330,9 +333,8 @@ impl Local {
             let to = self.connection(START_WAIT)?;
             let address = format!("{}v1/chat/completions", to.base);
             let start = std::time::Instant::now();
-            let result = self
-                .net
-                .send(&address, Some(body), Some(&to.key), &mut |_| {});
+            let key = net::bearer(&to.key)?;
+            let result = self.net.send(&address, Some(body), &[key], &mut || {});
             match result {
                 Ok(answer) if answer.status == 200 => {
                     return text_of(&answer.body).ok_or_else(|| self.net.odd_answer());
@@ -362,6 +364,14 @@ impl Local {
 impl Brain for Local {
     fn ready(&self) -> Result<()> {
         self.connection(START_WAIT).map(drop)
+    }
+
+    fn who(&self) -> Who {
+        Who {
+            name: "the AI on this PC".into(),
+            model: "Qwen3.5".into(),
+            cloud: false,
+        }
     }
 
     fn next(&mut self, view: &View, _: &mut dyn FnMut(Status)) -> Result<String> {

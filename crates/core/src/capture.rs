@@ -132,6 +132,30 @@ pub fn window(id: WindowId) -> Result<Shot> {
     })
 }
 
+/// A white picture with one red square, to test what a model sees.
+pub(crate) fn red_square(width: u16, height: u16, middle: (u16, u16), half: u16) -> Result<Shot> {
+    let mut rgb = Vec::with_capacity(usize::from(width) * usize::from(height) * 3);
+    for y in 0..height {
+        for x in 0..width {
+            let inside = x.abs_diff(middle.0) <= half && y.abs_diff(middle.1) <= half;
+            rgb.extend(if inside { [220, 0, 0] } else { [255; 3] });
+        }
+    }
+    let mut jpeg = Vec::new();
+    Encoder::new(&mut jpeg, QUALITY)
+        .encode(&rgb, width, height, ColorType::Rgb)
+        .map_err(|_| Error::failed("the test picture could not be made."))?;
+    Ok(Shot {
+        jpeg,
+        width: width.into(),
+        height: height.into(),
+        region: Bounds::default(),
+        scale: 1.0,
+        monitor: 0,
+        dpi: 96,
+    })
+}
+
 fn fit(width: u32, height: u32) -> (u32, u32) {
     let longest = width.max(height).max(1);
     if longest <= MAX_SIDE {

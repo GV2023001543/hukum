@@ -112,6 +112,23 @@ impl Prompt for AppPrompt {
                 action: empty(),
                 why: plain(why),
             },
+            Question::Switch { why, next } => Shown {
+                id: next_id(),
+                kind: "switch",
+                app: plain(&next.name),
+                window: empty(),
+                action: format!(
+                    "Send this to {} instead? It uses {} {}.",
+                    plain(&next.name),
+                    plain(&next.model),
+                    if next.cloud {
+                        "in the cloud"
+                    } else {
+                        "on this PC"
+                    }
+                ),
+                why: plain(why),
+            },
         };
         self.show(shown, Reply::YesNo(tx));
         rx
@@ -133,7 +150,10 @@ impl Prompt for AppPrompt {
 
     fn tell(&mut self, status: &Status) {
         let (kind, text) = match status {
-            Status::Sending => ("sending", String::new()),
+            Status::Asking(who) => (
+                if who.cloud { "sending" } else { "asking" },
+                format!("Asking {}...", plain(&who.name)),
+            ),
             Status::Waiting(time) => (
                 "waiting",
                 format!(

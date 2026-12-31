@@ -80,6 +80,8 @@ pub struct Agent {
     pub summary: Summary,
     /// Nothing on the screen had the name in the last click command.
     name_unknown: bool,
+    /// The user was asked about another AI service just now.
+    switched: bool,
     /// The request was spoken, so words of other people can be in it.
     pub by_voice: bool,
     /// The user decided in Settings that nothing needs a question. What is
@@ -118,6 +120,7 @@ impl Agent {
             declined: false,
             summary: Summary::default(),
             name_unknown: false,
+            switched: false,
             by_voice: false,
             never_ask: Arc::default(),
             state: TaskState::Idle,

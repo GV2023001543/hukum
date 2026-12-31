@@ -11,14 +11,14 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use super::goal::{Brains, NO_CLOUD};
 use super::{Agent, OPEN_LIMIT, SETTLE_LIMIT};
 use crate::apps::{self, App};
-use crate::brain::Talk;
+use crate::brain::{Brain, Talk};
 use crate::commands::{Command, Folder, KeyCombo, KeyRule, parse_keys};
 use crate::files;
 use crate::history::{Level, Summary};
 use crate::input;
 use crate::intent::{self, Plan};
 use crate::log;
-use crate::prompt::Status;
+use crate::prompt::{Question, Status};
 use crate::router;
 use crate::safety::{self, Verdict};
 use crate::stop;
@@ -32,12 +32,16 @@ const APPS_LIMIT: Duration = Duration::from_secs(60);
 const MEMORY: usize = 3;
 const VS_CODE: &str = "Visual Studio Code";
 
-/// One earlier question. What the local AI said never goes to the cloud.
+/// One earlier question. What one AI said never goes to another company.
 pub(super) struct Turn {
     question: String,
     answer: String,
-    level: Level,
+    by: String,
 }
+
+/// Asks one service. It may be called again with another one.
+pub(super) type Consult<'a, T> =
+    dyn FnMut(&mut dyn Brain, &mut dyn FnMut(Status)) -> Result<T> + 'a;
 
 impl Agent {
     /// Do what the user said or wrote (PRD section 7).
@@ -51,8 +55,12 @@ impl Agent {
         self.summary = Summary::default();
         let mut text = intent::clean(text);
         // "Ask the cloud AI why the sky is blue": the user wants it.
-        if let Some(rest) = intent::for_cloud(text) {
-            match brains.cloud.as_ref().map(|brain| brain.ready()) {
+        if let Some((named, rest)) = intent::for_cloud(text) {
+            let ready = brains.cloud.as_mut().map(|brain| match named {
+                Some(id) => brain.use_only(id).and_then(|()| brain.ready()),
+                None => brain.ready(),
+            });
+            match ready {
                 Some(Ok(())) => brains.local = None,
                 Some(Err(error)) => return Err(error),
                 None => return Err(Error::failed(NO_CLOUD)),
@@ -255,7 +263,7 @@ impl Agent {
         self.talk.push(Turn {
             question: text.to_string(),
             answer: answer.clone(),
-            level: self.summary.level,
+            by: self.summary.by.clone().unwrap_or_default().name,
         });
         if self.talk.len() > MEMORY {
             self.talk.remove(0);
@@ -276,25 +284,28 @@ impl Agent {
             };
             let Some(brain) = brain else { continue };
             let of_cloud = level == Level::Cloud;
-            let before = self.talk.iter();
-            let talk = Talk {
-                question: text.to_string(),
-                before: before
-                    .filter(|turn| !of_cloud || turn.level == Level::Cloud)
-                    .map(|turn| (turn.question.clone(), turn.answer.clone()))
-                    .collect(),
-                long,
-            };
-            let prompt = &mut self.prompt;
-            match brain.answer(&talk, &mut |status| prompt.tell(&status)) {
+            let before: Vec<(String, String, String)> = self
+                .talk
+                .iter()
+                .map(|turn| (turn.by.clone(), turn.question.clone(), turn.answer.clone()))
+                .collect();
+            let answer = self.consult(brain, &mut |brain, tell| {
+                // Another service only learns what it was asked itself.
+                let name = brain.who().name;
+                let known = before.iter().filter(|(by, ..)| !of_cloud || *by == name);
+                let talk = Talk {
+                    question: text.to_string(),
+                    before: known.map(|(_, q, a)| (q.clone(), a.clone())).collect(),
+                    long,
+                };
+                brain.answer(&talk, tell)
+            });
+            match answer {
                 // The better model may know more.
                 Ok(answer) if !of_cloud && cloud.is_some() && is_unsure(&answer) => {
                     problem = Some(Ok(answer));
                 }
-                Ok(answer) => {
-                    self.summary.level = level;
-                    return Ok(answer);
-                }
+                Ok(answer) => return Ok(answer),
                 Err(error @ (Error::Stopped | Error::TakenOver)) => return Err(error),
                 Err(error) => {
                     problem.get_or_insert(Err(error));
@@ -302,6 +313,43 @@ impl Agent {
             }
         }
         problem.unwrap_or_else(|| Err(Error::failed(NO_CLOUD)))
+    }
+
+    /// Ask a model. If its service does not work, another one goes on: the one
+    /// that the user chose for that, or one that the user allows now.
+    pub(super) fn consult<T>(&mut self, brain: &mut dyn Brain, job: &mut Consult<T>) -> Result<T> {
+        loop {
+            let prompt = &mut self.prompt;
+            let error = match job(brain, &mut |status| prompt.tell(&status)) {
+                Ok(answer) => {
+                    let who = brain.who();
+                    self.summary.level = if who.cloud {
+                        Level::Cloud
+                    } else {
+                        Level::Local
+                    };
+                    self.summary.by = Some(who);
+                    return Ok(answer);
+                }
+                Err(Error::Failed(why)) => why,
+                Err(error) => return Err(error),
+            };
+            let Some((next, allowed)) = brain.other() else {
+                return Err(Error::Failed(error));
+            };
+            if !allowed {
+                let why = error.clone();
+                let question = Question::Switch { why, next };
+                self.switched = true;
+                match self.ask(&question, self.approval_limit, || true) {
+                    Ok(true) => {}
+                    Ok(false) | Err(Error::Refused(_)) => return Err(Error::Failed(error)),
+                    Err(stopped) => return Err(stopped),
+                }
+            }
+            log::network("another service goes on");
+            brain.switch();
+        }
     }
 
     /// Forget earlier questions, for example when Private Mode changes.
@@ -550,7 +598,155 @@ fn spoken(command: &Command) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::sync::mpsc::{Receiver, channel};
+
     use super::*;
+    use crate::brain::View;
+    use crate::prompt::{Prompt, Who};
+
+    /// Several services. The first ones do not work.
+    struct Several {
+        names: Vec<(&'static str, bool)>,
+        broken: usize,
+        now: usize,
+        error: Error,
+        /// What each one was told about earlier questions.
+        told: Vec<(&'static str, usize)>,
+    }
+
+    impl Several {
+        fn new(names: &[(&'static str, bool)], broken: usize) -> Self {
+            Self {
+                names: names.to_vec(),
+                broken,
+                now: 0,
+                error: Error::failed("no answer."),
+                told: Vec::new(),
+            }
+        }
+        fn at(&self, at: usize) -> Who {
+            Who {
+                name: self.names[at].0.into(),
+                model: "m".into(),
+                cloud: true,
+            }
+        }
+    }
+
+    impl Brain for Several {
+        fn ready(&self) -> Result<()> {
+            Ok(())
+        }
+        fn next(&mut self, _: &View, _: &mut dyn FnMut(Status)) -> Result<String> {
+            Err(Error::failed("not used here."))
+        }
+        fn answer(&mut self, talk: &Talk, _: &mut dyn FnMut(Status)) -> Result<String> {
+            self.told.push((self.names[self.now].0, talk.before.len()));
+            if self.now < self.broken {
+                return Err(self.error.clone());
+            }
+            Ok(format!("from {}", self.names[self.now].0))
+        }
+        fn who(&self) -> Who {
+            self.at(self.now)
+        }
+        fn other(&self) -> Option<(Who, bool)> {
+            let next = self.now + 1;
+            (next < self.names.len()).then(|| (self.at(next), self.names[next].1))
+        }
+        fn switch(&mut self) {
+            self.now += 1;
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct User {
+        says_yes: bool,
+        asked: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Prompt for User {
+        fn ask(&mut self, question: &Question) -> Receiver<bool> {
+            let (tx, rx) = channel();
+            if let Question::Switch { next, .. } = question {
+                self.asked.lock().unwrap().push(next.name.clone());
+            }
+            tx.send(self.says_yes).unwrap();
+            rx
+        }
+    }
+
+    fn question(user: &User, brain: &mut Several, times: usize) -> Vec<Result<Outcome>> {
+        let mut agent = Agent::with_prompt(Box::new(user.clone())).unwrap();
+        (0..times)
+            .map(|_| {
+                let brains = Brains {
+                    local: None,
+                    cloud: Some(brain),
+                };
+                agent.answer("why is the sky blue", brains, false)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn another_service_goes_on_as_the_user_decided() {
+        // The fallback from Settings needs no question.
+        let user = User::default();
+        let mut brain = Several::new(&[("A", true), ("B", true)], 1);
+        let said = question(&user, &mut brain, 1);
+        assert_eq!(said, [Ok(Outcome::Answer("from B".into()))]);
+        assert!(user.asked.lock().unwrap().is_empty());
+
+        // One that was not chosen needs a yes.
+        let names = [("A", true), ("C", false)];
+        let user = User {
+            says_yes: true,
+            ..User::default()
+        };
+        let said = question(&user, &mut Several::new(&names, 1), 1);
+        assert_eq!(said, [Ok(Outcome::Answer("from C".into()))]);
+        assert_eq!(*user.asked.lock().unwrap(), ["C"]);
+
+        // No means no, and the user learns what the problem was.
+        let user = User::default();
+        let mut brain = Several::new(&names, 1);
+        let said = question(&user, &mut brain, 1);
+        assert_eq!(said, [Err(Error::failed("no answer."))]);
+        assert_eq!(brain.told, [("A", 0)]);
+    }
+
+    #[test]
+    fn a_block_or_a_stop_never_leads_to_another_service() {
+        for error in [Error::refused("Private Mode is on."), Error::Stopped] {
+            let user = User::default();
+            let mut brain = Several::new(&[("A", true), ("B", true)], 1);
+            brain.error = error.clone();
+            let _ = question(&user, &mut brain, 1);
+            assert_eq!(brain.told, [("A", 0)], "{error}");
+        }
+    }
+
+    #[test]
+    fn a_company_only_gets_what_it_was_asked_itself() {
+        let user = User::default();
+        let mut brain = Several::new(&[("A", true), ("B", true)], 0);
+        let mut agent = Agent::with_prompt(Box::new(user)).unwrap();
+        for broken in [0, 0, 1, 1] {
+            brain.broken = broken;
+            let brains = Brains {
+                local: None,
+                cloud: Some(&mut brain),
+            };
+            agent.answer("and then", brains, false).unwrap();
+        }
+        // B gets the third question without A's two answers.
+        assert_eq!(
+            brain.told,
+            [("A", 0), ("A", 1), ("A", 2), ("B", 0), ("B", 1)]
+        );
+    }
 
     #[test]
     fn time_and_date_sound_natural() {

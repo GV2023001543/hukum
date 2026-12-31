@@ -1,10 +1,12 @@
 //! The AI contract (PRD section 12). A brain only suggests one action as
 //! text. Everything it says is checked here before Hukum looks at it.
 
-pub mod holo;
+pub mod adapters;
 pub mod local;
 pub(crate) mod net;
 pub mod plan;
+pub mod remote;
+pub mod services;
 
 use std::collections::HashSet;
 
@@ -14,7 +16,7 @@ use serde_json::json;
 use crate::capture::Shot;
 use crate::commands::{self, Command, Direction, KeyCombo, check_url, parse_keys};
 use crate::intent::Sorted;
-use crate::prompt::Status;
+use crate::prompt::{Status, Who};
 use crate::types::{Control, ControlId, Error, Result, plain};
 
 pub const MAX_CONTROLS: usize = 50;
@@ -42,6 +44,29 @@ pub trait Brain: Send {
     /// Answer a question in words. The screen is not part of it.
     fn answer(&mut self, _talk: &Talk, _tell: &mut dyn FnMut(Status)) -> Result<String> {
         Err(Error::failed("this AI does not answer questions."))
+    }
+
+    /// Who gives the answers, or gave the last one.
+    fn who(&self) -> Who {
+        Who {
+            name: "the cloud AI".into(),
+            model: String::new(),
+            cloud: true,
+        }
+    }
+
+    /// Who could go on if this one does not work, and whether the user
+    /// already allowed that.
+    fn other(&self) -> Option<(Who, bool)> {
+        None
+    }
+
+    /// Now that one gives the answers.
+    fn switch(&mut self) {}
+
+    /// The user named this service for this request.
+    fn use_only(&mut self, _id: services::Id) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -298,6 +323,45 @@ pub fn schema(view: &View) -> serde_json::Value {
         actions.push(action(name, &[("text", text.clone())]));
     }
     json!({"anyOf": actions})
+}
+
+/// The same contract as one simple object, because most services do not
+/// accept a choice between formats. What does not fit together is found by
+/// `check_reply`.
+pub fn flat_schema(view: &View, sees: bool) -> serde_json::Value {
+    let ids: Vec<&str> = view.controls.iter().map(|c| c.id.as_str()).collect();
+    let or_null = |kind: serde_json::Value| json!({"anyOf": [kind, {"type": "null"}]});
+    let one_of = |names: &[&str]| json!({"type": "string", "enum": names});
+    let maybe = |kind: &str| json!({"type": [kind, "null"]});
+    let mut actions = vec![
+        "type", "press", "scroll", "open", "wait", "ask_user", "done",
+    ];
+    if sees || !ids.is_empty() {
+        actions.insert(0, "click");
+    }
+    let mut fields = vec![("action", one_of(&actions))];
+    if !ids.is_empty() {
+        fields.push(("control_id", or_null(one_of(&ids))));
+    }
+    fields.push(("text", maybe("string")));
+    fields.push(("keys", maybe("string")));
+    if sees {
+        fields.push(("x", maybe("integer")));
+        fields.push(("y", maybe("integer")));
+    }
+    fields.push(("direction", or_null(one_of(&["up", "down"]))));
+    fields.push(("reason", json!({"type": "string"})));
+    let names: Vec<&str> = fields.iter().map(|(name, _)| *name).collect();
+    let mut properties = json!({});
+    for (name, kind) in &fields {
+        properties[*name] = kind.clone();
+    }
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": names,
+        "properties": properties,
+    })
 }
 
 #[derive(Deserialize)]

@@ -1,11 +1,11 @@
-//! The provider key, kept in Windows Credential Manager and nowhere else.
+//! The key of each AI service, kept in Windows Credential Manager and nowhere else.
 
 use keyring::Entry;
 
+use crate::brain::services::Id;
 use crate::types::{Error, Result};
 
 const SERVICE: &str = "Hukum";
-const HOLO: &str = "H Company API key";
 
 /// Has no Debug or Display, so it cannot be printed by accident.
 pub struct Key(String);
@@ -39,7 +39,7 @@ fn load_from(name: &str) -> Result<Option<Key>> {
         Ok(text) => Key::new(&text).map(Some),
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(_) => Err(Error::failed(
-            "Windows Credential Manager did not return the key. Save it again in Settings or with: hukum-cli key set",
+            "Windows Credential Manager did not return the key. Save it again in Settings.",
         )),
     }
 }
@@ -55,16 +55,16 @@ fn delete_from(name: &str) -> Result<bool> {
     }
 }
 
-pub fn save(key: &Key) -> Result<()> {
-    save_as(HOLO, key)
+pub fn save(id: Id, key: &Key) -> Result<()> {
+    save_as(id.about().key_name, key)
 }
 
-pub fn load() -> Result<Option<Key>> {
-    load_from(HOLO)
+pub fn load(id: Id) -> Result<Option<Key>> {
+    load_from(id.about().key_name)
 }
 
-pub fn delete() -> Result<bool> {
-    delete_from(HOLO)
+pub fn delete(id: Id) -> Result<bool> {
+    delete_from(id.about().key_name)
 }
 
 #[cfg(test)]
@@ -83,6 +83,18 @@ mod tests {
         );
         assert!(delete_from(&name).unwrap());
         assert!(!delete_from(&name).unwrap());
+    }
+
+    #[test]
+    fn every_service_has_its_own_key() {
+        let names: std::collections::BTreeSet<&str> = crate::brain::services::ALL
+            .iter()
+            .filter(|about| about.id.takes_key())
+            .map(|about| about.key_name)
+            .collect();
+        assert_eq!(names.len(), 7);
+        // Keys of earlier versions must still be found.
+        assert_eq!(Id::Holo.about().key_name, "H Company API key");
     }
 
     #[test]

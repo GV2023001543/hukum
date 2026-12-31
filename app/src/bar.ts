@@ -3,7 +3,8 @@ import { Orb } from "./orb.js";
 import { rich } from "./rich.js";
 
 interface Choice { number: number; name: string; kind: string; enabled: boolean }
-interface Result { state: string; message: string; choices: Choice[]; level: string }
+interface Who { name: string; model: string; cloud: boolean }
+interface Result { state: string; message: string; choices: Choice[]; level: string; by: Who | null }
 interface BarState { busy: boolean; hears: boolean; mic_problem: string; mic_denied: boolean }
 
 const go = find<HTMLButtonElement>("go");
@@ -96,7 +97,7 @@ function show({ kind, text }: Phase): void {
   orb.set(kind);
   sending.toggleAttribute("hidden", true);
   if (kind === "idle") {
-    if (text) result({ state: "", message: text, choices: [], level: "" });
+    if (text) result({ state: "", message: text, choices: [], level: "", by: null });
     else if (before === "listening" || before === "recognizing" || before === "speaking") {
       if (card.hidden && before !== "speaking") tell(rest);
       leaveLater(card.hidden ? 2500 : 9000);
@@ -122,8 +123,7 @@ listen<string>("said", (text) => {
 });
 listen<{ kind: string; text: string }>("status", ({ kind, text }) => {
   sending.toggleAttribute("hidden", kind !== "sending");
-  if (kind === "sending") tell("Asking the cloud AI...");
-  else if (text) tell(text);
+  if (text) tell(text);
 });
 listen<number>("level", (level) => orb.hear(level));
 
@@ -134,16 +134,21 @@ function closeCard(): void {
   scroll.replaceChildren();
 }
 
-function result({ state, message, choices, level }: Result): void {
+const source = ({ name, model, cloud }: Who): string => `From ${name}, ${model}, ${cloud ? "in the cloud" : "on this PC"}.`;
+
+function result({ state, message, choices, level, by }: Result): void {
   setSmall(false);
   closeCard();
   const answer = state === "Answer";
   const short = !answer && choices.length === 0 && message.length <= SHORT && !message.includes("\n");
-  if (short) tell(message || state);
-  else {
+  if (short) {
+    tell(message || state);
+    if (by) said.title = source(by);
+  } else {
     tell(answer || !state ? rest : state);
     scroll.append(...rich(message));
-    if (answer && level === "Local AI") scroll.append(make("p", "From the small AI on this PC. It can be wrong.", "note"));
+    if (by && level !== "Local AI") scroll.append(make("p", source(by), "note"));
+    else if (answer && level === "Local AI") scroll.append(make("p", "From the small AI on this PC. It can be wrong.", "note"));
     showChoices(choices);
     card.hidden = false;
     scroll.scrollTop = 0;

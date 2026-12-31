@@ -8,6 +8,7 @@ mod ears;
 mod glass;
 mod pages;
 mod prompt;
+mod services;
 mod stage;
 mod worker;
 
@@ -86,7 +87,7 @@ impl Hukum {
             self.gate.set_private_mode(true);
         }
         new.save(&path)?;
-        self.gate.set_cloud_consent(new.cloud_consent);
+        self.gate.set_agreed(new.services.agreed_origins());
         self.gate.set_private_mode(new.private_mode);
         self.never_ask.store(new.never_ask, SeqCst);
         *choices = new;
@@ -275,7 +276,9 @@ fn asked(app: &AppHandle, question: &prompt::Shown) {
     if app.state::<Hukum>().worker.by_voice.load(SeqCst) {
         match question.kind {
             "text" => speak(app, &question.why, true, "working"),
-            "approve" => speak(app, "I need your answer on the screen.", false, "working"),
+            "approve" | "switch" => {
+                speak(app, "I need your answer on the screen.", false, "working")
+            }
             _ => speak(app, "I paused. Shall I continue?", true, "working"),
         }
     }
@@ -472,7 +475,7 @@ fn main() {
             pages::stop,
             pages::has_glass,
             pages::set_private,
-            pages::give_consent,
+            services::give_consent,
             pages::question,
             pages::answer,
             pages::answer_text,
@@ -480,9 +483,13 @@ fn main() {
             pages::settings,
             pages::local_status,
             pages::set_hotkey,
-            pages::save_key,
-            pages::test_key,
-            pages::delete_key,
+            services::services,
+            services::set_service,
+            services::save_key,
+            services::remove_service,
+            services::test_service,
+            services::list_models,
+            services::choose_services,
             pages::history,
             pages::history_delete,
             pages::history_clear,

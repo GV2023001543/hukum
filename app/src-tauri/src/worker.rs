@@ -6,15 +6,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{self, Sender};
 
-use hukum_core::brain::{Brain, holo::Holo, local::Local};
+use hukum_core::brain::remote::{Chain, Remote};
+use hukum_core::brain::services::{Checked, Id};
+use hukum_core::brain::{Brain, local::Local};
 use hukum_core::commands::{Command, parse};
 use hukum_core::engine::Engine;
 use hukum_core::history::{History, Level};
-use hukum_core::privacy::Gate;
+use hukum_core::privacy::{Choices, Gate};
+use hukum_core::prompt::Who;
 use hukum_core::types::{Control, Snapshot, WindowId, plain};
-use hukum_core::{Agent, Brains, Error, Outcome, Result, keys, stop, window};
+use hukum_core::{Agent, Brains, Error, Outcome, Result, stop, window};
 use serde::Serialize;
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 use crate::prompt::{AppPrompt, Waiting};
 
@@ -25,13 +28,13 @@ pub enum Job {
         by_voice: bool,
     },
     /// A number from the last list.
-    Pick {
-        number: usize,
-        by_voice: bool,
-    },
+    Pick { number: usize, by_voice: bool },
     /// Forget the earlier questions.
     Forget,
-    TestKey(Sender<Result<()>>),
+    /// What can this service do?
+    Test(Id, Sender<Result<Checked>>),
+    /// Which models does it have?
+    Models(Id, Sender<Result<Vec<String>>>),
 }
 
 #[derive(Clone, Serialize)]
@@ -50,6 +53,8 @@ pub struct Shown {
     pub choices: Vec<Choice>,
     /// Who did it, for a note about what a small AI can get wrong.
     level: Level,
+    /// Which AI helped, if one did.
+    by: Option<Who>,
 }
 
 type List = Option<(Snapshot, Vec<Control>)>;
@@ -96,8 +101,17 @@ pub fn start(
                 );
                 voice_flag.store(by_voice, SeqCst);
                 match job {
-                    Job::TestKey(tx) => {
-                        let _ = tx.send(test_key(&gate));
+                    Job::Test(id, tx) => {
+                        let tested =
+                            with_service(&app, id, &gate, |service| service.check(&mut |_| {}));
+                        let _ = tx.send(tested);
+                        flag.store(false, SeqCst);
+                        continue;
+                    }
+                    Job::Models(id, tx) => {
+                        let names =
+                            with_service(&app, id, &gate, |service| service.models(&mut |_| {}));
+                        let _ = tx.send(names);
                         flag.store(false, SeqCst);
                         continue;
                     }
@@ -112,15 +126,24 @@ pub fn start(
                     _ => {}
                 }
                 let mut level = Level::BuiltIn;
+                let mut by = None;
                 let mut broken = false;
                 let result = match &mut agent {
                     Ok(agent) => {
                         agent.by_voice = by_voice;
                         // One broken task must not end Hukum.
                         let done = catch_unwind(AssertUnwindSafe(|| {
-                            work(agent, job, &gate, local.as_mut().ok(), &mut list)
+                            work(
+                                agent,
+                                job,
+                                &choices(&app),
+                                &gate,
+                                local.as_mut().ok(),
+                                &mut list,
+                            )
                         }));
                         level = agent.summary.level;
+                        by.clone_from(&agent.summary.by);
                         if let Some(path) = History::default_path() {
                             // The task is over, so this must not change its result.
                             let _ = History::open(&path).and_then(|h| h.add(&agent.summary));
@@ -138,7 +161,7 @@ pub fn start(
                 if broken || agent.is_err() {
                     agent = new_agent();
                 }
-                let shown = show(result, &mut list, level);
+                let shown = show(result, &mut list, level, by);
                 list_flag.store(list.is_some(), SeqCst);
                 crate::finished(&app, shown, by_voice);
                 flag.store(false, SeqCst);
@@ -152,15 +175,33 @@ pub fn start(
     }
 }
 
-fn test_key(gate: &Arc<Gate>) -> Result<()> {
-    let key = keys::load()?.ok_or_else(|| Error::failed("no key is saved yet."))?;
+fn choices(app: &AppHandle) -> Choices {
+    crate::lock(&app.state::<crate::Hukum>().choices).clone()
+}
+
+/// For the buttons in Settings. Esc stops this too.
+fn with_service<T>(
+    app: &AppHandle,
+    id: Id,
+    gate: &Arc<Gate>,
+    work: impl FnOnce(&mut Remote) -> Result<T>,
+) -> Result<T> {
     let _task = stop::begin_task()?;
-    Holo::new(Arc::clone(gate), key)?.test_key(&mut |_| {})
+    let all = choices(app).services;
+    let mut service = Remote::new(id, &all, Arc::clone(gate))?.ok_or_else(|| {
+        Error::failed(if id == Id::Custom {
+            "give the address of the service first."
+        } else {
+            "no key is saved yet."
+        })
+    })?;
+    work(&mut service)
 }
 
 fn work(
     agent: &mut Agent,
     job: Job,
+    choices: &Choices,
     gate: &Arc<Gate>,
     local: Option<&mut Local>,
     list: &mut List,
@@ -169,7 +210,9 @@ fn work(
     let (text, target) = match job {
         Job::Run { text, target, .. } => (text, target),
         Job::Pick { number, .. } => return pick(agent, number, list),
-        Job::TestKey(_) | Job::Forget => return Err(Error::failed("that is not a task.")),
+        Job::Test(..) | Job::Models(..) | Job::Forget => {
+            return Err(Error::failed("that is not a task."));
+        }
     };
     if let Ok(Command::ClickNumber(number)) = parse(&text) {
         return pick(agent, number, list);
@@ -179,13 +222,10 @@ fn work(
     if let Some(target) = target {
         let _ = window::activate(target);
     }
-    let mut holo = match keys::load()? {
-        Some(key) => Some(Holo::new(Arc::clone(gate), key)?),
-        None => None,
-    };
+    let mut others = Chain::new(choices, gate)?;
     let brains = Brains {
         local: local.map(|local| local as &mut dyn Brain),
-        cloud: holo.as_mut().map(|h| h as &mut dyn Brain),
+        cloud: others.as_mut().map(|chain| chain as &mut dyn Brain),
     };
     agent.handle(&text, target, brains)
 }
@@ -202,7 +242,7 @@ fn pick(agent: &mut Agent, number: usize, list: &mut List) -> Result<Outcome> {
     agent.click_listed(&snapshot, control)
 }
 
-fn show(result: Result<Outcome>, list: &mut List, level: Level) -> Shown {
+fn show(result: Result<Outcome>, list: &mut List, level: Level, by: Option<Who>) -> Shown {
     let (state, message) = match result {
         Ok(Outcome::Done(message)) => ("Done", message),
         Ok(Outcome::Answer(message)) => ("Answer", message),
@@ -236,6 +276,7 @@ fn show(result: Result<Outcome>, list: &mut List, level: Level) -> Shown {
         state,
         message,
         level,
+        by,
         choices: choices
             .enumerate()
             .map(|(i, c)| Choice {

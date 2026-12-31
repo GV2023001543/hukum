@@ -5,6 +5,8 @@
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
+use serde::Serialize;
+
 use crate::types::WindowId;
 
 /// An approval question expires after this long.
@@ -16,6 +18,17 @@ pub enum Question {
     Approve(Request),
     /// The task paused for this reason. Go on?
     Resume(String),
+    /// This AI service did not work. May another one get the request?
+    Switch { why: String, next: Who },
+}
+
+/// Which AI it is, and where.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Who {
+    pub name: String,
+    pub model: String,
+    /// Data leaves this computer.
+    pub cloud: bool,
 }
 
 /// Everything the user needs to decide.
@@ -31,8 +44,8 @@ pub struct Request {
 /// News during a task. No answer is needed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
-    /// Data is leaving this computer now.
-    Sending,
+    /// This AI gets a request now. The user must see if it is in the cloud.
+    Asking(Who),
     /// The AI service is busy. Trying again after this long.
     Waiting(Duration),
     /// The next action.

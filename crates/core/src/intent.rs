@@ -3,6 +3,7 @@
 //! give the same result. Only what they do not know goes to the local AI,
 //! which chooses one label from a list. Rust checks that label again.
 
+use crate::brain::services::Id;
 use crate::commands::{
     self, Command, Direction, Folder, SettingsPage, Volume, WindowChange, check_url, parse_keys,
 };
@@ -463,9 +464,33 @@ pub fn clean(text: &str) -> &str {
 }
 
 /// "Ask the cloud AI ...", "... with the cloud AI": the rest, if the user
-/// clearly wants the cloud AI.
-pub fn for_cloud(text: &str) -> Option<&str> {
-    const NAMES: &[&str] = &["the cloud ai", "cloud ai", "the cloud", "holo"];
+/// clearly wants the cloud AI. "Ask Gemini ..." also says which one.
+pub fn for_cloud(text: &str) -> Option<(Option<Id>, &str)> {
+    // Not "with Claude" or "let Claude": that can be a person.
+    const SERVICES: &[(&str, Id)] = &[
+        ("holo", Id::Holo),
+        ("google gemini", Id::Gemini),
+        ("gemini", Id::Gemini),
+        ("groq", Id::Groq),
+        ("openai", Id::OpenAi),
+        ("open ai", Id::OpenAi),
+        ("chatgpt", Id::OpenAi),
+        ("claude", Id::Anthropic),
+        ("openrouter", Id::OpenRouter),
+        ("open router", Id::OpenRouter),
+        ("ollama", Id::Ollama),
+    ];
+    if let Some(name) = after_any(text, &["ask", "use"]) {
+        for (service, id) in SERVICES {
+            if let Some(rest) = after(name, service)
+                && !rest.trim_matches(is_edge).is_empty()
+            {
+                let rest = after_any(rest, &["to", "and", "for"]).unwrap_or(rest);
+                return Some((Some(*id), rest.trim_matches(is_edge)));
+            }
+        }
+    }
+    const NAMES: &[&str] = &["the cloud ai", "cloud ai", "the cloud"];
     let named = |start: &str| -> Option<&str> { after_any(after(text, start)?, NAMES) };
     let first = ["ask", "use", "with", "using", "let"]
         .iter()
@@ -481,6 +506,7 @@ pub fn for_cloud(text: &str) -> Option<&str> {
         .or_else(last)
         .map(|rest| rest.trim_matches(is_edge))
         .filter(|rest| !rest.is_empty())
+        .map(|rest| (None, rest))
 }
 
 /// Lower case, single spaces, no marks at the edges of words.
@@ -1815,13 +1841,37 @@ mod tests {
             ("use cloud AI: explain gravity", "explain gravity"),
             ("explain gravity with the cloud AI", "explain gravity"),
         ] {
-            assert_eq!(for_cloud(text), Some(rest), "{text}");
+            assert_eq!(for_cloud(text), Some((None, rest)), "{text}");
+        }
+        for (text, id, rest) in [
+            (
+                "Ask Gemini why the sky is blue",
+                Id::Gemini,
+                "why the sky is blue",
+            ),
+            (
+                "ask Google Gemini, why is it blue",
+                Id::Gemini,
+                "why is it blue",
+            ),
+            (
+                "use Claude to explain gravity",
+                Id::Anthropic,
+                "explain gravity",
+            ),
+            ("ask holo to click Save", Id::Holo, "click Save"),
+        ] {
+            assert_eq!(for_cloud(text), Some((Some(id), rest)), "{text}");
         }
         for text in [
             "what is the cloud",
             "open the cloud storage folder",
             "ask Ravi about the cloud",
             "use the cloud",
+            "ask Claude",
+            "send a message to Claude",
+            "let Claude know that I am late",
+            "open Gemini",
         ] {
             assert_eq!(for_cloud(text), None, "{text}");
         }

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-choose-services"
+description = "Enables the choose_services command without any pre-configured scope."
+commands.allow = ["choose_services"]
+
+[[permission]]
+identifier = "deny-choose-services"
+description = "Denies the choose_services command without any pre-configured scope."
+commands.deny = ["choose_services"]

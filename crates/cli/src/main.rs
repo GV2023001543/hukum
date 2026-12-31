@@ -8,14 +8,16 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use hukum_core::brain::{
     Brain,
-    holo::Holo,
     local::{self, Local},
+    remote::{Chain, Remote},
+    services::{self, ALL, Id},
 };
 use hukum_core::commands::{self, Command};
 use hukum_core::engine::Engine;
 use hukum_core::history::History;
 use hukum_core::keys::{self, Key};
-use hukum_core::privacy::{CONSENT, Choices};
+use hukum_core::privacy::Choices;
+use hukum_core::prompt::{Prompt, Status};
 use hukum_core::types::{Control, Error, Outcome, Result, Snapshot};
 use hukum_core::{Agent, Brains, log, stop};
 use std::path::PathBuf;
@@ -54,14 +56,28 @@ enum Action {
     Private { change: Switch },
     /// Check the AI on this computer, or show how to set it up
     Local,
-    /// The H Company API key, kept in Windows Credential Manager
-    Key { change: KeyChange },
+    /// List the AI services, which one is chosen and what is ready
+    Services,
+    /// The key of an AI service, kept in Windows Credential Manager
+    Key {
+        change: KeyChange,
+        /// holo, gemini, groq, openai, anthropic, openrouter or custom
+        #[arg(long, default_value = "holo", value_parser = service)]
+        service: Id,
+    },
     /// Run any command or goal, such as "open downloads"
     Run {
         command: String,
         #[command(flatten)]
         wait: Wait,
     },
+}
+
+fn service(name: &str) -> std::result::Result<Id, String> {
+    name.parse()
+        .ok()
+        .filter(|id: &Id| id.takes_key())
+        .ok_or_else(|| "there is no service with this name that uses a key".into())
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -106,7 +122,8 @@ fn start(cli: Cli) -> Result<ExitCode> {
     // Find mistakes in the command before the countdown.
     let (command, wait) = match cli.action {
         Action::Private { change } => return private(change),
-        Action::Key { change } => return key(change),
+        Action::Key { change, service } => return key(change, service),
+        Action::Services => return list_services(),
         Action::Local => {
             Local::new(engine())?.ready()?;
             println!("Done. The local AI is ready. It works without the internet.");
@@ -131,18 +148,15 @@ fn start(cli: Cli) -> Result<ExitCode> {
 }
 
 fn run(text: &str, wait: Wait) -> Result<ExitCode> {
-    let gate = Arc::new(choices().1.gate());
+    let choices = choices().1;
     let mut local = Local::new(engine())?;
-    let mut holo = match keys::load()? {
-        Some(key) => Some(Holo::new(Arc::clone(&gate), key)?),
-        None => None,
-    };
+    let mut others = Chain::new(&choices, &Arc::new(choices.gate()))?;
     let mut agent = Agent::with_prompt(Box::new(TerminalPrompt))?;
     let _task = stop::begin_task()?;
     countdown(wait.delay)?;
     let brains = Brains {
         local: Some(&mut local),
-        cloud: holo.as_mut().map(|h| h as &mut dyn Brain),
+        cloud: others.as_mut().map(|chain| chain as &mut dyn Brain),
     };
     let result = agent.handle(text, None, brains);
     save_history(&agent);
@@ -187,13 +201,15 @@ fn private(change: Switch) -> Result<ExitCode> {
             choices.save(&path)?;
         }
         Switch::Off => {
-            if !choices.cloud_consent {
-                println!("{CONSENT}\n");
+            let all = &choices.services;
+            let first = all.first.filter(|&id| !all.is_local(id) && !all.agreed(id));
+            if let Some(id) = first {
+                println!("{}\n", services::consent(id, all.base(id)));
                 if !terminal::confirm("Allow this? Type yes and press Enter: ") {
                     println!("Nothing was changed. Private Mode stays on.");
                     return Ok(ExitCode::from(3));
                 }
-                choices.cloud_consent = true;
+                choices.services.agree(id);
             }
             choices.private_mode = false;
             choices.save(&path)?;
@@ -204,13 +220,40 @@ fn private(change: Switch) -> Result<ExitCode> {
         if choices.private_mode {
             "on. Hukum sends nothing to the cloud"
         } else {
-            "off. Tasks with several steps use H Company's cloud AI"
+            "off. Hukum may use the services you agreed to"
         }
     );
     Ok(ExitCode::SUCCESS)
 }
 
-fn key(change: KeyChange) -> Result<ExitCode> {
+fn list_services() -> Result<ExitCode> {
+    let all = choices().1.services;
+    for about in &ALL {
+        let id = about.id;
+        let state = if id.takes_key() && id.needs_key() && keys::load(id)?.is_none() {
+            "no key"
+        } else if all.base(id).is_empty() {
+            "not set up"
+        } else if all.checked(id).is_none() {
+            "not tested"
+        } else if !all.is_local(id) && !all.agreed(id) {
+            "no consent"
+        } else {
+            "ready"
+        };
+        let role = match Some(id) {
+            id if id == all.first => ", used first",
+            id if id == all.then => ", used if the first one does not answer",
+            _ => "",
+        };
+        let place = if all.is_local(id) { "this PC" } else { "cloud" };
+        println!("{} [{place}] {}: {state}{role}", about.name, all.model(id));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn key(change: KeyChange, id: Id) -> Result<ExitCode> {
+    let name = id.about().name;
     match change {
         KeyChange::Set => {
             if !terminal::can_answer() {
@@ -221,22 +264,29 @@ fn key(change: KeyChange) -> Result<ExitCode> {
                     .map_err(|_| {
                         Error::failed("the key could not be read. Use a normal terminal.")
                     })?;
-            keys::save(&Key::new(&text)?)?;
-            println!("Saved in Windows Credential Manager. Check it with: hukum-cli key test");
+            keys::save(id, &Key::new(&text)?)?;
+            println!("Saved the key for {name} in Windows Credential Manager.");
         }
         KeyChange::Test => {
-            let key = keys::load()?.ok_or_else(|| {
-                Error::failed("no key is saved. Save one with: hukum-cli key set")
-            })?;
-            let holo = Holo::new(Arc::new(choices().1.gate()), key)?;
+            let (path, mut choices) = choices();
+            let gate = Arc::new(choices.gate());
+            let mut remote = Remote::new(id, &choices.services, gate)?
+                .ok_or_else(|| Error::failed(format!("{name} has no key or no address yet.")))?;
             let _task = stop::begin_task()?;
-            holo.test_key(&mut |status| {
-                hukum_core::prompt::Prompt::tell(&mut TerminalPrompt, &status);
-            })?;
-            println!("Done. The key works.");
+            let mut tell = |status: Status| TerminalPrompt.tell(&status);
+            let able = remote.check(&mut tell)?;
+            choices.services.setups.entry(id).or_default().checked = Some(able);
+            if let Some(path) = path {
+                choices.save(&path)?;
+            }
+            let word = |yes| if yes { "yes" } else { "no" };
+            println!("Done. {name} works.");
+            println!("  Fixed answer format: {}", word(able.structured));
+            println!("  Function calls:      {}", word(able.functions));
+            println!("  Pictures:            {}", word(able.sees.is_some()));
         }
         KeyChange::Delete => {
-            let found = keys::delete()?;
+            let found = keys::delete(id)?;
             println!(
                 "{}",
                 if found {

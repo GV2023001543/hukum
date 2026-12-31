@@ -527,7 +527,7 @@ impl Supervisor {
         let address = format!("{}health", connection.base);
         let end = Instant::now() + LOAD_LIMIT;
         while Instant::now() < end && self.is_wanted() && matches!(child.try_wait(), Ok(None)) {
-            let answer = net.send(&address, None, None, &mut |_| {});
+            let answer = net.send(&address, None, &[], &mut || {});
             if answer.is_ok_and(|a| a.status == 200) {
                 return (self.warm_up)(connection) && self.is_wanted();
             }

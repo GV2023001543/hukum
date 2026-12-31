@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, params};
 use serde::Serialize;
 
+use crate::prompt::Who;
 use crate::types::{Error, Result};
 
 /// Older tasks are removed.
@@ -34,12 +35,15 @@ impl Level {
     }
 }
 
-/// What one task did. Only fixed words, so nothing private fits in.
+/// What one task did. What is saved are only fixed words, so nothing
+/// private fits in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Summary {
     pub level: Level,
     pub kinds: Vec<&'static str>,
     pub result: &'static str,
+    /// Which AI helped last. It is shown, but not saved.
+    pub by: Option<Who>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -169,6 +173,7 @@ mod tests {
             level: Level::Cloud,
             kinds: kinds.to_vec(),
             result: "done",
+            by: None,
         }
     }
 

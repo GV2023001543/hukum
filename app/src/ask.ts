@@ -1,6 +1,6 @@
 import { find, float, invoke, listen } from "./common.js";
 
-interface Question { id: number; kind: "approve" | "resume" | "text"; app: string; window: string; action: string; why: string }
+interface Question { id: number; kind: "approve" | "resume" | "switch" | "text"; app: string; window: string; action: string; why: string }
 
 const yes = find<HTMLButtonElement>("yes");
 const always = find<HTMLButtonElement>("always");
@@ -18,16 +18,16 @@ async function show(): Promise<void> {
   }
   const { kind } = now;
   find("title").textContent =
-    kind === "approve" ? "Allow this one action?" : kind === "resume" ? "Hukum paused. Continue?" : "Hukum has a question";
-  find("action").textContent = kind === "approve" ? now.action : now.why;
+    { approve: "Allow this one action?", resume: "Hukum paused. Continue?", switch: "Ask another AI?", text: "Hukum has a question" }[kind];
+  find("action").textContent = kind === "approve" ? now.action : kind === "switch" ? `${now.why} ${now.action}` : now.why;
   find("where").hidden = kind !== "approve";
   find("app").textContent = now.app;
   find("window").textContent = now.window;
   find("why").textContent = now.why;
   text.hidden = kind !== "text";
   text.value = "";
-  yes.textContent = kind === "approve" ? "Allow once" : kind === "resume" ? "Continue" : "Answer";
-  no.textContent = kind === "approve" ? "No" : "Stop";
+  yes.textContent = { approve: "Allow once", resume: "Continue", switch: `Ask ${now.app}`, text: "Answer" }[kind];
+  no.textContent = kind === "approve" || kind === "switch" ? "No" : "Stop";
   ends = Date.now() + 60_000;
   // A click meant for another window must not land on Allow.
   always.hidden = kind !== "approve";

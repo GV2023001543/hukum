@@ -464,6 +464,7 @@ privacy) stay as they are.
 | Models by hand | The local AI is downloaded by itself after the installation, with progress, cancel, continue and repair |
 | Holo or the local AI | The local AI always first. Holo only if the local AI gives up or the user asks for it |
 | A question before every High action | The same, but the user can turn it off: Settings, "Do everything without asking" |
+| One cloud AI, Holo | One of eight services, which the user chooses: Holo, Gemini, Groq, OpenAI, Anthropic, OpenRouter, Ollama, or an own address that works like OpenAI's |
 
 ### Rules
 - The name is found on this PC. Sound never leaves it, and is never saved.
@@ -480,6 +481,29 @@ privacy) stay as they are.
 - "Do everything without asking" is off at first, and only the user can turn it
   on, with a click. What is blocked in section 14 stays blocked: terminals,
   passwords, payments, UAC and administrator apps.
+
+### AI services
+Asked for by the user on 31 December 2026. "Holo" in the earlier sections means
+the service that the user chose.
+- Code: `brain/services.rs` (the list, what the user set up, consent),
+  `brain/adapters.rs` (the `AIProvider` interface, one adapter per kind of
+  service; they only build and read messages) and `brain/remote.rs` (sending,
+  waiting, retries, the test, the order). It replaces `brain/holo.rs`.
+- Every request passes the one network gate in `privacy.rs`. An adapter cannot
+  send anything itself.
+- Every answer becomes the action of section 12 and is checked there. A model
+  cannot lower a risk.
+- Consent belongs to one address. Another address needs a new consent, and the
+  old key is deleted.
+- A service can be chosen after its test. The test uses a made-up window and
+  picture, and decides what the model gets: a fixed answer format, a function,
+  or neither, and a picture only if it found the right place in one.
+- If the first service fails, the second one goes on without a question only if
+  the user chose it for that. Any other one needs a click each time, also with
+  "Do everything without asking". Private Mode stops every service in the cloud.
+- An answer from one company is never sent to another.
+- If a model declines a request, Hukum says so. It does not try another one.
+- A service named in the request ("ask Gemini ...") gets it, or nobody.
 
 ### Parts
 | Part | Choice |
