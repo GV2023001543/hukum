@@ -5,6 +5,12 @@
 
 **[Download Hukum for Windows](https://github.com/GV2023001543/hukum/releases/latest)**
 
+[![Hukum answers a question, opens an app, asks before it deletes, and plays a film on YouTube](docs/demo.gif)](docs/demo.mp4)
+
+[Watch the video](docs/demo.mp4) (49 seconds, no sound). It shows the real app.
+The commands are typed here, and saying them after "Hukum" does the same.
+Waiting between the scenes was cut.
+
 | It answers | It asks before something risky |
 |---|---|
 | ![Hukum explains how rainbows form](docs/answer.png) | ![Hukum asks before it clicks Delete](docs/ask.png) |
@@ -237,3 +243,7 @@ cargo test -p hukum-core --test live calculator -- --ignored --nocapture --exact
 Hukum is under the [MIT License](LICENSE). The parts made by others keep their
 own licences, for example `vendor/tinyasr` (Apache License 2.0). They are listed
 in [app/src-tauri/licenses](app/src-tauri/licenses/README.txt).
+
+The film in the demo video is "Big Buck Bunny", (c) copyright 2008, Blender
+Foundation / www.bigbuckbunny.org, under
+[CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
