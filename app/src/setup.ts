@@ -1,12 +1,12 @@
 import { find, invoke, words } from "./common.js";
-import { Flower } from "./flower.js";
+import { Orb } from "./orb.js";
 import { showModels, type Model } from "./models.js";
 
 interface Settings { wake: boolean; speak: boolean }
 
 const get = find<HTMLButtonElement>("get");
 const later = find<HTMLButtonElement>("later");
-const flower = new Flower(find<HTMLCanvasElement>("picture"));
+const orb = new Orb(find<HTMLCanvasElement>("picture"));
 let models: Model[] = [];
 
 const left = (): Model[] => models.filter((model) => !model.ready);
@@ -15,7 +15,7 @@ const done = (): boolean => models.length > 0 && left().length === 0 && !busy();
 
 showModels("models", false, (now) => {
   models = now;
-  flower.set(busy() ? "working" : "idle");
+  orb.set(busy() ? "working" : "idle");
   find("title").textContent = done() ? "Hukum is ready" : busy() ? "Hukum is getting its AI" : "Hukum needs one file, once";
   find("about").textContent = done()
     ? "Say “Hukum” and then what you want, such as: Hukum, open Notepad."

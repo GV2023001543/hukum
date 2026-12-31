@@ -456,7 +456,7 @@ privacy) stay as they are.
 ### What changes
 | Before | Now |
 |---|---|
-| One bar, opened with the hotkey | One blue flower with a dark glass pill below it, at the top of the screen. It can be pulled anywhere. When nobody needs it, only a small flower stays |
+| One bar, opened with the hotkey | One small blue drop with a clear glass pill below it, at the top of the screen. It can be pulled anywhere. When nobody needs it, only the drop stays, at half its size |
 | Microphone button, read the text, press Enter | Say "Hukum" and the request. Its end is noticed, and it runs without Enter |
 | Ollama and qwen3-vl, set up by hand | Own engine (llama.cpp) inside the installer. Hukum starts, watches and restarts it |
 | Holo for everything unclear | The local AI sorts each request. Only long questions and tasks with several steps use Holo |
@@ -488,5 +488,5 @@ privacy) stay as they are.
 | Speech or not | Silero VAD |
 | Name | openWakeWord's general parts and an own last part, see voice-training |
 | Speech to text | TinyASR, English pack, inside the installer |
-| Speaking | Voices of Windows |
+| Speaking | Voices of Windows. Off until the user turns it on |
 | Glass | Windows composition behind the page |

@@ -649,6 +649,83 @@ pub fn request(id: WindowId, change: WindowChange) -> Result<()> {
     }
 }
 
+/// How bright these parts of the screen are on average, from 0 to 1.
+pub fn brightness(places: &[Bounds]) -> Option<f32> {
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HALFTONE, ReleaseDC, SRCCOPY,
+        SelectObject, SetStretchBltMode, StretchBlt,
+    };
+    const SIDE: i32 = 8;
+    let count = i32::try_from(places.len())
+        .ok()
+        .filter(|n| (1..=16).contains(n))?;
+    let (width, height) = (SIDE, SIDE * count);
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    let read = unsafe {
+        let screen = GetDC(None);
+        let memory = CreateCompatibleDC(Some(screen));
+        let picture = CreateCompatibleBitmap(screen, width, height);
+        let old = SelectObject(memory, picture.into());
+        SetStretchBltMode(memory, HALFTONE);
+        let mut good = true;
+        for (at, place) in places.iter().enumerate() {
+            good &= StretchBlt(
+                memory,
+                0,
+                at as i32 * SIDE,
+                SIDE,
+                SIDE,
+                Some(screen),
+                place.left,
+                place.top,
+                place.right - place.left,
+                place.bottom - place.top,
+                SRCCOPY,
+            )
+            .as_bool();
+        }
+        SelectObject(memory, old);
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let lines = GetDIBits(
+            memory,
+            picture,
+            0,
+            height as u32,
+            Some(pixels.as_mut_ptr().cast()),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        let _ = DeleteObject(picture.into());
+        let _ = DeleteDC(memory);
+        ReleaseDC(None, screen);
+        good && lines == height
+    };
+    read.then(|| average(&pixels))
+}
+
+/// Of pixels in the order blue, green, red, nothing.
+fn average(pixels: &[u8]) -> f32 {
+    let sum: f32 = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|[b, g, r, _]| 0.114 * f32::from(*b) + 0.587 * f32::from(*g) + 0.299 * f32::from(*r))
+        .sum();
+    sum / (pixels.len() as f32 / 4.0) / 255.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::{app_name, has_password_screen};

@@ -43,6 +43,14 @@ export interface Place { x: number; y: number; width: number; height: number; co
  */
 export function float(parts: () => (HTMLElement | Place)[]): { measure: () => void } {
   let last = "";
+  let glass: Place[] = [];
+  // Clear glass over something dark, darker glass over something bright.
+  const adapt = (): void => {
+    if (glass.length === 0 || document.hidden) return;
+    void invoke<number | null>("behind", { parts: glass }).then((light) => {
+      if (light !== null) document.body.dataset.behind = light < 0.22 ? "dark" : light < 0.5 ? "middle" : "bright";
+    });
+  };
   const measure = (): void => {
     const shapes = parts()
       .filter((part) => !(part instanceof HTMLElement) || part.getClientRects().length > 0)
@@ -55,6 +63,8 @@ export function float(parts: () => (HTMLElement | Place)[]): { measure: () => vo
     if (now === last) return;
     last = now;
     void invoke("shape", { parts: shapes });
+    glass = shapes.filter((shape) => shape.glass);
+    adapt();
   };
   const watcher = new ResizeObserver(measure);
   for (const part of parts()) if (part instanceof HTMLElement) watcher.observe(part);
@@ -63,6 +73,8 @@ export function float(parts: () => (HTMLElement | Place)[]): { measure: () => vo
     measure();
   });
   window.addEventListener("resize", measure);
+  document.addEventListener("visibilitychange", adapt);
+  setInterval(adapt, 1500);
   void invoke<boolean>("has_glass").then((glass) => document.body.classList.toggle("solid", !glass));
   return { measure };
 }

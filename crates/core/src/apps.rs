@@ -116,6 +116,30 @@ const SHORT_NAMES: &[(&str, &str)] = &[
     ("note pad", "Notepad"),
 ];
 
+/// "crome" is one word of "Google Chrome", heard or typed a little wrong.
+/// Only if no other app has such a word.
+fn misheard(query: &str, names: &[&str]) -> Option<usize> {
+    const LETTERS: usize = 5;
+    if query.contains(' ') || query.chars().count() < LETTERS {
+        return None;
+    }
+    let near = |name: &str| {
+        router::normalize(name).split(' ').any(|word| {
+            word.chars().count() >= LETTERS
+                && strsim::normalized_damerau_levenshtein(query, word) >= 0.8
+        })
+    };
+    let mut found = (0..names.len()).filter(|&i| near(names[i]));
+    found.next().filter(|_| found.next().is_none())
+}
+
+/// Worth asking about: the name has the words, or looks much like them.
+fn is_near(query: &str, name: &str) -> bool {
+    name.starts_with(query)
+        || format!(" {name} ").contains(&format!(" {query} "))
+        || strsim::normalized_damerau_levenshtein(query, name) >= 0.7
+}
+
 /// Choose one app by name, or explain why not.
 pub fn choose<'a>(query: &str, apps: &'a [App]) -> Result<&'a App> {
     // "calculator app", unless an app really has that name.
@@ -156,6 +180,13 @@ pub fn choose<'a>(query: &str, apps: &'a [App]) -> Result<&'a App> {
         return Err(blocked());
     }
 
+    let unknown = || {
+        Error::failed(format!(
+            "no app called \"{}\" is in the Start menu. Check the name there.",
+            query.trim()
+        ))
+    };
+
     let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
     let mut found = router::match_name(query, &names);
     if !matches!(found, Match::One(_)) {
@@ -164,6 +195,8 @@ pub fn choose<'a>(query: &str, apps: &'a [App]) -> Result<&'a App> {
         let mut whole = (0..apps.len())
             .filter(|&i| format!(" {} ", router::normalize(names[i])).contains(&word));
         if let (Some(only), None) = (whole.next(), whole.next()) {
+            found = Match::One(only);
+        } else if let Some(only) = misheard(&plain, &names) {
             found = Match::One(only);
         }
     }
@@ -183,16 +216,22 @@ pub fn choose<'a>(query: &str, apps: &'a [App]) -> Result<&'a App> {
             if names.is_empty() {
                 return Err(blocked());
             }
+            // "Photos" is no help for "WhatsApp". Without a good suggestion
+            // the AI gets the request, and may know a website.
+            let names: Vec<&str> = names
+                .into_iter()
+                .filter(|name| is_near(&plain, &router::normalize(name)))
+                .collect();
+            if names.is_empty() {
+                return Err(unknown());
+            }
             Err(Error::paused(format!(
                 "\"{}\" is not clear. Did you mean: {}? Use the full name.",
                 query.trim(),
                 names.join(", ")
             )))
         }
-        Match::None => Err(Error::failed(format!(
-            "no app called \"{}\" is in the Start menu. Check the name there.",
-            query.trim()
-        ))),
+        Match::None => Err(unknown()),
     }
 }
 
@@ -395,6 +434,39 @@ mod tests {
         ] {
             assert_eq!(choose(query, &apps).unwrap().name, name, "{query}");
         }
+    }
+
+    #[test]
+    fn small_mistakes_are_understood_and_nonsense_is_not_suggested() {
+        let mut apps = apps();
+        for name in [
+            "Photos",
+            "Clock",
+            "Family",
+            "Sound Recorder",
+            "Steps Recorder",
+        ] {
+            apps.push(app(name, name, None));
+        }
+        for query in ["crome", "chrom", "krome", "open crome"] {
+            let found = choose(query, &apps).ok().map(|a| a.name.as_str());
+            let wanted = (!query.contains(' ') && query != "krome").then_some("Google Chrome");
+            assert_eq!(found, wanted, "{query}");
+        }
+        for query in ["whats", "slack", "mail", "spotify"] {
+            assert!(
+                matches!(choose(query, &apps), Err(Error::Failed(_))),
+                "{query}"
+            );
+        }
+        let Err(Error::Paused(why)) = choose("recorder", &apps) else {
+            panic!("two recorders")
+        };
+        assert!(
+            why.contains("Sound Recorder, Steps Recorder")
+                || why.contains("Steps Recorder, Sound Recorder")
+        );
+        assert!(!why.contains("Registry"));
     }
 
     #[test]

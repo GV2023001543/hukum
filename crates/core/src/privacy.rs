@@ -64,8 +64,9 @@ pub struct Choices {
     /// Listen for "Hukum" all the time.
     #[serde(default = "yes")]
     pub wake: bool,
-    /// Answer with a voice when the user asked with their voice.
-    #[serde(default = "yes")]
+    /// Answer with a voice when the user asked with their voice. Off until
+    /// the user wants it. The old name was on by default, so it is not read.
+    #[serde(default, rename = "talk_back")]
     pub speak: bool,
     /// The user saw the setup window and does not need it again.
     #[serde(default)]
@@ -93,7 +94,7 @@ impl Default for Choices {
             cloud_consent: false,
             hotkey: default_hotkey(),
             wake: true,
-            speak: true,
+            speak: false,
             setup_seen: false,
             get_models: true,
             never_ask: false,
@@ -265,6 +266,17 @@ mod tests {
             assert!(Choices::load(&path).gate().permit(CLOUD).is_err());
         }
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn it_does_not_talk_back_unless_asked() {
+        // A file from the version that answered with a voice.
+        let old = r#"{"private_mode":false,"cloud_consent":true,"speak":true,"wake":true}"#;
+        let old: Choices = serde_json::from_str(old).unwrap();
+        assert!(!old.speak && old.wake && old.cloud_consent);
+        let new = Choices { speak: true, ..old };
+        let kept = serde_json::to_string(&new).unwrap();
+        assert!(serde_json::from_str::<Choices>(&kept).unwrap().speak);
     }
 
     #[test]

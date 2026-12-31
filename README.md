@@ -17,9 +17,10 @@ connection or a restart does not matter, the download goes on. You can cancel
 it, and repair or delete the file in Settings. Voice and simple commands work
 without any download.
 
-Hukum is a blue flower at the top of the screen. It becomes small when you do
+Hukum is a blue drop of light at the top of the screen. It becomes small when you do
 not need it. Pull it to another place, click it or press Ctrl+Alt+Space to
 type, and right-click it for the menu. There is also an icon next to the clock.
+It answers in writing. If you want it to speak too, turn that on in Settings.
 
 Uninstalling keeps your settings, history and models in
 `%LOCALAPPDATA%\Hukum`, and your cloud key. To remove them too, first use the

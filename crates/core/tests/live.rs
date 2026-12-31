@@ -755,6 +755,46 @@ fn frozen() {
 }
 
 /// Opening things. Closes every window it opened and leaves the rest alone.
+/// Said the way the speech model writes it. No AI is needed.
+#[test]
+#[ignore = "takes over the screen and opens websites"]
+fn websites_of_missing_apps() {
+    let mut agent = Agent::new().unwrap();
+    agent.by_voice = true;
+    let mut failed = Vec::new();
+    for (text, title) in [
+        ("Open what's app.", "WhatsApp"),
+        ("Open Wikipedia", "Wikipedia"),
+        ("Please open Git Hub", "GitHub"),
+        ("Open crome", "Chrome"),
+    ] {
+        let _task = stop::begin_task().unwrap();
+        let start = Instant::now();
+        let brains = hukum_core::agent::Brains {
+            local: None,
+            cloud: None,
+        };
+        let result = agent.handle(text, None, brains);
+        println!(
+            "  {text:24} {:>5} ms {result:?}",
+            start.elapsed().as_millis()
+        );
+        let front = || window::foreground().map(window::title).unwrap_or_default();
+        let seen = (0..40).any(|_| {
+            std::thread::sleep(Duration::from_millis(250));
+            front().contains(title)
+        });
+        if !seen || !matches!(result, Ok(Outcome::Done(_))) {
+            failed.push(format!("{text}: {:?}", front()));
+        } else if title != "Chrome" {
+            // Only the tab that this test opened.
+            let _ = agent.run(&parse("press ctrl+w").unwrap(), None);
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 #[test]
 #[ignore = "takes over the screen"]
 fn opening() {

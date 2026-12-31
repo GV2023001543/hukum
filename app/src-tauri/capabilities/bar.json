@@ -1,12 +1,13 @@
 {
   "identifier": "bar",
-  "description": "The flower and the pill",
+  "description": "The drop and the pill",
   "windows": [
     "bar"
   ],
   "permissions": [
     "core:event:allow-listen",
     "allow-shape",
+    "allow-behind",
     "allow-has-glass",
     "allow-bar-state",
     "allow-run",

@@ -40,7 +40,7 @@ td:last-child, th:last-child { text-align: right; padding-right: 0; }
 
 /* Setup */
 .setup main { display: flex; flex-direction: column; height: 100%; padding: 30px 36px 26px; }
-.setup canvas { width: 102px; height: 102px; margin: -14px 0 4px -16px; }
+.setup canvas { width: 120px; height: 120px; margin: -24px 0 -8px -24px; }
 .setup .foot { display: flex; align-items: center; gap: 10px; margin-top: auto; padding-top: 14px; }
 .setup .foot p { flex: 1; margin: 0; }
 .setup .foot button { min-height: 38px; padding: 0 20px; border-radius: 19px; }

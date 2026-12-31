@@ -22,6 +22,7 @@ fn main() {
         "history_delete",
         "history_clear",
         "shape",
+        "behind",
         "pull",
         "menu",
         "bar_done",

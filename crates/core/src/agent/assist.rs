@@ -64,8 +64,10 @@ impl Agent {
         }
         let list = self.apps()?;
         let exists = |name: &str| apps::choose(name, &list).is_ok();
+        let heard;
         if self.by_voice {
-            text = intent::clean(intent::without_others(text, &exists));
+            heard = intent::app_names(text);
+            text = intent::clean(intent::without_others(&heard, &exists));
         }
         // What the rules refuse never reaches a model.
         let exact = router::route(text);
@@ -85,6 +87,19 @@ impl Agent {
             Plan::Commands { list, sure: true } if list.len() == 1 => {
                 self.name_unknown = false;
                 let result = self.run(&list[0], target);
+                // Not installed, but its website does the same.
+                if self.name_unknown
+                    && let Command::OpenApp(name) = &list[0]
+                    && let Some((site, url)) = intent::site(name)
+                {
+                    let done = self.run(&Command::OpenUrl(url.into()), target)?;
+                    return Ok(match done {
+                        Outcome::Done(_) => Outcome::Done(format!(
+                            "{site} is not in the Start menu, so I opened its website."
+                        )),
+                        other => other,
+                    });
+                }
                 // Nothing has this name, so nothing was done. A model may
                 // still know what the user means.
                 if !self.name_unknown || !brains.any_ready() {

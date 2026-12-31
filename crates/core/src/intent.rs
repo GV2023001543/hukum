@@ -569,6 +569,52 @@ fn website(text: &str) -> Option<String> {
         .flatten()
 }
 
+/// Apps that people ask for and that are websites too.
+const SITES: &[(&str, &str, &str)] = &[
+    ("youtube", "YouTube", "https://www.youtube.com/"),
+    ("whatsapp", "WhatsApp", "https://web.whatsapp.com/"),
+    ("telegram", "Telegram", "https://web.telegram.org/"),
+    ("gmail", "Gmail", "https://mail.google.com/"),
+    ("google", "Google", "https://www.google.com/"),
+    ("google maps", "Google Maps", "https://www.google.com/maps"),
+    ("maps", "Google Maps", "https://www.google.com/maps"),
+    ("google drive", "Google Drive", "https://drive.google.com/"),
+    ("google docs", "Google Docs", "https://docs.google.com/"),
+    (
+        "google calendar",
+        "Google Calendar",
+        "https://calendar.google.com/",
+    ),
+    ("spotify", "Spotify", "https://open.spotify.com/"),
+    ("netflix", "Netflix", "https://www.netflix.com/"),
+    ("instagram", "Instagram", "https://www.instagram.com/"),
+    ("facebook", "Facebook", "https://www.facebook.com/"),
+    ("linkedin", "LinkedIn", "https://www.linkedin.com/"),
+    ("twitter", "X", "https://x.com/"),
+    ("reddit", "Reddit", "https://www.reddit.com/"),
+    ("discord", "Discord", "https://discord.com/app"),
+    ("slack", "Slack", "https://app.slack.com/"),
+    ("github", "GitHub", "https://github.com/"),
+    ("figma", "Figma", "https://www.figma.com/"),
+    ("notion", "Notion", "https://www.notion.so/"),
+    ("chatgpt", "ChatGPT", "https://chatgpt.com/"),
+    ("wikipedia", "Wikipedia", "https://www.wikipedia.org/"),
+    ("amazon", "Amazon", "https://www.amazon.com/"),
+];
+
+/// The name and address of a website, for an app that is not installed.
+pub fn site(name: &str) -> Option<(&'static str, &'static str)> {
+    let name = plain(no_article(name));
+    let name = ["app", "website", "please"]
+        .iter()
+        .fold(name.as_str(), |n, word| before(n, word).unwrap_or(n).trim());
+    let squeezed = name.replace([' ', '-'], "");
+    SITES
+        .iter()
+        .find(|(known, _, _)| known.replace(' ', "") == squeezed)
+        .map(|(_, shown, url)| (*shown, *url))
+}
+
 /// A document the user names with its ending.
 fn document(text: &str) -> Option<Command> {
     let explicit = after_any(no_article(text), &["file", "document"])
@@ -1009,6 +1055,27 @@ fn apart(text: &str) -> String {
         }
     };
     text.split(' ').map(word).collect::<Vec<_>>().join(" ")
+}
+
+/// A speech model writes "open what's app". "What's app development" stays.
+pub fn app_names(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    for heard in ["what's app", "what\u{2019}s app", "whats app", "what sapp"] {
+        for before in [
+            "open ", "launch ", "start ", "close ", "on ", "in ", "to ", "use ",
+        ] {
+            let Some(at) = lower.find(&format!("{before}{heard}")) else {
+                continue;
+            };
+            let end = at + before.len() + heard.len();
+            let whole = (at == 0 || lower[..at].ends_with(' '))
+                && !lower[end..].starts_with(|c: char| c.is_alphanumeric());
+            if whole {
+                return format!("{}WhatsApp{}", &text[..at + before.len()], &text[end..]);
+            }
+        }
+    }
+    text.to_string()
 }
 
 /// Sums are worked out here, because a small model gets them wrong.
@@ -2112,6 +2179,42 @@ mod tests {
             "type Ravi in the name field",
         ] {
             assert_eq!(commands(text), [], "{text}");
+        }
+    }
+
+    #[test]
+    fn well_known_websites() {
+        for (name, shown) in [
+            ("youtube", "YouTube"),
+            ("You Tube", "YouTube"),
+            ("the WhatsApp app", "WhatsApp"),
+            ("Git Hub", "GitHub"),
+            ("google maps", "Google Maps"),
+        ] {
+            assert_eq!(site(name).map(|s| s.0), Some(shown), "{name}");
+        }
+        for name in ["notepad", "google chrome", "bank", ""] {
+            assert_eq!(site(name), None, "{name}");
+        }
+        for (_, _, url) in SITES {
+            assert_eq!(check_url(url).as_deref().ok(), Some(*url));
+        }
+    }
+
+    #[test]
+    fn whatsapp_is_one_word() {
+        for (heard, meant) in [
+            ("open what's app", "open WhatsApp"),
+            ("Please open Whats app.", "Please open WhatsApp."),
+            (
+                "send it on what\u{2019}s app now",
+                "send it on WhatsApp now",
+            ),
+            ("what's app development", "what's app development"),
+            ("reopen what's apple", "reopen what's apple"),
+            ("open what's apple", "open what's apple"),
+        ] {
+            assert_eq!(app_names(heard), meant);
         }
     }
 

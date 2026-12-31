@@ -12,14 +12,14 @@ use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewWindow, Webvie
 
 use crate::{Hukum, glass};
 
-/// From the top of the window of the flower to the end of the pill.
-const PILL_ENDS: f64 = 193.0;
+/// From the top of the window of the drop to the end of the pill.
+const PILL_ENDS: f64 = 111.0;
 
 /// The last window of the user that Hukum may work in.
 static LAST: AtomicIsize = AtomicIsize::new(0);
-/// The user does not want to see the flower. It still comes when needed.
+/// The user does not want to see the drop. It still comes when needed.
 static HIDDEN: AtomicBool = AtomicBool::new(false);
-/// The user pulled the flower to another place, so it stays there.
+/// The user pulled the drop to another place, so it stays there.
 static PULLED: AtomicBool = AtomicBool::new(false);
 /// How far the window was lifted, so that a long answer fits on the screen.
 static LIFT: AtomicI32 = AtomicI32::new(0);
@@ -53,7 +53,7 @@ pub fn target() -> Option<WindowId> {
         .or_else(|| window::list().into_iter().find(|&id| may_be_target(id)))
 }
 
-/// For the page with the flower.
+/// For the page with the drop.
 pub fn tell<T: Serialize + Clone>(app: &AppHandle, event: &str, what: T) {
     let _ = app.emit_to("bar", event, what);
 }
@@ -64,7 +64,7 @@ pub fn is_shown(app: &AppHandle, label: &str) -> bool {
         .is_some_and(window::is_visible)
 }
 
-/// Put the flower at the top of the screen the user works on.
+/// Put the drop at the top of the screen the user works on.
 pub fn place(app: &AppHandle) {
     let Some(page) = app.get_webview_window("bar") else {
         return;
@@ -225,6 +225,28 @@ pub fn shape(page: WebviewWindow, parts: Vec<Part>) {
     window::set_shapes(id, &outside);
 }
 
+/// How bright the screen is beside the glass, from 0 to 1. The page makes the
+/// glass clearer or darker, so that its text can always be read. Hukum's own
+/// windows end before these places, and nothing but this number is kept.
+#[tauri::command(async)]
+pub fn behind(page: WebviewWindow, parts: Vec<Part>) -> Option<f32> {
+    let window = page.outer_position().ok()?;
+    let scale = page.scale_factor().unwrap_or(1.0);
+    let mut sides = Vec::new();
+    for part in parts.iter().filter(|part| part.glass) {
+        let near = part.light + 4.0;
+        for left in [part.x - near - 40.0, part.x + part.width + near] {
+            sides.push(Bounds {
+                left: window.x + (left * scale) as i32,
+                top: window.y + (part.y * scale) as i32,
+                right: window.x + ((left + 40.0) * scale) as i32,
+                bottom: window.y + ((part.y + part.height) * scale) as i32,
+            });
+        }
+    }
+    window::brightness(&sides)
+}
+
 /// Move up while an answer would end below the screen, and back after that.
 fn lift(page: &WebviewWindow, lowest: i32) {
     let (Ok(now), Ok(Some(screen))) = (page.outer_position(), page.current_monitor()) else {
@@ -240,7 +262,7 @@ fn lift(page: &WebviewWindow, lowest: i32) {
     }
 }
 
-/// The user pulls the flower to another place.
+/// The user pulls the drop to another place.
 #[tauri::command]
 pub fn pull(page: WebviewWindow) {
     PULLED.store(true, SeqCst);
@@ -259,7 +281,7 @@ pub fn menu(app: AppHandle, page: WebviewWindow) {
     });
 }
 
-/// The flower is small now, and nothing is left to read.
+/// The drop is small now, and nothing is left to read.
 #[tauri::command]
 pub fn bar_done(app: AppHandle) {
     if HIDDEN.load(SeqCst) {

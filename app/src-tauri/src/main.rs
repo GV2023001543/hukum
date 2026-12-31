@@ -53,7 +53,7 @@ struct Hukum {
     /// Something Settings has to tell the user when it opens.
     note: Mutex<String>,
     private_item: CheckMenuItem<Wry>,
-    /// In the tray and on the flower.
+    /// In the tray and on the drop.
     menu: Menu<Wry>,
 }
 
@@ -487,6 +487,7 @@ fn main() {
             pages::history_delete,
             pages::history_clear,
             stage::shape,
+            stage::behind,
             stage::pull,
             stage::menu,
             stage::bar_done,

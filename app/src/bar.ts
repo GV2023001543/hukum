@@ -1,5 +1,5 @@
 import { find, float, invoke, listen, make, words, type Phase, type Place } from "./common.js";
-import { Flower } from "./flower.js";
+import { Orb } from "./orb.js";
 import { rich } from "./rich.js";
 
 interface Choice { number: number; name: string; kind: string; enabled: boolean }
@@ -14,7 +14,7 @@ const sending = find("sending");
 const card = find("card");
 const scroll = find("scroll");
 const list = find("list");
-const flower = new Flower(find<HTMLCanvasElement>("picture"));
+const orb = new Orb(find<HTMLCanvasElement>("picture"));
 
 /** What fits into the pill. Anything longer gets the card below it. */
 const SHORT = 44;
@@ -25,10 +25,10 @@ let rest = "";
 let denied = false;
 let small = false;
 
-// ----- Large and small. When nobody needs it, only a small flower stays. -----
+// ----- Large and small. When nobody needs it, only the small drop stays. -----
 
 const { measure } = float(() => {
-  const [size, top, light] = small ? [44, 15, 6] : [118, 12, 16];
+  const [size, top, light] = small ? [30, 6, 5] : [60, 8, 14];
   const place: Place = { x: (innerWidth - size) / 2, y: top, width: size, height: size, corner: size / 2, glass: false, light };
   return small ? [place] : [place, find("pill"), card];
 });
@@ -39,7 +39,7 @@ function setSmall(on: boolean): void {
   small = on;
   document.body.classList.toggle("small", on);
   clearTimeout(shrinking);
-  // The window may only lose a part after the flower has left it.
+  // The window may only lose a part after the drop has left it.
   if (on) shrinking = setTimeout(() => {
     measure();
     void invoke("bar_done");
@@ -93,7 +93,7 @@ function show({ kind, text }: Phase): void {
   const before = phase;
   phase = kind;
   document.body.dataset.phase = kind;
-  flower.set(kind);
+  orb.set(kind);
   sending.toggleAttribute("hidden", true);
   if (kind === "idle") {
     if (text) result({ state: "", message: text, choices: [], level: "" });
@@ -125,7 +125,7 @@ listen<{ kind: string; text: string }>("status", ({ kind, text }) => {
   if (kind === "sending") tell("Asking the cloud AI...");
   else if (text) tell(text);
 });
-listen<number>("level", (level) => flower.hear(level));
+listen<number>("level", (level) => orb.hear(level));
 
 // ----- What came out -----
 
@@ -213,7 +213,7 @@ window.addEventListener("contextmenu", (e) => {
   if (e.target !== input) void invoke("menu");
 });
 
-/** The flower and the text can be pressed, or pulled to another place. */
+/** The drop and the text can be pressed, or pulled to another place. */
 function pressOrPull(element: HTMLElement, press: () => void): void {
   let from: { x: number; y: number } | null = null;
   element.addEventListener("pointerdown", (e) => {
@@ -235,7 +235,7 @@ function open(): void {
   if (phase === "idle") write(true);
   leaveLater(12000);
 }
-pressOrPull(find("flower"), open);
+pressOrPull(find("orb"), open);
 pressOrPull(say, open);
 
 async function refresh(): Promise<void> {
