@@ -137,7 +137,7 @@ fn misheard(query: &str, names: &[&str]) -> Option<usize> {
 fn is_near(query: &str, name: &str) -> bool {
     name.starts_with(query)
         || format!(" {name} ").contains(&format!(" {query} "))
-        || strsim::normalized_damerau_levenshtein(query, name) >= 0.7
+        || strsim::normalized_damerau_levenshtein(query, name) >= 0.75
 }
 
 /// Choose one app by name, or explain why not.
@@ -445,6 +445,7 @@ mod tests {
             "Family",
             "Sound Recorder",
             "Steps Recorder",
+            "Git GUI",
         ] {
             apps.push(app(name, name, None));
         }
@@ -453,7 +454,7 @@ mod tests {
             let wanted = (!query.contains(' ') && query != "krome").then_some("Google Chrome");
             assert_eq!(found, wanted, "{query}");
         }
-        for query in ["whats", "slack", "mail", "spotify"] {
+        for query in ["whats", "slack", "mail", "spotify", "git hub"] {
             assert!(
                 matches!(choose(query, &apps), Err(Error::Failed(_))),
                 "{query}"

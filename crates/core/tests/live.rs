@@ -787,8 +787,9 @@ fn websites_of_missing_apps() {
         if !seen || !matches!(result, Ok(Outcome::Done(_))) {
             failed.push(format!("{text}: {:?}", front()));
         } else if title != "Chrome" {
-            // Only the tab that this test opened.
-            let _ = agent.run(&parse("press ctrl+w").unwrap(), None);
+            // Only the tab that this test opened, after it is really there.
+            std::thread::sleep(Duration::from_millis(1500));
+            tap_ctrl_w();
             std::thread::sleep(Duration::from_millis(500));
         }
     }
