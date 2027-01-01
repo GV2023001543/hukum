@@ -8,6 +8,7 @@ mod ears;
 mod frame;
 mod glass;
 mod pages;
+mod parts;
 mod prompt;
 mod services;
 mod stage;
@@ -33,6 +34,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use downloads::Downloads;
 use ears::{Ears, Order};
 use pages::check_hotkey;
+use parts::Parts;
 use prompt::Waiting;
 use worker::{Job, Worker};
 
@@ -48,6 +50,8 @@ struct Hukum {
     engine: Arc<Engine>,
     /// For the words after the name.
     hearing: Arc<Engine>,
+    /// Whether the local AI really works, not only whether it is here.
+    parts: Parts,
     waiting: Arc<Waiting>,
     worker: Worker,
     ears: Ears,
@@ -383,6 +387,7 @@ fn set_up(app: &AppHandle) -> tauri::Result<()> {
         may_look,
         engine,
         hearing,
+        parts: Parts::default(),
         waiting,
         mouth,
         downloads,
@@ -392,6 +397,7 @@ fn set_up(app: &AppHandle) -> tauri::Result<()> {
         menu,
     });
     stage::start();
+    parts::start(app);
     // Only now: a page asks for its state as soon as it loads.
     for config in &app.config().app.windows {
         if matches!(config.label.as_str(), "settings" | "setup") {
@@ -460,6 +466,8 @@ fn main() {
             pages::settings,
             pages::local_status,
             pages::local_retry,
+            pages::local_parts,
+            pages::test_parts,
             pages::set_hotkey,
             services::services,
             services::set_service,

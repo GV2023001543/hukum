@@ -13,14 +13,33 @@ const ABOUT: Record<string, [name: string, text: string]> = {
   ears: ["Its ears", "Let it understand more of what you say."],
   eyes: ["Its eyes", "Let it see what is on the screen, also in apps that do not say what they show."],
 };
+/** What the last real test of a part said. */
+interface Part { part: string; state: "off" | "starting" | "testing" | "works" | "broken"; text: string; at: number; milliseconds: number }
+const STATES = { off: "Not running", starting: "Starting", testing: "Testing", works: "Works", broken: "Does not work" };
+let parts: Part[] = [];
+
 const mb = (bytes: number): string =>
   bytes >= 1e10 ? `${Math.round(bytes / 1e9)} GB` : bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${Math.round(bytes / 1e6)} MB`;
 
 function state(model: Model): string {
   if (model.checking) return "Checking the file";
   if (model.busy) return `${mb(model.received)} of ${mb(model.size)}`;
-  if (model.ready) return "Ready";
+  // That the file is here does not mean that it works.
+  if (model.ready) return STATES[part(model)?.state ?? "starting"];
   return model.received > 0 ? `${mb(model.received)} of ${mb(model.size)} is here` : mb(model.size);
+}
+
+const part = (model: Model): Part | undefined => parts.find((one) => one.part === model.part);
+
+/** The proof, or what is wrong. */
+function proof(model: Model): HTMLElement | undefined {
+  const found = part(model);
+  if (!model.ready || model.busy || !found) return undefined;
+  if (found.state === "works") {
+    const time = new Date(found.at * 1000).toLocaleTimeString([], { timeStyle: "short" });
+    return make("p", `Tested at ${time}: it answered in ${(found.milliseconds / 1000).toFixed(1)} seconds.`, "soft");
+  }
+  return found.text ? make("p", found.text, found.state === "broken" ? "bad" : "soft") : undefined;
 }
 
 /** For all files that are not here yet. */
@@ -44,23 +63,37 @@ function space(model: Model): string {
 
 /** The files with their progress, and with buttons if `full`. */
 export function showModels(place: string, full: boolean, changed: (models: Model[]) => void): void {
+  let last: Model[] = [];
   const show = (models: Model[]): void => {
+    last = models;
     find(place).replaceChildren(...models.map((model) => one(model, full)));
     changed(models);
   };
   listen<Model[]>("models", show);
   void invoke<Model[]>("models_state").then(show);
+  const look = async (): Promise<void> => {
+    if (document.hidden) return;
+    const now = await invoke<Part[]>("local_parts");
+    if (JSON.stringify(now) === JSON.stringify(parts)) return;
+    parts = now;
+    show(last);
+  };
+  void look();
+  setInterval(() => void look(), 1000);
 }
 
 function one(model: Model, full: boolean): HTMLElement {
   const [name, about] = ABOUT[model.part] ?? ["", ""];
-  const box = make("div", "", model.ready ? "model ready" : "model");
+  const box = make("div", "", model.ready && part(model)?.state === "works" ? "model ready" : "model");
   const line = make("div", "", "line");
   line.append(make("b", `${name} (${model.title})`), make("span", state(model), "soft state"));
   box.append(line, make("p", about, "soft"));
   // The setup window shows the room for all files together.
   const tight = !model.ready && model.needs > model.free;
   if (full || tight) box.append(make("p", space(model), tight ? "bad" : "soft"));
+  const tested = proof(model);
+  // The setup window has no room for good news.
+  if (tested && (full || tested.className === "bad")) box.append(tested);
   if (!model.ready || model.busy) {
     const progress = make("progress") as HTMLProgressElement;
     progress.max = model.size;

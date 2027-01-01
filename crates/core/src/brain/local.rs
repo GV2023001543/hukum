@@ -42,6 +42,7 @@ const FAST_SIDE: u32 = 1600;
 const SLOW_SIDE: u32 = 960;
 /// Letters of a page that fit next to a picture.
 const PAGE_TEXT: usize = 9000;
+const HIDDEN: usize = 1500;
 
 const SORT: &str = "\
 You sort one request for a Windows PC assistant. Answer with JSON: the best label, and the \
@@ -223,7 +224,8 @@ Use look if the lists above do not have what the goal needs. Then you get a pict
 const SEE: &str = "\
 Answer the user's question about this picture of their screen. Use one to three short sentences \
 in plain words that sound natural when spoken. No lists and no markdown. Say only what you really \
-see or read there. If the answer is not there, say so. Do not guess who a person in a picture is.";
+see or read there. If the answer is not there, say so, and never make one up. Do not guess who a \
+person in a picture is.";
 
 const SEE_WORDS: &str = "\
 Answer the user's question about their screen. You get the words on it, but no picture. Use one to \
@@ -344,8 +346,49 @@ fn point_in(reply: &str) -> Option<(u16, u16)> {
     Some((part(0)?.min(1000), part(1)?.min(1000)))
 }
 
+/// Words cannot tell how something looks.
+fn is_about_looks(question: &str) -> bool {
+    const LOOKS: [&str; 22] = [
+        "look", "looks", "picture", "pictures", "image", "images", "photo", "photos", "color",
+        "colour", "red", "green", "blue", "yellow", "chart", "graph", "diagram", "icon", "icons",
+        "logo", "see", "wearing",
+    ];
+    let question = question.to_lowercase();
+    let mut words = question.split(|c: char| !c.is_alphanumeric());
+    words.any(|word| LOOKS.contains(&word))
+}
+
+fn found_nothing(answer: &str) -> bool {
+    let answer = answer.to_lowercase().replace('\u{2019}', "'");
+    [
+        "not sure",
+        "don't know",
+        "do not know",
+        "not visible",
+        "not there",
+        "not shown",
+        "not mention",
+        "not say",
+        "not provide",
+        "not contain",
+        "not specified",
+        "not listed",
+        "cannot see",
+        "can't see",
+        "no information",
+        "no picture",
+    ]
+    .iter()
+    .any(|part| answer.contains(part))
+}
+
 fn see_body(sight: &Sight, eyes: Eyes) -> Value {
-    let words = sight.page.as_ref().unwrap_or(&sight.text);
+    // The text of the whole page is better than what can be read in a picture
+    // of a part of it.
+    let alone = eyes == Eyes::None && !sight.hidden.is_empty();
+    let both = format!("{}\n\nVisible right now:\n{}", sight.hidden, sight.text);
+    let visible = if alone { &both } else { &sight.text };
+    let words = sight.page.as_ref().unwrap_or(visible);
     // Other scripts need more room for each letter.
     let plain = words.chars().filter(char::is_ascii).count();
     let most = if plain * 10 >= words.chars().count() * 9 {
@@ -353,7 +396,11 @@ fn see_body(sight: &Sight, eyes: Eyes) -> Value {
     } else {
         PAGE_TEXT / 3
     };
-    let text: String = words.chars().take(most).collect();
+    let mut text: String = words.chars().take(most).collect();
+    if !sight.hidden.is_empty() && !(alone && sight.page.is_none()) {
+        text += "\n\nAlso on this page, maybe not visible now:\n";
+        text.extend(sight.hidden.chars().take(HIDDEN));
+    }
     let picture = sight.shot.as_ref().filter(|_| eyes != Eyes::None);
     let rules = if picture.is_some() { SEE } else { SEE_WORDS };
     let text = format!(
@@ -552,7 +599,39 @@ impl Local {
     }
 }
 
+/// Can it sort a request? For the status, never next to a task.
+pub fn check_words(engine: &Arc<Engine>) -> Result<()> {
+    let sorted = Local::for_tests(engine)?.sort("fire up notepad")?;
+    (sorted.label == "open_app")
+        .then_some(())
+        .ok_or_else(wrong_answer)
+}
+
+/// Can it find a red square in a made-up picture?
+pub fn check_eyes(engine: &Arc<Engine>) -> Result<()> {
+    let local = Local::for_tests(engine)?;
+    let eyes = local.connection(START_WAIT)?.eyes;
+    let shot = crate::capture::red_square(1200, 800, (900, 600), 60)?;
+    let (x, y) = local.find(&shot, eyes, "click the red square")?;
+    (x.abs_diff(750) <= 60 && y.abs_diff(750) <= 60)
+        .then_some(())
+        .ok_or_else(wrong_answer)
+}
+
+fn wrong_answer() -> Error {
+    Error::failed("it runs, but its answer to a simple test was wrong.")
+}
+
 impl Local {
+    /// Esc and the user's mouse do not stop it, and it is not in the log of
+    /// requests.
+    fn for_tests(engine: &Arc<Engine>) -> Result<Self> {
+        Ok(Self {
+            net: Net::in_background(Arc::new(Gate::default()), TIMEOUT)?,
+            place: Place::Engine(Arc::clone(engine)),
+        })
+    }
+
     fn click_in(&self, shot: &Shot, eyes: Eyes, what: &str) -> Result<String> {
         let (x, y) = self.find(shot, eyes, what)?;
         Ok(json!({"action": "click", "x": x, "y": y}).to_string())
@@ -586,6 +665,15 @@ impl Brain for Local {
 
     fn see(&mut self, sight: &Sight, _: &mut dyn FnMut(Status)) -> Result<String> {
         let eyes = self.connection(START_WAIT)?.eyes;
+        // If Windows tells the text of the page, that is exact and quick. With
+        // a picture of an empty part, a small model only believes the picture.
+        let has_text = sight.page.is_some() || !sight.hidden.is_empty();
+        if has_text && !is_about_looks(&sight.question) {
+            let text = self.ask(&see_body(sight, Eyes::None))?;
+            if !text.is_empty() && !found_nothing(&text) {
+                return Ok(text);
+            }
+        }
         let text = self.ask(&see_body(sight, eyes))?;
         if text.is_empty() {
             return Err(self.net.odd_answer());
@@ -867,6 +955,7 @@ mod tests {
                 windows: vec!["Weather".into()],
                 text: String::new(),
                 page: Some(words.repeat(400)),
+                hidden: "a secret of this PC".into(),
                 shot: Some(capture::testing::picture(
                     vec![255; 1920 * 1080 * 4],
                     1920,
@@ -889,6 +978,34 @@ mod tests {
             let fake = fake(&[says(reply)]);
             assert!(local(&fake).sort("x").is_err(), "{reply}");
         }
+    }
+
+    #[test]
+    fn a_page_with_text_is_read_and_only_looked_at_if_needed() {
+        let sight = |question: &str| Sight {
+            question: question.into(),
+            text: "an empty part".into(),
+            hidden: "The box \"City\" contains: Delhi".into(),
+            shot: Some(capture::testing::picture(
+                vec![255; 100 * 100 * 4],
+                100,
+                100,
+            )),
+            ..Sight::default()
+        };
+        let see = |question: &str, replies: &[&str]| {
+            let replies: Vec<String> = replies.iter().map(|reply| says(reply)).collect();
+            let server = fake(&replies);
+            let answer = local(&server).see(&sight(question), &mut |_| {}).unwrap();
+            let requests = server.requests.lock().unwrap();
+            let pictures = requests.iter().map(|r| r.contains("image_url")).collect();
+            (answer, pictures)
+        };
+        let (answer, pictures): (String, Vec<bool>) = see("which city is written", &["Delhi."]);
+        assert_eq!((answer.as_str(), pictures), ("Delhi.", vec![false]));
+        let (answer, pictures) = see("who won", &["The page does not say that.", "A cat."]);
+        assert_eq!((answer.as_str(), pictures), ("A cat.", vec![false, true]));
+        assert_eq!(see("what color is the button", &["Red."]).1, [true]);
     }
 
     #[test]
@@ -990,6 +1107,7 @@ mod tests {
             windows: vec!["Google Chrome: Weather".into()],
             text: "Pune 31 degrees".into(),
             page: None,
+            hidden: "a secret of this PC".into(),
             shot: Some(capture::testing::shot(Default::default())),
         };
         assert_eq!(local.see(&sight, &mut |_| {}).unwrap(), "It is 31 degrees.");

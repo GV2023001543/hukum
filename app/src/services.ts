@@ -163,7 +163,7 @@ function build(start: Service): HTMLElement {
   }, keyName, moreKey, whose, submit("Add key"));
   more.append(
     make("b", "Keys"),
-    make("p", "If a key is refused or H Company has a problem with it, the next one goes on. At a limit Hukum waits. It never takes another key to get around a limit.", "soft"),
+    make("p", "The keys take turns. If one is refused, or H Company has a problem with it, the next one goes on. A rate limit counts for all keys together, and Hukum waits for it.", "soft"),
     keyList, addForm, permit,
   );
   const keyLine = (row: KeyRow, usable: boolean): HTMLElement => {

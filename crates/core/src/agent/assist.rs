@@ -164,14 +164,28 @@ impl Agent {
                 self.with_brains(text, target, brains, true)
             }
             Plan::Commands { list, sure } => {
-                self.run_list(&list, target, (!sure).then(|| text.to_string()))
+                self.name_unknown = false;
+                let orders = (!sure).then(|| text.to_string());
+                let result = self.run_list(&list, target, orders);
+                // Nothing was done yet, because the first name is not there. A
+                // model can look for it.
+                let nothing = self.budget.actions() == 0;
+                if !(self.name_unknown && nothing && result.is_err() && brains.any_ready()) {
+                    return result;
+                }
+                self.unknown = None;
+                self.with_brains(text, target, brains, false)
             }
             Plan::Look(scope) => self.see(text, scope, target, brains),
             // One word that nothing understands.
             _ if !helped && !text.contains(char::is_whitespace) => Err(exact
                 .err()
                 .unwrap_or_else(|| Error::failed("I did not understand that."))),
-            Plan::OnScreen => self.with_brains(text, target, brains, true),
+            // "Press alpha and then beta" is more than one step.
+            Plan::OnScreen => {
+                let one = intent::steps_here(text).is_none();
+                self.with_brains(text, target, brains, one)
+            }
             Plan::Task => self.with_brains(text, target, brains, false),
             Plan::Chat => self.answer(text, brains, false),
             Plan::Explain => self.answer(text, brains, true),
@@ -676,7 +690,7 @@ pub(super) fn order(cloud_first: bool) -> [Level; 2] {
     }
 }
 
-fn is_unsure(answer: &str) -> bool {
+pub(super) fn is_unsure(answer: &str) -> bool {
     let answer = answer.to_lowercase();
     ["not sure", "don't know", "do not know", "cannot answer"]
         .iter()

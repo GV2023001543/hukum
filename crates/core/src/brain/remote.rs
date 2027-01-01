@@ -188,8 +188,8 @@ impl Remote {
         Ok(())
     }
 
-    /// With the first key that works. If one does not, the next one follows,
-    /// each at most once.
+    /// The keys take turns. If one does not work, the next one follows, each
+    /// at most once.
     fn request(
         &self,
         path: &str,
@@ -242,7 +242,7 @@ impl Remote {
         for tries in 0..=retries {
             if let Some(book) = &self.book {
                 // Better to wait than to be refused.
-                let pause = book.wait(*number);
+                let pause = book.wait();
                 if pause > longest {
                     return Err(Error::failed(too_many(name)).into());
                 }
@@ -968,19 +968,33 @@ mod tests {
     }
 
     #[test]
+    fn requests_go_round_all_keys() {
+        let ok = good("{\"action\":\"wait\"}");
+        let fake = fake(&[&ok; 7]);
+        let mut remote = with_keys(&fake);
+        for _ in 0..7 {
+            assert!(ask(&mut remote).0.is_ok());
+        }
+        let round = ["first", "second", "third"];
+        let wanted: Vec<&str> = round.into_iter().cycle().take(7).collect();
+        assert_eq!(keys_used(&fake), wanted);
+    }
+
+    #[test]
     fn a_refused_key_hands_over_and_is_left_alone() {
         let ok = good("{\"action\":\"wait\"}");
         let fake = fake(&[&http("401 No", "", "Unauthorized"), &ok, &ok]);
         let mut remote = with_keys(&fake);
         assert_eq!(ask(&mut remote).1, 0, "no waiting for a wrong key");
         assert!(ask(&mut remote).0.is_ok());
-        assert_eq!(keys_used(&fake), ["first", "second", "second"]);
+        assert_eq!(keys_used(&fake), ["first", "second", "third"]);
         let book = remote.book.unwrap();
         assert_eq!(
             (book.health(1).state, book.health(2).state),
             ("bad", "good")
         );
-        assert_eq!(book.health(2).requests_today, 2);
+        let used = [1, 2, 3].map(|id| book.health(id).requests_today);
+        assert_eq!(used, [1, 1, 1]);
     }
 
     #[test]
@@ -991,7 +1005,7 @@ mod tests {
         let mut remote = with_keys(&fake);
         assert!(ask(&mut remote).0.is_ok());
         assert!(ask(&mut remote).0.is_ok());
-        assert_eq!(keys_used(&fake), ["first", "first", "second", "second"]);
+        assert_eq!(keys_used(&fake), ["first", "first", "second", "third"]);
         assert_eq!(remote.book.unwrap().health(1).state, "resting");
     }
 
@@ -1342,6 +1356,7 @@ mod tests {
             windows: vec!["Shop".into()],
             text: "Sale ends today".into(),
             page: Some("The secret end of the page".into()),
+            hidden: "a secret of this PC".into(),
             shot: Some(capture::testing::shot(region)),
         };
         let sent = |remote: &mut Remote, sight: &Sight, fake: &Fake| {

@@ -1479,6 +1479,68 @@ fn drawn_buttons() {
     t.finish();
 }
 
+/// Does the local AI do usual tasks itself, and right? The stand-in for the
+/// cloud only counts how often it is asked.
+#[test]
+#[ignore = "takes over the screen and needs the downloaded local AI"]
+fn local_first() {
+    use hukum_core::agent::Brains;
+    // What the page has to show then, or what the answer has to say.
+    const GOALS: [(&str, &str); 12] = [
+        (
+            "press the alpha button and then the beta button",
+            "Clicked Beta",
+        ),
+        ("fill in Pune as the city", "Pune"),
+        ("tick the checkbox and then click alpha", "Clicked Alpha"),
+        (
+            "scroll down and tell me what the page ends with",
+            "answer: the end",
+        ),
+        ("what buttons are on this page", "answer: alpha"),
+        ("click the button that is called beta", "Clicked Beta"),
+        (
+            "write Delhi in the city field and then press alpha",
+            "Delhi",
+        ),
+        ("go to the jump link and scroll back up", "Clicked Alpha"),
+        ("summarize this page", "answer: hukum"),
+        ("which city is written in the form", "answer: pune"),
+        ("select the city field and type Mumbai", "Mumbai"),
+        ("open calculator and work out 12 times 12", "answer: 144"),
+    ];
+    let (_engine, mut local) = local_model();
+    let mut t = chrome_window();
+    t.user(|u| u.yes_to = vec!["Alpha", "Beta", "Tick me", "City"]);
+    let mut screen = hukum_core::screen::Screen::new().unwrap();
+    let mut alone = 0;
+    for (goal, wanted) in GOALS {
+        window::activate(t.id).unwrap();
+        let mut cloud = Fake::new(Vec::new());
+        let start = Instant::now();
+        let brains = Brains {
+            local: Some(&mut local),
+            cloud: Some(&mut cloud),
+            ..Brains::default()
+        };
+        let result = t.agent.handle(goal, Some(t.id), brains);
+        let took = start.elapsed().as_secs_f32();
+        let asked = cloud.views.len();
+        alone += usize::from(asked == 0);
+        let who = if asked == 0 { "LOCAL" } else { "CLOUD" };
+        println!("  {who} {goal} ({took:.1} s)\n    => {result:?}");
+        let right = match wanted.strip_prefix("answer: ") {
+            Some(words) => result.is_ok() && format!("{result:?}").to_lowercase().contains(words),
+            None => result.is_ok() && screen.page_notes(t.id).unwrap().contains(wanted),
+        };
+        t.check(goal, right);
+        t.rearm();
+    }
+    println!("  {alone} of {} without the cloud", GOALS.len());
+    t.check("nothing needed the cloud", alone == GOALS.len());
+    t.finish();
+}
+
 /// Requests in Telugu and Hindi. The usual ones need no AI, the others are
 /// translated by the local one.
 #[test]

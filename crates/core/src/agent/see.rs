@@ -275,7 +275,7 @@ impl Agent {
     }
 
     /// What can be seen, and the window it is, unless it is the whole screen.
-    fn sight(
+    pub(super) fn sight(
         &mut self,
         question: &str,
         scope: Scope,
@@ -309,6 +309,10 @@ impl Agent {
             Some(_) => String::new(),
             None => words(&shot),
         };
+        let hidden = match &one {
+            Some(window) => self.screen.page_notes(window.id)?,
+            None => String::new(),
+        };
         let name = |w: &WindowInfo| match w.title.trim() {
             "" => w.exe.clone(),
             title => plain(title),
@@ -327,6 +331,7 @@ impl Agent {
             windows,
             text,
             page,
+            hidden,
             shot: Some(shot),
         };
         Ok((sight, one))

@@ -287,6 +287,11 @@ pub fn tidy(goal: &str, plan: Vec<Planned>, app_exists: &dyn Fn(&str) -> bool) -
         quotes.any(|quote| quote.trim() == text)
     };
     let mut plan = plan;
+    // Then it did not understand the request. Step by step is better.
+    let repeats = |step: &Planned| matches!(step, Planned::Type(text) | Planned::Write(text) if router::is_same_words(goal, text));
+    if plan.iter().any(repeats) {
+        return Vec::new();
+    }
     // "Press the login button and then save" is for the window in front. The
     // model likes to open a browser first.
     let clicks = |goal: &str| {
@@ -298,6 +303,25 @@ pub fn tidy(goal: &str, plan: Vec<Planned>, app_exists: &dyn Fn(&str) -> bool) -
         && let Some(first) = plan.iter().position(|s| matches!(s, Planned::Click(_)))
     {
         plan.drain(..first);
+    }
+    // "Write Delhi in the city field" is for the open window, not for Notepad.
+    let here = has_word(
+        goal,
+        &["field", "box", "checkbox", "button", "form", "link"],
+    );
+    let strays = |step: &Planned| match step {
+        Planned::Open(name) => {
+            let mut words = name.split_whitespace();
+            here && !words.any(|word| router::mentions(goal, word))
+        }
+        _ => false,
+    };
+    let wrong = |(at, step): (usize, &Planned)| {
+        // Before a click, the name that follows tells whether it is right.
+        strays(step) && !matches!(plan.get(at + 1), Some(Planned::Click(_)))
+    };
+    if plan.iter().enumerate().any(wrong) {
+        return Vec::new();
     }
     let mut out: Vec<Planned> = Vec::new();
     let mut plan = plan.into_iter().peekable();
@@ -552,6 +576,22 @@ mod tests {
         // The text must not go into another app.
         let plan = vec![open("Mail"), Planned::Type("Hi".into())];
         assert_eq!(tidy("send a hello", plan.clone(), &exists), plan);
+    }
+
+    #[test]
+    fn the_request_itself_is_never_typed() {
+        let other = vec![
+            Planned::Open("notepad".into()),
+            Planned::Type("Delhi".into()),
+        ];
+        assert!(tidy("write Delhi in the city field", other, &exists).is_empty());
+        let goal = "select the city field and type Mumbai";
+        assert!(tidy(goal, vec![Planned::Type(goal.into())], &exists).is_empty());
+        let right = vec![
+            Planned::Click("City".into()),
+            Planned::Type("Mumbai".into()),
+        ];
+        assert_eq!(tidy(goal, right.clone(), &exists), right);
     }
 
     #[test]

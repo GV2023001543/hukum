@@ -598,6 +598,16 @@ impl Agent {
                 snapshot: Box::new(snapshot),
             }),
             Match::None => {
+                // It may be further up or down.
+                if let Some(control) = router::hidden_control(name, &snapshot.controls) {
+                    self.screen.bring_into_view(&snapshot.controls[control])?;
+                    stop::sleep(Duration::from_millis(300))?;
+                    let snapshot = self.screen.read(target.id)?;
+                    if let Match::One(i) = router::match_control(name, &snapshot.controls) {
+                        let control = snapshot.controls[i].clone();
+                        return self.click_control(snapshot, control);
+                    }
+                }
                 if let Some(outcome) = self.click_drawn(target, name)? {
                     return Ok(outcome);
                 }

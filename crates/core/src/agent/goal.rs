@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use std::collections::HashSet;
 use std::sync::atomic::Ordering::SeqCst;
 
+use super::assist::is_unsure;
 use super::see::{Spot, changed};
 use super::{Agent, RESUME_LIMIT};
 use crate::apps;
@@ -16,6 +17,7 @@ use crate::capture::Shot;
 use crate::commands::Command;
 use crate::history::{Level, Summary};
 use crate::input;
+use crate::intent::{self, Scope};
 use crate::log;
 use crate::ocr::{self, Line};
 use crate::prompt::{Question, Request, Status};
@@ -34,6 +36,9 @@ const HISTORY: usize = 5;
 const LOCAL_ACTIONS: u32 = 10;
 /// Actions in a row that did not work.
 const MAX_FAILURES: u32 = 3;
+/// So often the local AI may try one action in another way. It knows what did
+/// not work, and that is quicker than another service.
+const LOCAL_TRIES: u32 = 2;
 /// With fewer controls than this, the window is read in a picture too.
 const FEW_CONTROLS: usize = 5;
 const MAX_KEYBOARD_TEXT: usize = 500;
@@ -290,8 +295,9 @@ impl Agent {
                         _ => Outcome::Unconfirmed(text),
                     });
                 }
-                // It did not work. One new look, then someone else's turn.
-                Ok(None) if goal.failures > 0 => {
+                // It did not work. A new look and another try, then someone
+                // else's turn.
+                Ok(None) if goal.failures > LOCAL_TRIES => {
                     return Err(Error::failed(
                         goal.history.last().cloned().unwrap_or_default(),
                     ));
@@ -308,6 +314,13 @@ impl Agent {
     /// not go as planned. The goal remembers what was done.
     fn by_plan(&mut self, goal: &mut Goal, brain: &mut dyn Brain) -> Result<Option<Outcome>> {
         let list = apps::known()?;
+        if let Some(steps) = intent::steps_here(&goal.text) {
+            let whole = goal.text.clone();
+            let result = self.step_by_step(goal, brain, &steps);
+            goal.text = whole;
+            goal.single = false;
+            return result;
+        }
         // "Open Notepad", then "write a poem": the poem belongs there.
         let front = goal.home.as_ref().map(|home| home.info.id);
         let place = self
@@ -350,6 +363,9 @@ impl Agent {
         let mut sure = true;
         let mut opened = false;
         for planned in &steps {
+            if let Planned::Look(question) = planned {
+                return self.read_answer(goal, brain, question);
+            }
             let writes = matches!(planned, Planned::Type(_) | Planned::Write(_));
             loop {
                 match self.do_planned(goal, brain, planned, opened && writes) {
@@ -373,6 +389,99 @@ impl Agent {
             }
             other => other,
         }))
+    }
+
+    /// Several steps in the open window, one after the other. A small model is
+    /// good at one step, and not at several.
+    fn step_by_step(
+        &mut self,
+        goal: &mut Goal,
+        brain: &mut dyn Brain,
+        steps: &[String],
+    ) -> Result<Option<Outcome>> {
+        let (mut done, mut sure) = (Vec::new(), true);
+        for step in steps {
+            self.plan_again()?;
+            goal.text.clone_from(step);
+            goal.single = true;
+            (goal.failures, goal.warned, goal.last) = (0, false, None);
+            (goal.look, goal.unknown) = (false, None);
+            let list = apps::known()?;
+            let exists = |name: &str| apps::choose(name, &list).is_ok();
+            let here = goal.home.as_ref().map(|home| home.info.id);
+            let exact = intent::sure(step, &exists).filter(|list| {
+                let simple = |c: &Command| {
+                    matches!(
+                        c,
+                        Command::Click(_)
+                            | Command::Type(_)
+                            | Command::Press(_)
+                            | Command::Scroll(_)
+                    )
+                };
+                list.len() == 1 && simple(&list[0])
+            });
+            let mut result = Err(Error::failed(""));
+            if let Some(command) = exact {
+                self.prompt.tell(&Status::Step(step.clone()));
+                self.declined = false;
+                result = self.dispatch(&command[0], here);
+                goal.done += u32::from(result.is_ok());
+            }
+            if matches!(result, Err(Error::Failed(_))) && !self.declined {
+                goal.unknown = self.unknown.take();
+                goal.look = goal.unknown.is_some();
+                self.plan_again()?;
+                result = self.work_once(goal, brain);
+            }
+            match result {
+                Ok(Outcome::Done(text)) => done.push(text),
+                Ok(Outcome::Unconfirmed(text)) => {
+                    sure = false;
+                    done.push(text);
+                }
+                Ok(other) => return Ok(Some(other)),
+                Err(Error::Failed(why)) if !self.declined => {
+                    goal.note(format!("{step}: did not work: {why}"));
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        goal.finished = true;
+        let text = done.join(" ");
+        Ok(Some(if sure {
+            Outcome::Done(text)
+        } else {
+            Outcome::Unconfirmed(text)
+        }))
+    }
+
+    /// Everything is done, and now the user wants to know something from the
+    /// screen. Reading is easier for the model than choosing an action.
+    fn read_answer(
+        &mut self,
+        goal: &mut Goal,
+        brain: &mut dyn Brain,
+        question: &str,
+    ) -> Result<Option<Outcome>> {
+        let window = goal.home.as_ref().map(|home| home.info.id);
+        if self.may_look.load(SeqCst) && window.is_some() {
+            let (sight, _) = self.sight(question, Scope::Window, window)?;
+            match brain.see(&sight, &mut |_| {}) {
+                Ok(answer) if !is_unsure(&answer) => {
+                    goal.finished = true;
+                    return Ok(Some(Outcome::Done(answer)));
+                }
+                Ok(_) | Err(Error::Failed(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        goal.note(format!(
+            "Only this is left: read the answer from the screen, then use done with it. The \
+             question: {question}"
+        ));
+        Ok(None)
     }
 
     /// One step of the plan. False: the model has to look at the screen.
@@ -431,13 +540,8 @@ impl Agent {
                 }
             }
             Planned::Search(_) | Planned::SearchOn(..) => json!(null),
-            Planned::Look(question) => {
-                goal.note(format!(
-                    "Only this is left: read the answer from the screen, then use done with it. \
-                     The question: {question}"
-                ));
-                return Ok(false);
-            }
+            // `by_plan` does this.
+            Planned::Look(_) => return Ok(false),
         };
         let step = match planned {
             Planned::Search(words) => Step::Open(Command::Search(words.clone())),
@@ -543,6 +647,21 @@ impl Agent {
                 return Ok(None);
             }
         };
+        if let Step::Type { text, .. } = &step
+            && router::is_same_words(&goal.text, text)
+        {
+            if goal.correction.is_some() {
+                return Err(Error::failed(
+                    "the AI only repeated your request, so I stopped.",
+                ));
+            }
+            goal.correction = Some(
+                "that is the whole request. Type only the words that belong into the text box, or \
+                 do the first part of the goal."
+                    .into(),
+            );
+            return Ok(None);
+        }
         goal.correction = None;
         let step = match step {
             Step::Type { text, into } => Step::Type {
@@ -565,12 +684,19 @@ impl Agent {
         }
         // Small models do not notice that they are finished.
         let what = describe(&step, &look);
-        let clicks = matches!(
-            step,
-            Step::Click(_) | Step::ClickWord(_) | Step::ClickAt(..)
-        );
-        if clicks && goal.last == Some((what.clone(), true)) && !router::wants_repeats(&goal.text) {
+        let at_the_end = || {
+            let last = goal.history.last();
+            last.is_some_and(|last| last.contains("Already at the"))
+        };
+        let once = match step {
+            Step::Click(_) | Step::ClickWord(_) | Step::ClickAt(..) | Step::Type { .. } => true,
+            Step::Wait => true,
+            Step::Scroll { .. } => at_the_end(),
+            _ => false,
+        };
+        if once && goal.last == Some((what.clone(), true)) && !router::wants_repeats(&goal.text) {
             if goal.warned {
+                goal.finished = true;
                 return self.finish(goal, &mut look, "").map(|end| {
                     let last = goal.history.last().cloned().unwrap_or_default();
                     end.or(Some(Outcome::Unconfirmed(last)))

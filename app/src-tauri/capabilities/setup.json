@@ -9,6 +9,7 @@
     "allow-models-state",
     "allow-local-status",
     "allow-local-retry",
+    "allow-local-parts",
     "allow-model-get",
     "allow-model-cancel",
     "allow-setup-seen",

@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde_json::{Value, json};
@@ -13,6 +13,7 @@ use super::{RATE, Said};
 use crate::brain::net::{self, Net};
 use crate::engine::{Connection, Engine};
 use crate::privacy::Gate;
+use crate::types::{Error, Result};
 
 /// The model writes this before the text. Given to it, it keeps to English.
 const ENGLISH: &str = "language English<asr_text>";
@@ -21,6 +22,8 @@ const TEXT: &str = "<asr_text>";
 /// half a second too.
 const BEFORE: f32 = 1.0;
 const TIMEOUT: Duration = Duration::from_secs(20);
+/// For an engine that had to end because there was too little memory.
+const WAIT: Duration = Duration::from_millis(1500);
 
 /// A text that is on its way.
 pub struct Reading(Receiver<Option<String>>);
@@ -40,10 +43,32 @@ pub fn read(engine: &Arc<Engine>, sound: &[f32], said: &Said, rest: &str) -> Rea
     let (answer, reading) = channel();
     let engine = Arc::clone(engine);
     std::thread::spawn(move || {
-        let connection = engine.connection(Duration::ZERO).ok();
-        let _ = answer.send(connection.and_then(|to| ask(&to, &body)));
+        let start = Instant::now();
+        let text = engine.connection(WAIT).ok().and_then(|to| ask(&to, &body));
+        if text.is_none() && start.elapsed() >= TIMEOUT {
+            // It hangs. A fresh one is ready in two seconds.
+            engine.restart();
+        }
+        let _ = answer.send(text);
     });
     Reading(reading)
+}
+
+/// "Open the calculator, please", by a computer voice. For a test.
+const SAMPLE: &[u8] = include_bytes!("check.wav");
+
+/// Does it understand a recording?
+pub fn check(engine: &Arc<Engine>) -> Result<()> {
+    let connection = engine.connection(WAIT)?;
+    let text = ask(&connection, &body(SAMPLE));
+    let text = text.ok_or_else(|| Error::failed("it does not answer."))?;
+    if text.to_lowercase().contains("calculator") {
+        Ok(())
+    } else {
+        Err(Error::failed(
+            "it runs, but it did not understand a simple recording.",
+        ))
+    }
 }
 
 /// The first text after a start is slow, so the engine reads some silence.

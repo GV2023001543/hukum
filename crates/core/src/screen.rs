@@ -177,7 +177,19 @@ impl Screen {
                 worker.page_text(target).ok().flatten()
             })?
             .flatten();
-        Ok(text.filter(|text| text.trim().chars().count() >= SHORT_PAGE))
+        Ok(text.filter(|text| !is_short(text)))
+    }
+
+    /// What the user wrote into the boxes of the page, and all text of a short
+    /// page, also what is not visible now.
+    pub fn page_notes(&mut self, target: WindowId) -> Result<String> {
+        let notes = self.run(READ_LIMIT, move |worker| {
+            let text = worker.page_text(target).ok().flatten();
+            let text = text.filter(|text| is_short(text)).unwrap_or_default();
+            let boxes = worker.page_boxes(target).unwrap_or_default();
+            [boxes, vec![text.trim().to_string()]].concat().join("\n")
+        })?;
+        Ok(notes.unwrap_or_default().trim().to_string())
     }
 
     pub fn click(&mut self, control: &Control, window: &WindowInfo) -> Result<Clicked> {
@@ -360,6 +372,10 @@ fn start_worker() -> Result<Sender<Job>> {
 }
 
 /// Lives on the UI Automation thread and is the only owner of its objects.
+fn is_short(text: &str) -> bool {
+    text.trim().chars().count() < SHORT_PAGE
+}
+
 struct Worker {
     automation: UIAutomation,
     /// Elements of the newest snapshot. Older IDs have expired.
@@ -535,6 +551,34 @@ impl Worker {
         };
         let range = page.get_pattern::<UITextPattern>()?.get_document_range()?;
         Ok(Some(range.get_text(PAGE_TEXT)?))
+    }
+
+    fn page_boxes(&self, target: WindowId) -> UiaResult<Vec<String>> {
+        const MOST: usize = 40;
+        let Some(page) = self.front_page(target)? else {
+            return Ok(Vec::new());
+        };
+        let is_box = self.automation.create_property_condition(
+            UIProperty::ControlType,
+            (uiautomation::types::ControlType::Edit as i32).into(),
+            None,
+        )?;
+        let boxes = page.find_all(TreeScope::Descendants, &is_box)?;
+        let line = |element: &UIElement| {
+            // If Windows cannot say, treat it as a password field.
+            if element.is_password().unwrap_or(true) {
+                return None;
+            }
+            let name = element.get_name().ok()?;
+            let value = element
+                .get_pattern::<UIValuePattern>()
+                .ok()?
+                .get_value()
+                .ok()?;
+            let value = if value.is_empty() { "(empty)" } else { &value };
+            Some(format!("The box \"{}\" contains: {value}", name.trim()))
+        };
+        Ok(boxes.iter().take(MOST).filter_map(line).collect())
     }
 
     fn front_page(&self, target: WindowId) -> UiaResult<Option<UIElement>> {

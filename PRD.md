@@ -506,8 +506,8 @@ the service that the user chose.
   "Do everything without asking". Private Mode stops every service in the cloud.
 - An answer from one company is never sent to another.
 - H Company can have several keys (`brain/accounts.rs`, asked for on 1 January
-  2027). Requests wait in one queue. A refused key or a server problem leads to
-  the next key. A rate limit or missing credit never does, and a limit counts for
+  2027). The keys take turns, and requests wait in one queue. A refused key or a
+  server problem leads to the next key. A rate limit or missing credit never does, and a limit counts for
   all keys together. H Company's conditions of June 2026 forbid several accounts
   for one person, so a key of another account needs the user's word that H
   Company allowed it. Health, use and limits are kept for each key in
@@ -570,6 +570,15 @@ English has to become more accurate. They were in version 0.3.0. The code is
   With too little space nothing is downloaded, and it goes on by itself later.
 - After it: whether the AI runs, on what, and how much memory it uses. If it
   stopped for good, there is a button to start it again.
+- "Works" is shown only after a real test: a request for the words, a recording
+  for the ears, a picture for the eyes (`parts.rs`). A part that does not answer
+  gets a fresh engine.
+- With little memory an engine gives back what it does not use. It ends only if
+  that is not enough for 45 seconds, speech after 20, and starts again by itself
+  or as soon as somebody asks.
+- Requests with several steps in the open window are split by fixed rules, and
+  the local AI does one step at a time. It may try a step three times before a
+  service is asked.
 - It stays loaded while Hukum runs. Only on battery it leaves the graphics card,
   after 20 minutes without work.
 

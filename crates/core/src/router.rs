@@ -164,6 +164,11 @@ pub fn says_click(orders: &str, name: &str) -> bool {
         })
 }
 
+/// Small models like to type the whole request instead of doing it.
+pub fn is_same_words(orders: &str, text: &str) -> bool {
+    spoken(orders) == spoken(text) && spoken(text).split_whitespace().nth(1).is_some()
+}
+
 /// "Click next three times", "delete all of them": the same action again is
 /// what the user wants.
 pub fn wants_repeats(orders: &str) -> bool {
@@ -238,6 +243,16 @@ pub fn names_site(orders: &str, url: &str) -> bool {
                 .trim_start_matches("www.");
             word.contains('.') && (host == word || host == format!("www.{word}"))
         })
+}
+
+/// The only control with exactly this name that is not visible now.
+pub fn hidden_control(query: &str, controls: &[Control]) -> Option<usize> {
+    let wanted = normalize(query);
+    let fits = |c: &Control| !c.visible && c.is_clickable() && normalize(&c.name) == wanted;
+    let mut found = (0..controls.len()).filter(|&i| fits(&controls[i]));
+    found
+        .next()
+        .filter(|_| !wanted.is_empty() && found.next().is_none())
 }
 
 /// Match a name against the controls of one snapshot. Returned numbers are
@@ -321,6 +336,11 @@ mod tests {
 
         assert!(wants_repeats("click next 3 times") && wants_repeats("skip two songs"));
         assert!(!wants_repeats("skip to the next song"));
+        assert!(is_same_words(
+            "Type Pune, then go on",
+            "type pune then go on"
+        ));
+        assert!(!is_same_words("type Pune", "Pune") && !is_same_words("hello", "hello"));
 
         assert!(says_name("skip to the next song", "Next song"));
         assert!(!says_name("play the song", "Play"), "by chance");

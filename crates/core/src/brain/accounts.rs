@@ -1,6 +1,6 @@
 //! More than one key for H Company. Each key has its own record: whether it
-//! works, how much it was used, and which limit it has. Requests wait in one
-//! queue.
+//! works, how much it was used, and which limit it has. The keys take turns,
+//! and requests wait in one queue.
 //!
 //! What H Company's rules say (read on 1 January 2027):
 //! - "La création ou l'utilisation de plusieurs Comptes par un même
@@ -143,6 +143,8 @@ struct Pages {
     records: BTreeMap<u32, Record>,
     /// When the last requests went out, with any key.
     recent: VecDeque<u64>,
+    /// The key of the last request. The next one begins after it.
+    last: Option<u32>,
     /// Who waits, in order.
     waiting: VecDeque<u64>,
     next_ticket: u64,
@@ -226,32 +228,34 @@ impl Book {
         Ok(turn)
     }
 
-    /// The first of these keys that may be asked, without those in `tried`.
-    /// If all have a problem, the first one gets another chance.
+    /// The next key whose turn it is, without those in `tried` and those with
+    /// a problem. If all have one, the next one gets another chance.
     pub fn choose(&self, keys: &[u32], tried: &[u32]) -> Option<u32> {
         let (pages, now) = (self.pages(), now());
         let usable = |id: &&u32| pages.records.get(id).is_none_or(|r| r.is_usable(now));
-        let left = || keys.iter().filter(|id| !tried.contains(id));
+        let last = keys.iter().position(|id| Some(*id) == pages.last);
+        let (before, after) = keys.split_at(last.map_or(0, |at| at + 1));
+        let left = || after.iter().chain(before).filter(|id| !tried.contains(id));
         let first = || left().next().filter(|_| tried.is_empty());
         left().find(usable).or_else(first).copied()
     }
 
     /// How long to wait before the next request with this key, so that the
-    /// service does not have to refuse it. Counts for all keys together.
-    pub fn wait(&self, id: u32) -> Duration {
-        self.wait_at(id, now())
+    /// service does not have to refuse it. Counts for all keys together, so
+    /// taking turns is no way around a limit.
+    pub fn wait(&self) -> Duration {
+        self.wait_at(now())
     }
 
-    fn wait_at(&self, id: u32, now: u64) -> Duration {
+    fn wait_at(&self, now: u64) -> Duration {
         let mut pages = self.pages();
         while pages.recent.front().is_some_and(|at| at + MINUTE <= now) {
             pages.recent.pop_front();
         }
         let told = pages.records.values().map(|r| r.limited_until).max();
-        let limit = pages.records.get(&id).and_then(|record| {
-            let counts = now < record.limit_seen + LIMIT_COUNTS;
-            record.per_minute.filter(|_| counts)
-        });
+        let known = pages.records.values();
+        let known = known.filter(|record| now < record.limit_seen + LIMIT_COUNTS);
+        let limit = known.filter_map(|record| record.per_minute).min();
         let full = limit.and_then(|limit| {
             let over = (pages.recent.len() + 1).checked_sub(limit.max(1) as usize)?;
             let at = over.checked_sub(1)?;
@@ -264,6 +268,7 @@ impl Book {
     pub fn sent(&self, id: u32) {
         let mut pages = self.pages();
         pages.recent.push_back(now());
+        pages.last = Some(id);
         let record = pages.records.entry(id).or_default().on(&today());
         record.requests += 1;
         record.all_requests += 1;
@@ -457,31 +462,53 @@ mod tests {
     }
 
     #[test]
+    fn the_keys_take_turns() {
+        let book = Book::at(None);
+        let keys = [1, 2, 3, 4];
+        let mut used = Vec::new();
+        for round in 0..10 {
+            if round == 5 {
+                book.answered(3, &answer(401));
+            }
+            let key = book.choose(&keys, &[]).unwrap();
+            book.sent(key);
+            used.push(key);
+        }
+        assert_eq!(
+            used,
+            [1, 2, 3, 4, 1, 2, 4, 1, 2, 4],
+            "without the broken one"
+        );
+        // A deleted key does not stop the others.
+        assert_eq!(book.choose(&[1, 2], &[]), Some(1));
+    }
+
+    #[test]
     fn a_limit_counts_for_all_keys_together() {
         let book = Book::at(None);
-        assert_eq!(book.wait(2), Duration::ZERO);
+        assert_eq!(book.wait(), Duration::ZERO);
         let limited = Answer {
             retry_after: Some(20),
             per_minute: Some(3),
             ..answer(429)
         };
         book.answered(1, &limited);
-        assert!(book.wait(2) >= Duration::from_secs(19), "no way around it");
+        assert!(book.wait() >= Duration::from_secs(19), "no way around it");
 
         // Later, with a known limit of 3, the fourth request waits.
         let later = now() + 100;
         for _ in 0..3 {
-            assert_eq!(book.wait_at(1, later), Duration::ZERO);
+            assert_eq!(book.wait_at(later), Duration::ZERO);
             book.pages().recent.push_back(later);
         }
-        assert_eq!(book.wait_at(1, later + 10), Duration::from_secs(50));
-        assert_eq!(book.wait_at(1, later + 60), Duration::ZERO);
+        assert_eq!(book.wait_at(later + 10), Duration::from_secs(50));
+        assert_eq!(book.wait_at(later + 60), Duration::ZERO);
         // The user may have a higher tier by now.
         let next_day = later + LIMIT_COUNTS;
         for _ in 0..9 {
             book.pages().recent.push_back(next_day);
         }
-        assert_eq!(book.wait_at(1, next_day), Duration::ZERO);
+        assert_eq!(book.wait_at(next_day), Duration::ZERO);
     }
 
     #[test]

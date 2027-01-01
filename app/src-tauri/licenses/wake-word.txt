@@ -1,5 +1,6 @@
 voice\hukum.onnx finds the word "Hukum". It was made for Hukum and contains
-no recordings. It learned from:
+no recordings. The short test recording in the program is a computer voice
+made with the CSTR VCTK Corpus. hukum.onnx learned from:
 
   Kokoro voices, by hexgrad           Apache License 2.0
     huggingface.co/hexgrad/Kokoro-82M

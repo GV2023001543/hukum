@@ -1364,13 +1364,89 @@ fn split(text: &str) -> Vec<(&str, &str)> {
     parts
 }
 
+/// What people do with something that is visible in a window.
+const ON_SCREEN: &[&str] = &[
+    "click", "press", "tap", "hit", "push", "select", "choose", "pick", "tick", "untick", "check",
+    "uncheck", "type", "enter", "write", "put", "fill", "scroll", "go to", "follow", "clear",
+];
+const THINGS: &[&str] = &[
+    "button", "link", "checkbox", "tab", "field", "box", "icon", "item",
+];
+
+/// "Tick the box and then click Alpha": the steps for the open window, each in
+/// the user's words. `None`: it is only one, or it needs more than that window.
+pub fn steps_here(text: &str) -> Option<Vec<String>> {
+    // What is in quotes may contain any word.
+    if text.contains(['"', '\u{201c}', '\u{201d}']) {
+        return None;
+    }
+    let mut steps: Vec<String> = Vec::new();
+    for (joint, part) in split(clean(text)) {
+        let part = part.trim_matches(is_edge);
+        let part = after_any(part, &["then", "and", "also"]).unwrap_or(part);
+        if part.is_empty() {
+            continue;
+        }
+        let verb = ON_SCREEN.iter().find(|verb| after(part, verb).is_some());
+        let ends = plain(part);
+        let is_thing = THINGS
+            .iter()
+            .any(|thing| ends.ends_with(&format!(" {thing}")));
+        match (verb, steps.last_mut()) {
+            (Some(&"write"), _) if !is_thing && !is_named_place(&ends) => return None,
+            (Some(_), _) => steps.push(part.to_string()),
+            // "Press the alpha button and then the beta button".
+            (None, Some(last)) if is_thing && after(part, "the").is_some() => {
+                let verb = ON_SCREEN.iter().find(|verb| after(last, verb).is_some())?;
+                steps.push(format!("{verb} {part}"));
+            }
+            // "Type bread and butter" is one step.
+            (None, Some(last)) if !has_second_verb(part) && after(last, "type").is_some() => {
+                last.push_str(joint);
+                last.push_str(part);
+            }
+            _ => return None,
+        }
+    }
+    (steps.len() > 1).then_some(steps)
+}
+
+/// "In the city field", and not a poem that somebody has to make up.
+fn is_named_place(text: &str) -> bool {
+    [" field", " box", " form"]
+        .iter()
+        .any(|place| text.contains(place))
+}
+
 /// "click on the Save button" is Save.
 fn click(text: &str) -> Option<Command> {
     const KEYS: &[&str] = &[
         "win", "windows", "alt", "ctrl", "control", "shift", "cmd", "command", "fn", "super",
         "option", "key", "keys", "delete", "del", "power",
     ];
-    let clicks = after_any(text, &["click", "click on", "tap", "tap on"]);
+    let clicks = after_any(text, &["click", "click on", "tap", "tap on"]).or_else(|| {
+        // "Go to the jump link".
+        let rest = after_any(text, &["go to", "follow"])?;
+        before(rest, "link").is_some().then_some(rest)
+    });
+    // "Select the city field", so that the keyboard is there.
+    let field = || {
+        let rest = after_any(
+            text,
+            &["select", "choose", "go to", "click", "click on", "click in"],
+        )?;
+        let rest = after(rest, "the").unwrap_or(rest).trim_matches(is_edge);
+        let name = before(rest, "text field").or_else(|| before(rest, "text box"));
+        let name = name
+            .or_else(|| before(rest, "field"))
+            .or_else(|| before(rest, "box"))?;
+        let name = name.trim_matches(is_edge);
+        let words = name.split_whitespace().count();
+        ((1..=3).contains(&words) && !has_second_verb(name)).then(|| name.to_string())
+    };
+    if let Some(name) = field() {
+        return Some(Command::Click(name));
+    }
     let presses = after_any(text, &["press", "press on", "hit", "push"]);
     let rest = clicks.or(presses)?;
     let words = plain(rest);
@@ -1386,6 +1462,18 @@ fn click(text: &str) -> Option<Command> {
         }
     }
     let mut name = after(rest, "the").unwrap_or(rest).trim_matches(is_edge);
+    // "The button that is called Beta".
+    for (at, _) in name.match_indices(' ') {
+        let (before, rest) = name.split_at(at);
+        let what = plain(before);
+        let what = what.strip_suffix(" that is").unwrap_or(&what);
+        let is_thing = ["button", "link", "icon", "tab", "checkbox", "one"].contains(&what);
+        let called = after_any(rest.trim(), &["called", "named", "labelled", "labeled"]);
+        if let (true, Some(called)) = (is_thing, called) {
+            name = called.trim_matches(is_edge);
+            break;
+        }
+    }
     for end in [
         "in this window",
         "in the window",
@@ -2556,14 +2644,56 @@ mod tests {
     }
 
     #[test]
+    fn steps_for_the_open_window_are_told_apart() {
+        for (text, steps) in [
+            (
+                "press the alpha button and then the beta button",
+                vec!["press the alpha button", "press the beta button"],
+            ),
+            (
+                "tick the checkbox and then click alpha",
+                vec!["tick the checkbox", "click alpha"],
+            ),
+            (
+                "write Delhi in the city field and then press alpha",
+                vec!["write Delhi in the city field", "press alpha"],
+            ),
+            (
+                "select the city field and type bread and butter",
+                vec!["select the city field", "type bread and butter"],
+            ),
+            (
+                "go to the jump link and scroll back up",
+                vec!["go to the jump link", "scroll back up"],
+            ),
+        ] {
+            assert_eq!(steps_here(text).unwrap(), steps, "{text}");
+        }
+        for text in [
+            "click alpha",
+            "open notepad and type hello",
+            "select the box and write a poem about rain",
+            "click save and close the window",
+            "type \"a and then press b\" and press enter",
+            "play music and then the radio button",
+        ] {
+            assert_eq!(steps_here(text), None, "{text}");
+        }
+    }
+
+    #[test]
     fn clicks_are_understood_and_keys_stay_keys() {
         for (text, name) in [
             ("click on the Save button", "Save"),
             ("press the Alpha button for me", "Alpha"),
             ("press next", "next"),
+            ("click the button that is called beta", "beta"),
+            ("click the link named Jump link", "Jump"),
             ("press the save button in this window", "save"),
             ("click Save and close", "Save and close"),
             ("click Save As", "Save As"),
+            ("select the city field", "city"),
+            ("click in the first name box", "first name"),
         ] {
             assert_eq!(commands(text), [Command::Click(name.into())], "{text}");
         }

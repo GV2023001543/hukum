@@ -102,7 +102,7 @@ npx tauri build          # the app and its installer
 The installer is then in `target\release\bundle\nsis`. GitHub builds the
 releases in the same way, see
 [release.yml](.github/workflows/release.yml). To publish a version, change it in
-`app/src-tauri/tauri.conf.json`, commit, and push a tag such as `v0.3.4`.
+`app/src-tauri/tauri.conf.json`, commit, and push a tag such as `v0.3.5`.
 
 The command line tool alone needs only Rust and the C++ Build Tools:
 
@@ -134,8 +134,9 @@ If you click or type in another window while Hukum works, it pauses and asks.
 
 Everything here runs on this computer, also in Private Mode. Hukum starts the
 local AI in the background, on the graphics card if there is one, and starts it
-again if it crashes. It uses about 1.7 GB of memory, and up to 2.6 GB of the graphics
-card. On battery it leaves the
+again if it crashes or hangs. After every start each part gets a small real task,
+and Settings shows the result. If other apps need memory, the local AI makes
+itself smaller and goes on. It uses up to 2.6 GB of the graphics card. On battery it leaves the
 graphics card after twenty minutes without work, and comes back as soon as you
 say "Hukum". With the battery saver on, it uses the processor.
 
@@ -204,9 +205,10 @@ goes to a cloud service. One on this PC still works. Models that Ollama runs in
 its own cloud are refused. "Remove" deletes the key and takes the consent back.
 
 H Company can have up to five keys. Settings shows for each one whether it works,
-its requests and tokens today, and its limit. If a key is refused or H Company
-has a problem, the next key goes on. At a rate limit Hukum waits as long as H
-Company says, and never takes another key instead. H Company's
+its requests and tokens today, and its limit. The keys take turns. If one is
+refused or H Company has a problem with it, the next one goes on, and the broken
+one rests. A rate limit counts for all keys together, and Hukum waits as long as
+H Company says. H Company's
 [conditions](https://www.hcompany.ai/cgv) allow each person only one account. So
 use further keys of the same account, and one of another account only if H Company
 allowed you that.

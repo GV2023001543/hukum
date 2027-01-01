@@ -108,6 +108,9 @@ pub struct Sight {
     /// The whole page instead, also what is further down. It never leaves
     /// this computer.
     pub page: Option<String>,
+    /// What is in the boxes, and parts of a short page that are not visible.
+    /// It never leaves this computer either.
+    pub hidden: String,
     pub shot: Option<Shot>,
 }
 

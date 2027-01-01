@@ -12,6 +12,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Modifiers, Shortcut};
 
+use crate::parts;
 use crate::prompt;
 use crate::worker::Job;
 use crate::{Hukum, Reply, glass, lock, said, stage};
@@ -204,6 +205,18 @@ pub struct LocalStatus {
 #[tauri::command]
 pub fn local_retry(hukum: State<Hukum>) {
     hukum.engine.try_again();
+    hukum.hearing.try_again();
+}
+
+#[tauri::command]
+pub fn local_parts(hukum: State<Hukum>) -> Vec<parts::Row> {
+    hukum.parts.rows()
+}
+
+/// "Test it now" in Settings.
+#[tauri::command]
+pub fn test_parts(hukum: State<Hukum>) {
+    hukum.parts.test_again();
 }
 
 #[tauri::command]

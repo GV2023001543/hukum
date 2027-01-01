@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-local-parts"
+description = "Enables the local_parts command without any pre-configured scope."
+commands.allow = ["local_parts"]
+
+[[permission]]
+identifier = "deny-local-parts"
+description = "Denies the local_parts command without any pre-configured scope."
+commands.deny = ["local_parts"]

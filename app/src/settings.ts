@@ -138,6 +138,7 @@ async function showLocal(): Promise<void> {
     : local.text;
   find("local-again").hidden = !local.problem;
 }
+find("local-test").addEventListener("click", () => void invoke("test_parts"));
 find("local-again").addEventListener("click", () => void invoke("local_retry").then(showLocal));
 setInterval(() => void showLocal(), 2000);
 

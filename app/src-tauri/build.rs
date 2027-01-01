@@ -17,6 +17,8 @@ fn main() {
         "settings",
         "local_status",
         "local_retry",
+        "local_parts",
+        "test_parts",
         "set_hotkey",
         "services",
         "set_service",

@@ -79,6 +79,12 @@ pub fn engine(what: &'static str) {
     tracing::info!(target: TARGET, what, "local AI");
 }
 
+/// Did a part of the local AI pass its test?
+pub fn part(part: &'static str, works: bool, took: Duration) {
+    let ms = took.as_millis() as u64;
+    tracing::info!(target: TARGET, part, works, ms, "test");
+}
+
 /// The engine for speech.
 pub fn hearing(what: &'static str) {
     tracing::info!(target: TARGET, what, "ears");

@@ -18,7 +18,9 @@ use windows::Win32::System::JobObjects::{
     SetInformationJobObject, TerminateJobObject,
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::ProcessStatus::{
+    EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 use crate::brain::net::Net;
@@ -42,6 +44,18 @@ const CARD_MEMORY: u64 = 800 * MB;
 /// Loading from a slow disk, and the first start on a graphics card.
 const LOAD_LIMIT: Duration = Duration::from_secs(90);
 const LOOK: Duration = Duration::from_millis(500);
+/// When other apps need memory, an engine that does nothing gives back what it
+/// does not need now. That is enough nearly always, and it goes on working.
+const SMALLER_AGAIN: Duration = Duration::from_secs(10);
+/// Only if there is still too little after this time, it ends. Speech first,
+/// because Hukum understands speech without it too.
+const STILL_LOW: Duration = Duration::from_secs(45);
+const STILL_LOW_SPEECH: Duration = Duration::from_secs(20);
+/// An engine can hang without ending. So it is asked now and then.
+const HEARTBEAT: Duration = Duration::from_secs(20);
+const MISSED_BEATS: u32 = 3;
+/// How long a question waits for a start after there was too little memory.
+const WAKE_LIMIT: Duration = Duration::from_secs(2);
 /// A graphics card with a model in it never sleeps, and that empties the
 /// battery. So after this time without work the model leaves it.
 const IDLE: Duration = Duration::from_secs(20 * 60);
@@ -161,7 +175,7 @@ struct Inner {
 impl Inner {
     fn use_now(&mut self) {
         self.last_use = Instant::now();
-        if self.status.state == State::Resting {
+        if matches!(self.status.state, State::Resting | State::LowMemory) {
             self.needed = true;
             self.retry = true;
         }
@@ -360,7 +374,8 @@ impl Engine {
 
     /// The connection, after waiting for a start that is going on.
     pub fn connection(&self, limit: Duration) -> Result<Connection> {
-        let end = Instant::now() + limit;
+        let begin = Instant::now();
+        let end = begin + limit;
         let mut inner = self.shared.lock();
         inner.use_now();
         self.shared.changed.notify_all();
@@ -373,7 +388,9 @@ impl Engine {
                 inner.status.state,
                 State::Starting | State::Resting | State::Off | State::Ready
             );
-            if !waiting || !inner.wanted || Instant::now() >= end {
+            // It tries again now, because somebody needs it.
+            let wakes = inner.status.state == State::LowMemory && begin.elapsed() < WAKE_LIMIT;
+            if !(waiting || wakes) || !inner.wanted || Instant::now() >= end {
                 return Err(Error::failed(explain(&inner.status.state)));
             }
             stop::check()?;
@@ -491,9 +508,10 @@ impl Supervisor {
             place(&cards(&self.exe), files)
         };
         // A model on the graphics card leaves the main memory again.
-        let needs = match place.card {
-            Some(_) => START_MEMORY,
-            None => files.size() + START_MEMORY,
+        let needs = match (&place.card, hears) {
+            (Some(_), _) => START_MEMORY,
+            (None, true) => files.size(),
+            (None, false) => files.size() + START_MEMORY,
         };
         if free_memory() < needs {
             self.shared.set(State::LowMemory);
@@ -507,7 +525,8 @@ impl Supervisor {
             }
             End::LowMemory => {
                 self.shared.set(State::LowMemory);
-                Duration::from_secs(30)
+                // Not both engines at the same moment.
+                Duration::from_secs(if hears { 40 } else { 15 })
             }
             End::Crashed => self.after_crash(files),
         }
@@ -585,6 +604,16 @@ impl Supervisor {
             self.card_crashes += usize::from(on_card);
         }
         end
+    }
+
+    /// Is the server still there and able to talk?
+    fn answers(&self) -> bool {
+        let connection = self.shared.lock().connection.clone();
+        let Some(to) = connection else { return true };
+        let net = Net::in_background(Arc::new(Gate::default()), Duration::from_secs(5));
+        let address = format!("{}health", to.base);
+        net.and_then(|net| net.send(&address, None, &[], &mut || {}))
+            .is_ok_and(|answer| answer.status == 200)
     }
 
     fn why(&self, child: &mut Child) -> End {
@@ -691,7 +720,15 @@ impl Supervisor {
     }
 
     fn watch(&mut self, child: &mut Child, files: Files, on_card: bool, was_saving: bool) -> End {
-        let mut low = 0;
+        let mut low: Option<Instant> = None;
+        let mut smaller = Instant::now();
+        let still_low = match self.shared.work {
+            Work::Think => STILL_LOW,
+            Work::Hear => STILL_LOW_SPEECH,
+        };
+        // Loading needs much that the work does not need.
+        make_smaller(child);
+        let (mut beat, mut missed) = (Instant::now(), 0);
         loop {
             if !matches!(child.try_wait(), Ok(None)) {
                 return self.why(child);
@@ -717,14 +754,26 @@ impl Supervisor {
             if idle && was_saving && !power.saving {
                 return End::Asked;
             }
-            // Other apps need the memory more. Twice, because it jumps.
-            low = if free_memory() < LOW_MEMORY {
-                low + 1
-            } else {
-                0
-            };
-            if low >= 6 {
-                return End::LowMemory;
+            // Other apps need the memory more.
+            if free_memory() >= LOW_MEMORY {
+                low = None;
+            } else if !at_work {
+                let since = *low.get_or_insert_with(Instant::now);
+                if since.elapsed() > still_low {
+                    return End::LowMemory;
+                }
+                if smaller.elapsed() > SMALLER_AGAIN {
+                    smaller = Instant::now();
+                    make_smaller(child);
+                }
+            }
+            if beat.elapsed() > HEARTBEAT && !at_work {
+                beat = Instant::now();
+                missed = if self.answers() { 0 } else { missed + 1 };
+                if missed >= MISSED_BEATS {
+                    log::engine("hangs");
+                    return End::Crashed;
+                }
             }
             self.shared.lock().status.memory = memory_of(child) / MB;
             self.shared.rest(LOOK);
@@ -787,6 +836,12 @@ fn memory() -> Option<MEMORYSTATUSEX> {
 /// Memory that is free right now, in bytes.
 pub fn free_memory() -> u64 {
     memory().map_or(u64::MAX, |status| status.ullAvailPhys)
+}
+
+/// Windows takes back the memory that the program does not use right now. What
+/// it needs later comes back by itself.
+fn make_smaller(child: &Child) {
+    let _ = unsafe { EmptyWorkingSet(HANDLE(child.as_raw_handle())) };
 }
 
 fn memory_of(child: &Child) -> u64 {
