@@ -26,7 +26,7 @@ use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTAT
 use crate::brain::net::Net;
 use crate::keys::Key;
 use crate::log;
-use crate::models::Set;
+use crate::models::{self, Set};
 use crate::privacy::Gate;
 use crate::stop;
 use crate::tongue;
@@ -39,8 +39,15 @@ const MB: u64 = 1 << 20;
 /// other apps come first.
 const START_MEMORY: u64 = 600 * MB;
 const LOW_MEMORY: u64 = 350 * MB;
-/// Besides the model itself, on the graphics card.
+/// Besides the model itself, on the graphics card. Holo is measured: 1130 MB
+/// with its files of 790 MB.
 const CARD_MEMORY: u64 = 800 * MB;
+const CARD_MEMORY_HOLO: u64 = 400 * MB;
+/// Two engines that look for room on the card at the same moment would both
+/// take the same room.
+static STARTING: Mutex<()> = Mutex::new(());
+/// The one that thinks goes first, because everything needs it.
+const AFTER_YOU: Duration = Duration::from_millis(1500);
 /// Loading from a slow disk, and the first start on a graphics card.
 const LOAD_LIMIT: Duration = Duration::from_secs(90);
 const LOOK: Duration = Duration::from_millis(500);
@@ -50,6 +57,7 @@ const SMALLER_AGAIN: Duration = Duration::from_secs(10);
 /// Only if there is still too little after this time, it ends. Speech first,
 /// because Hukum understands speech without it too.
 const STILL_LOW: Duration = Duration::from_secs(45);
+const STILL_LOW_SIGHT: Duration = Duration::from_secs(30);
 const STILL_LOW_SPEECH: Duration = Duration::from_secs(20);
 /// An engine can hang without ending. So it is asked now and then.
 const HEARTBEAT: Duration = Duration::from_secs(20);
@@ -140,6 +148,8 @@ pub type Pick = fn() -> Option<&'static Set>;
 struct Files {
     set: &'static Set,
     eyes: bool,
+    /// Room on the card besides the files.
+    room: u64,
 }
 
 impl Files {
@@ -196,6 +206,8 @@ enum Work {
     /// Speech to text, always on the processor. Seen on a card with 4 GB: if
     /// both are on it, the engine stops.
     Hear,
+    /// Looks at the screen and decides the next action there.
+    See,
 }
 
 impl Shared {
@@ -221,6 +233,7 @@ impl Shared {
             match self.work {
                 Work::Think => log::engine(word),
                 Work::Hear => log::hearing(word),
+                Work::See => log::seeing(word),
             }
             inner.status.state = state;
             self.changed.notify_all();
@@ -258,6 +271,11 @@ impl Engine {
     /// The engine for speech. `pick` gives a model that hears.
     pub fn start_hearing(folder: PathBuf, pick: Pick, warm_up: WarmUp) -> Self {
         Self::launch(folder, pick, warm_up, IDLE, power, Work::Hear)
+    }
+
+    /// The engine for the screen. `pick` gives a model that sees.
+    pub fn start_seeing(folder: PathBuf, pick: Pick, warm_up: WarmUp) -> Self {
+        Self::launch(folder, pick, warm_up, IDLE, power, Work::See)
     }
 
     /// Tests use another time and pretend to be on battery.
@@ -465,6 +483,9 @@ enum End {
 
 impl Supervisor {
     fn run(&mut self) {
+        if self.shared.work == Work::See && !self.shared.rest(AFTER_YOU) {
+            return;
+        }
         loop {
             let (wanted, quit, rests) = {
                 let inner = self.shared.lock();
@@ -502,6 +523,8 @@ impl Supervisor {
     fn start(&mut self, files: Files) -> Duration {
         let saving = (self.power)().saving;
         let hears = self.shared.work == Work::Hear;
+        // Until it is loaded.
+        let turn = (!hears).then(|| STARTING.lock().unwrap_or_else(|broken| broken.into_inner()));
         let place = if self.card_crashes >= 2 || saving || hears {
             place("", files)
         } else {
@@ -517,7 +540,7 @@ impl Supervisor {
             self.shared.set(State::LowMemory);
             return Duration::from_secs(10);
         }
-        match self.run_once(files, &place, saving) {
+        match self.run_once(files, &place, saving, turn) {
             End::Asked => Duration::ZERO,
             End::Idle => {
                 self.shared.set(State::Resting);
@@ -525,8 +548,12 @@ impl Supervisor {
             }
             End::LowMemory => {
                 self.shared.set(State::LowMemory);
-                // Not both engines at the same moment.
-                Duration::from_secs(if hears { 40 } else { 15 })
+                // Not all engines at the same moment.
+                Duration::from_secs(match self.shared.work {
+                    Work::Think => 15,
+                    Work::See => 25,
+                    Work::Hear => 40,
+                })
             }
             End::Crashed => self.after_crash(files),
         }
@@ -535,7 +562,14 @@ impl Supervisor {
     fn files(&self) -> Option<Files> {
         (self.pick)().map(|set| Files {
             set,
-            eyes: set.eyes.is_ready(),
+            // If Holo is here, the other model does not need eyes.
+            eyes: set.eyes.is_ready()
+                && (self.shared.work != Work::Think || models::seeing().is_none()),
+            room: if self.shared.work == Work::See {
+                CARD_MEMORY_HOLO
+            } else {
+                CARD_MEMORY
+            },
         })
     }
 
@@ -563,7 +597,13 @@ impl Supervisor {
         Duration::from_secs(3600)
     }
 
-    fn run_once(&mut self, files: Files, place: &Place, saving: bool) -> End {
+    fn run_once(
+        &mut self,
+        files: Files,
+        place: &Place,
+        saving: bool,
+        turn: Option<MutexGuard<()>>,
+    ) -> End {
         self.shared.set(State::Starting);
         self.shared.lock().needed = false;
         let Some((mut child, connection)) = self.launch(files, place) else {
@@ -577,7 +617,9 @@ impl Supervisor {
             inner.status.on_graphics_card = on_card;
             inner.status.pid = Some(child.id());
         }
-        let end = if self.load(&mut child, &connection) {
+        let loaded = self.load(&mut child, &connection);
+        drop(turn);
+        let end = if loaded {
             {
                 let mut inner = self.shared.lock();
                 inner.connection = Some(connection);
@@ -649,6 +691,8 @@ impl Supervisor {
             // Translating is the fourth.
             .args(match self.shared.work {
                 Work::Hear => ["--parallel", "1", "--ctx-size", "2048"],
+                // A picture is about 1800, and the list of controls 1000.
+                Work::See => ["--parallel", "1", "--ctx-size", "12288"],
                 Work::Think if tongue::OFFERED => ["--parallel", "4", "--ctx-size", "32768"],
                 Work::Think => ["--parallel", "3", "--ctx-size", "24576"],
             })
@@ -677,7 +721,7 @@ impl Supervisor {
             .creation_flags(match self.shared.work {
                 // The user waits for it.
                 Work::Hear => CREATE_NO_WINDOW,
-                Work::Think => CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY,
+                Work::Think | Work::See => CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY,
             })
             .spawn()
             .ok()?;
@@ -724,6 +768,7 @@ impl Supervisor {
         let mut smaller = Instant::now();
         let still_low = match self.shared.work {
             Work::Think => STILL_LOW,
+            Work::See => STILL_LOW_SIGHT,
             Work::Hear => STILL_LOW_SPEECH,
         };
         // Loading needs much that the work does not need.
@@ -886,7 +931,7 @@ fn cards(exe: &Path) -> String {
 
 /// Everything on the card, or only the words, or nothing.
 fn place(list: &str, files: Files) -> Place {
-    let card = |size: u64| choose_card(list, (size + CARD_MEMORY) / MB);
+    let card = |size: u64| choose_card(list, (size + files.room) / MB);
     if let Some(card) = card(files.size()) {
         return Place {
             card: Some(card),
@@ -963,7 +1008,6 @@ pub fn check_computer() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models;
 
     #[test]
     fn only_a_real_graphics_card_with_enough_memory_is_used() {
@@ -992,6 +1036,7 @@ mod tests {
         let files = Files {
             set: &models::NORMAL,
             eyes: true,
+            room: CARD_MEMORY,
         };
         let on = |free: u64| {
             let list = format!("Vulkan1: NVIDIA GeForce GTX (4000 MiB, {free} MiB free)");

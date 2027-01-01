@@ -46,6 +46,7 @@ pub fn run(app: AppHandle, hukum: State<Hukum>, text: String) -> Reply<()> {
         return Err("Type what you want, such as: open notepad".into());
     }
     hukum.mouth.stop();
+    stage::watch(&app);
     hukum.start(Job::Run {
         text,
         target: stage::target(),
@@ -199,13 +200,35 @@ pub struct LocalStatus {
     restarts: u32,
     /// It stopped, and does not go on without help.
     problem: bool,
+    /// The model that looks at the screen, if it has one of its own.
+    sight: Option<Sight>,
+}
+
+#[derive(Serialize)]
+pub struct Sight {
+    text: String,
+    ready: bool,
+    title: &'static str,
+    memory: u64,
+    on_graphics_card: bool,
+    restarts: u32,
+}
+
+fn sight_of(status: &engine::Status) -> Option<Sight> {
+    (status.state != engine::State::Missing).then(|| Sight {
+        text: said(Error::failed(engine::explain(&status.state))),
+        ready: status.state == engine::State::Ready,
+        title: status.title,
+        memory: status.memory,
+        on_graphics_card: status.on_graphics_card,
+        restarts: status.restarts,
+    })
 }
 
 /// "Start it again" in Settings.
 #[tauri::command]
 pub fn local_retry(hukum: State<Hukum>) {
-    hukum.engine.try_again();
-    hukum.hearing.try_again();
+    hukum.try_again();
 }
 
 #[tauri::command]
@@ -222,6 +245,7 @@ pub fn test_parts(hukum: State<Hukum>) {
 #[tauri::command]
 pub fn local_status(hukum: State<Hukum>) -> LocalStatus {
     let status = hukum.engine.status();
+    let sight = hukum.sight.status();
     LocalStatus {
         text: said(Error::failed(engine::explain(&status.state))),
         ready: status.state == engine::State::Ready,
@@ -234,6 +258,7 @@ pub fn local_status(hukum: State<Hukum>) -> LocalStatus {
             status.state,
             engine::State::Failed(_) | engine::State::LowMemory | engine::State::Damaged
         ),
+        sight: sight_of(&sight),
     }
 }
 

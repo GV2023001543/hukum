@@ -62,13 +62,19 @@ pub(super) fn changed() -> Error {
 impl Agent {
     /// A picture of the window, if the user allows that. They can see it
     /// happen. `None`: the controls have to be enough.
-    pub(super) fn take_picture(&mut self, id: WindowId) -> Result<Option<Shot>> {
+    /// With its menus, it is only for the AI on this PC.
+    pub(super) fn take_picture(&mut self, id: WindowId, menus: bool) -> Result<Option<Shot>> {
         if !self.may_look.load(SeqCst) {
             return Ok(None);
         }
         self.prompt
             .tell(&Status::Looking(window::visible_bounds(id)));
-        match capture::window(id) {
+        let shot = if menus {
+            capture::with_menus(id)
+        } else {
+            capture::window(id)
+        };
+        match shot {
             Ok(shot) => {
                 self.watches = true;
                 Ok(Some(shot))
@@ -93,7 +99,7 @@ impl Agent {
         target: &WindowInfo,
         name: &str,
     ) -> Result<Option<Outcome>> {
-        let Some(shot) = self.take_picture(target.id)? else {
+        let Some(shot) = self.take_picture(target.id, false)? else {
             return Ok(None);
         };
         let lines = ocr::read(&shot);
@@ -141,7 +147,7 @@ impl Agent {
         spot: Spot,
     ) -> Result<Outcome> {
         let (x, y) = spot.center();
-        let same_window = |id| window::visible_bounds(id).is_near(&shot.region, 0);
+        let same_window = |id| window::visible_bounds(id).is_near(&shot.window, 0);
         let mut before = self.screen.read(target.id)?;
         if !same_window(target.id) {
             return Err(changed());
@@ -165,6 +171,9 @@ impl Agent {
         verdict = safety::with_question(verdict, &name, &question_at(&before, lines, x, y));
         if on.is_some() && self.said_to_click(&name) {
             verdict = verdict.named_by_user();
+        }
+        if under.iter().any(|c| self.is_unasked(&before, c)) {
+            verdict = verdict.unasked();
         }
         if on.is_none() {
             // Words cannot say where it is.

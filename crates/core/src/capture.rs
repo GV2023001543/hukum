@@ -47,6 +47,8 @@ pub struct Shot {
     pub height: u32,
     /// The part of the screen in the picture, in real pixels.
     pub region: Bounds,
+    /// Where the window was. Its menus can be larger.
+    pub window: Bounds,
     /// Picture size divided by screen size.
     pub scale: f64,
     pub monitor: isize,
@@ -92,8 +94,21 @@ impl Change {
     }
 
     /// Without the places that also changed by themselves, such as a video.
-    pub fn without(mut self, restless: &Change) -> Self {
-        if self.columns != restless.columns || self.tiles.len() != restless.tiles.len() {
+    pub fn without(self, restless: &Change) -> Self {
+        if self.columns != restless.columns {
+            return self;
+        }
+        self.without_tiles(&restless.tiles_changed())
+    }
+
+    /// For each tile, row by row, whether something in it is different.
+    pub fn tiles_changed(&self) -> Vec<bool> {
+        self.tiles.iter().map(|count| *count > 0).collect()
+    }
+
+    /// Without these tiles and the ones next to them.
+    pub fn without_tiles(mut self, restless: &[bool]) -> Self {
+        if self.tiles.len() != restless.len() {
             return self;
         }
         let (columns, rows) = (
@@ -108,7 +123,7 @@ impl Change {
                     let (x, y) = (x + dx, y + dy);
                     (0..columns).contains(&x)
                         && (0..rows).contains(&y)
-                        && restless.tiles[(y * columns + x) as usize] > 0
+                        && restless[(y * columns + x) as usize]
                 })
             });
             if moves {
@@ -119,11 +134,20 @@ impl Change {
     }
 
     /// Only the changes at this place on the screen.
-    pub fn within(mut self, place: &Bounds) -> Self {
+    pub fn within(self, place: &Bounds) -> Self {
+        self.only(|tile| tile.overlaps(place))
+    }
+
+    /// Only the changes outside of this place on the screen.
+    pub fn outside(self, place: &Bounds) -> Self {
+        self.only(|tile| !tile.overlaps(place))
+    }
+
+    fn only(mut self, keep: impl Fn(&Bounds) -> bool) -> Self {
         let columns = self.columns as usize;
         for at in 0..self.tiles.len() {
             let (x, y) = (at % columns, at / columns);
-            if !self.tiles_at(x, y, x + 1, y + 1).overlaps(place) {
+            if self.tiles[at] > 0 && !keep(&self.tiles_at(x, y, x + 1, y + 1)) {
                 self.tiles[at] = 0;
             }
         }
@@ -222,6 +246,7 @@ impl Shot {
             width: pixels.width,
             height: pixels.height,
             region,
+            window: region,
             scale: 1.0,
             monitor,
             dpi,
@@ -462,6 +487,46 @@ pub fn window(id: WindowId) -> Result<Shot> {
     Shot::new(frame, region, window::monitor(id), window::dpi(id)).ok_or_else(failed)
 }
 
+/// The window with its open menus. They are windows of their own, so `window`
+/// does not show them. Other windows can be in this picture too, so it is only
+/// for the AI on this PC.
+pub fn with_menus(id: WindowId) -> Result<Shot> {
+    let place = window::visible_bounds(id);
+    let menus: Vec<Bounds> = window::owned_by(id)
+        .into_iter()
+        .map(window::visible_bounds)
+        .filter(|menu| !menu.is_empty())
+        .collect();
+    if menus.is_empty() {
+        return window(id);
+    }
+    let failed = || Error::failed("I could not take a picture of the window. Try again.");
+    let screen = window::screen_bounds(window::monitor(id)).ok_or_else(failed)?;
+    let all = menus.iter().fold(place, |all, menu| Bounds {
+        left: all.left.min(menu.left),
+        top: all.top.min(menu.top),
+        right: all.right.max(menu.right),
+        bottom: all.bottom.max(menu.bottom),
+    });
+    let region = Bounds {
+        left: all.left.max(screen.left),
+        top: all.top.max(screen.top),
+        right: all.right.min(screen.right),
+        bottom: all.bottom.min(screen.bottom),
+    };
+    let mut shot = {
+        let _unseen = window::Unseen::ours();
+        visible(region)
+    }
+    .ok_or_else(failed)?;
+    shot.window = place;
+    shot.monitor = window::monitor(id);
+    shot.dpi = window::dpi(id);
+    shot.whole_screen = true;
+    shot.draw(MAX_SIDE).ok_or_else(failed)?;
+    Ok(shot)
+}
+
 /// Everything that can be seen on one screen, without Hukum's own windows.
 /// Only for the AI on this PC.
 pub fn screen(monitor: isize) -> Result<Shot> {
@@ -613,6 +678,7 @@ pub(crate) mod testing {
             width: 1,
             height: 1,
             region,
+            window: region,
             scale: 1.0,
             monitor: 1,
             dpi: 96,

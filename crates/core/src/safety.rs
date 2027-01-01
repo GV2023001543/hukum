@@ -37,6 +37,9 @@ impl Verdict {
     const SENDS_OR_DELETES: Self =
         Self::sensitive("It may send or delete something, and that cannot be taken back.");
 
+    const UNASKED: Self =
+        Self::sensitive("You did not ask to change or close this. The AI chose it.");
+
     /// A page the user did not name. Its address could carry private text.
     pub const UNASKED_SITE: Self =
         Self::high("You did not name this web page in your command. The AI chose it.");
@@ -75,6 +78,12 @@ impl Verdict {
     /// Sending, deleting and so on still count as High.
     pub fn named_by_user(self) -> Self {
         if self.unclear { Self::MEDIUM } else { self }
+    }
+
+    /// The AI wants to change or close something that the user did not ask for.
+    /// That is asked, whatever the settings are.
+    pub fn unasked(self) -> Self {
+        self.or_worse(Self::UNASKED)
     }
 
     fn or_worse(self, other: Self) -> Self {
@@ -233,20 +242,26 @@ const SENSITIVE_CLICKS: &[&str] = &[
     "tamper protection",
     "windows security",
     "defender",
-];
-
-const HIGH_CLICKS: &[&str] = &[
-    "install",
+    // These end everything that is open, and what was not saved is lost. Seen
+    // with Holo: it should show the mouse settings, and pressed "Restart now"
+    // in Windows Update. The setting that nothing asks did not stop it.
+    "restart",
+    "reboot",
+    "shut down",
+    "shutdown",
+    "power off",
+    "turn off your pc",
+    "hibernate",
     "sign out",
     "log out",
     "logout",
     "log off",
+];
+
+const HIGH_CLICKS: &[&str] = &[
+    "install",
     "sign in",
     "log in",
-    "shut down",
-    "shutdown",
-    "restart",
-    "power off",
     "yes",
     "confirm",
     "allow",
@@ -515,6 +530,42 @@ pub fn click_risk(window: &WindowInfo, control: &Control) -> Verdict {
         return Verdict::MEDIUM;
     }
     Verdict::unclear("I do not know what this does.")
+}
+
+/// What a click can do besides going somewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    /// It changes how Windows works, and stays like that.
+    Setting,
+    /// The window goes away, with what is in it.
+    Close,
+}
+
+/// Seen with Holo: it should search the settings for "night light", clicked
+/// the first thing that was similar, and Windows was dark.
+pub fn effect(window: &WindowInfo, control: &Control, parent: Option<&Control>) -> Option<Effect> {
+    let settings = window.exe == "systemsettings.exe"
+        || (window.exe == "applicationframehost.exe" && window.title == "Settings");
+    let kind = control.kind.as_str();
+    let in_a_choice = parent.is_some_and(|p| p.kind == "ComboBox");
+    let changes = matches!(kind, "CheckBox" | "RadioButton" | "ComboBox" | "Slider")
+        // "Dark" in "Choose your mode".
+        || in_a_choice
+        || control.class_name.contains("ComboBoxItem")
+        || control.can(Ability::Toggle);
+    if settings && changes {
+        Some(Effect::Setting)
+    } else if control.automation_id == "Close"
+        // Chrome and Edge: of the tab, and of the window.
+        || matches!(
+            control.class_name.as_str(),
+            "TabCloseButton" | "WindowsCaptionButton"
+        ) && button_name(&control.name) == "close"
+    {
+        Some(Effect::Close)
+    } else {
+        None
+    }
 }
 
 /// Blocked clicks are errors. High-risk ones come back for approval.
@@ -1043,6 +1094,69 @@ mod tests {
             click_risk(&calculator, &control(0, "Button", "Seven")).risk,
             Risk::Low
         );
+    }
+
+    #[test]
+    fn nothing_ends_the_session_without_a_question() {
+        let settings = window(
+            "applicationframehost.exe",
+            "ApplicationFrameWindow",
+            "Settings",
+        );
+        for name in [
+            "Restart now",
+            "Update and restart",
+            "Restart",
+            "Shut down",
+            "Sign out",
+            "Log off",
+            "Reboot",
+            "Hibernate",
+        ] {
+            for kind in ["Button", "MenuItem", "ListItem", "Hyperlink"] {
+                let verdict = check_click(&settings, &control(0, kind, name)).unwrap();
+                assert!(verdict.clear(true).is_none(), "{name} {kind}");
+                assert!(verdict.allowed_by_setting().is_none(), "{name} {kind}");
+                let named = verdict.named_by_user();
+                assert!(named.allowed_by_setting().is_none(), "{name} {kind}");
+            }
+            let drawn = Drawn {
+                on: Some(name),
+                near: &[],
+            };
+            let verdict = check_place(&settings, &[], drawn).unwrap();
+            assert!(verdict.allowed_by_setting().is_none(), "drawn {name}");
+        }
+    }
+
+    #[test]
+    fn it_is_known_what_changes_windows() {
+        let settings = window(
+            "applicationframehost.exe",
+            "ApplicationFrameWindow",
+            "Settings",
+        );
+        let mode = control(0, "ComboBox", "Choose your mode");
+        assert_eq!(effect(&settings, &mode, None), Some(Effect::Setting));
+        assert_eq!(effect(&notepad(), &mode, None), None);
+        let mut toggle = control(0, "Button", "Bluetooth");
+        assert_eq!(effect(&settings, &toggle, None), None);
+        toggle.abilities.push(Ability::Toggle);
+        assert_eq!(effect(&settings, &toggle, None), Some(Effect::Setting));
+        let page = control(0, "ListItem", "Personalization");
+        let dark = control(0, "ListItem", "Dark");
+        assert_eq!(effect(&settings, &dark, Some(&mode)), Some(Effect::Setting));
+        assert_eq!(effect(&settings, &page, None), None);
+        let mut close = control(0, "Button", "Close Settings");
+        close.automation_id = "Close".into();
+        let mut tab = control(0, "Button", "Close");
+        assert_eq!(effect(&notepad(), &tab, None), None, "an advertisement");
+        tab.class_name = "TabCloseButton".into();
+        assert_eq!(effect(&notepad(), &tab, None), Some(Effect::Close));
+        assert_eq!(effect(&settings, &close, None), Some(Effect::Close));
+        // Also with the setting that nothing needs a question.
+        let verdict = click_risk(&settings, &mode).unasked();
+        assert!(verdict.clear(true).is_none() && verdict.allowed_by_setting().is_none());
     }
 
     #[test]

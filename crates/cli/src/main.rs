@@ -150,7 +150,12 @@ fn start(cli: Cli) -> Result<ExitCode> {
 
 fn run(text: &str, wait: Wait) -> Result<ExitCode> {
     let choices = choices().1;
-    let mut local = Local::new(engine())?;
+    let sight = Engine::start_seeing(
+        Engine::folder(),
+        hukum_core::models::seeing,
+        Box::new(local::warm_up_sight),
+    );
+    let mut local = Local::with_sight(engine(), Arc::new(sight))?;
     let mut others = Chain::new(&choices, &Arc::new(choices.gate()))?;
     let mut agent = Agent::with_prompt(Box::new(TerminalPrompt))?;
     agent.may_look = Arc::new(choices.look.into());
@@ -160,6 +165,7 @@ fn run(text: &str, wait: Wait) -> Result<ExitCode> {
         local: Some(&mut local),
         cloud: others.as_mut().map(|chain| chain as &mut dyn Brain),
         cloud_first: choices.cloud_first,
+        ..Brains::default()
     };
     let result = agent.handle(text, None, brains);
     save_history(&agent);

@@ -6,12 +6,13 @@ export interface Model {
 /** The program that runs the file. */
 export interface Local {
   text: string; ready: boolean; title: string; sees: boolean; memory: number; on_graphics_card: boolean; restarts: number; problem: boolean;
+  sight: { text: string; ready: boolean; title: string; memory: number; on_graphics_card: boolean; restarts: number } | null;
 }
 
 const ABOUT: Record<string, [name: string, text: string]> = {
   ai: ["AI on this PC", "Understands you and answers simple questions, also without internet."],
   ears: ["Its ears", "Let it understand more of what you say."],
-  eyes: ["Its eyes", "Let it see what is on the screen, also in apps that do not say what they show."],
+  eyes: ["Its eyes", "Look at the screen and decide where to click and what to type."],
 };
 /** What the last real test of a part said. */
 interface Part { part: string; state: "off" | "starting" | "testing" | "works" | "broken"; text: string; at: number; milliseconds: number }

@@ -286,6 +286,7 @@ impl Service {
             log::voice("name heard");
             self.mouth.stop();
             stage::appear(&self.app);
+            stage::watch(&self.app);
             crate::phase(&self.app, "listening", "");
         }
     }
@@ -424,7 +425,10 @@ fn recognize(app: &AppHandle, sounds: &Receiver<Sound>, valid: &AtomicU64, order
 
 /// The microphone button.
 #[tauri::command]
-pub fn listen(hukum: State<Hukum>, on: bool) {
+pub fn listen(app: AppHandle, hukum: State<Hukum>, on: bool) {
+    if on {
+        stage::watch(&app);
+    }
     hukum
         .ears
         .order(if on { Order::Listen } else { Order::Finish });

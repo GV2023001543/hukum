@@ -3,6 +3,7 @@
 
 pub mod accounts;
 pub mod adapters;
+pub(crate) mod holo;
 pub mod local;
 pub(crate) mod net;
 pub mod plan;
@@ -52,6 +53,15 @@ pub trait Brain: Send {
     fn sees(&self) -> bool {
         false
     }
+
+    /// Does it decide from a fresh picture for every step? Then it gets one,
+    /// with the menus that are open.
+    fn acts(&self) -> bool {
+        false
+    }
+
+    /// The last suggestion came too late for the screen and was not used.
+    fn take_back(&mut self) {}
 
     /// Answer a question about what is on the screen.
     fn see(&mut self, _sight: &Sight, _tell: &mut dyn FnMut(Status)) -> Result<String> {
@@ -157,6 +167,9 @@ pub struct Seen {
     pub state: Option<&'static str>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub disabled: bool,
+    /// Where it is in the picture. Only for the AI on this computer.
+    #[serde(skip)]
+    pub place: Option<holo::Place>,
 }
 
 /// Everything that may be sent. Nothing else leaves this computer.
@@ -290,6 +303,7 @@ pub fn seen(control: &Control, value: Option<&str>) -> Seen {
             .filter(|v| !v.is_empty()),
         state: state(control),
         disabled: !control.enabled,
+        place: None,
     }
 }
 
@@ -366,6 +380,8 @@ pub enum Step {
     Type {
         text: String,
         into: Option<ControlId>,
+        /// Instead of what is in the box now.
+        replace: bool,
     },
     Press(KeyCombo),
     Scroll {
@@ -483,6 +499,8 @@ struct Reply {
     x: Option<i64>,
     y: Option<i64>,
     direction: Option<String>,
+    /// Only the local AI uses it. The others press ctrl+a first.
+    replace: Option<bool>,
     #[serde(rename = "reason")]
     _reason: Option<String>,
 }
@@ -535,6 +553,7 @@ pub fn check_reply(reply: &str, view: &View, offered: &[ControlId]) -> Result<St
                 Step::Type {
                     text,
                     into: control,
+                    replace: control.is_some() && reply.replace == Some(true),
                 }
             }
             None => return bad("type needs text."),
@@ -612,6 +631,7 @@ mod tests {
                 value: None,
                 state: None,
                 disabled: false,
+                place: None,
             }],
             ..View::default()
         };
@@ -642,7 +662,8 @@ mod tests {
             check(json!({"action": "type", "text": "Hi ", "control_id": "s1-c4"})),
             Ok(Step::Type {
                 text: "Hi ".into(),
-                into: Some(id(4))
+                into: Some(id(4)),
+                replace: false,
             })
         );
         assert_eq!(
@@ -680,7 +701,7 @@ mod tests {
         );
         assert_eq!(
             open("display settings"),
-            Some(Command::OpenSettings(SettingsPage::Display))
+            Some(Command::OpenSettings(SettingsPage::DISPLAY))
         );
         assert_eq!(
             open("wikipedia.org"),

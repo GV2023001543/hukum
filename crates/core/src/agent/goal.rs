@@ -14,7 +14,7 @@ use crate::apps;
 use crate::brain::plan::{self, Planned};
 use crate::brain::{self, Brain, Step, Talk, View};
 use crate::capture::Shot;
-use crate::commands::Command;
+use crate::commands::{Command, parse_keys};
 use crate::history::{Level, Summary};
 use crate::input;
 use crate::intent::{self, Scope};
@@ -25,7 +25,8 @@ use crate::router;
 use crate::safety::{self, Verdict};
 use crate::stop;
 use crate::types::{
-    Control, ControlId, Error, Outcome, Result, Snapshot, TaskState, WindowId, WindowInfo, plain,
+    Bounds, Control, ControlId, Error, Outcome, Result, Snapshot, TaskState, WindowId, WindowInfo,
+    plain,
 };
 use crate::verify::{self, Seen};
 use crate::window;
@@ -41,6 +42,8 @@ const MAX_FAILURES: u32 = 3;
 const LOCAL_TRIES: u32 = 2;
 /// With fewer controls than this, the window is read in a picture too.
 const FEW_CONTROLS: usize = 5;
+/// For one step, if the screen changes while a model on this PC thinks.
+const MOST_LOOKS_AGAIN: u32 = 2;
 const MAX_KEYBOARD_TEXT: usize = 500;
 
 const TAKEN_OVER: &str = "you used the mouse or keyboard. The last action may already be done.";
@@ -57,6 +60,8 @@ pub struct Brains<'a> {
     /// The user wants it the other way round: the service does the work, and
     /// the local one goes on if the service does not answer.
     pub cloud_first: bool,
+    /// The local one decides every step from the screen, without a plan.
+    pub by_sight: bool,
 }
 
 impl Brains<'_> {
@@ -85,6 +90,8 @@ struct Goal {
     doubted: bool,
     /// It was already told that the last action worked.
     warned: bool,
+    /// It was already told that the user did not ask for this change.
+    unasked: Option<String>,
     /// Actions that were sent.
     done: u32,
     /// The model said it is done.
@@ -95,11 +102,15 @@ struct Goal {
     single: bool,
     /// The controls were not enough, so the next step gets a picture.
     look: bool,
+    /// A model on this PC decides from a fresh picture for every step.
+    acts: bool,
     /// What the user wants to click, if nothing here has that name.
     unknown: Option<String>,
     /// The last picture with the words in it, so that only what is different
     /// has to be read again.
     seen: Option<(Shot, Vec<Line>)>,
+    /// How often the screen changed while the model thought about this step.
+    again: u32,
 }
 
 impl Goal {
@@ -117,6 +128,9 @@ impl Goal {
         self.failures = 0;
         self.doubted = false;
         self.warned = false;
+        // Its pictures can show more than the window.
+        self.acts = false;
+        self.seen = None;
     }
 }
 
@@ -151,6 +165,22 @@ impl Agent {
     ) -> Result<Outcome> {
         let brains = Brains {
             cloud: Some(brain),
+            ..Brains::default()
+        };
+        self.with_brains(text, target, brains, false)
+    }
+
+    /// The same with a model on this PC that decides every step from a fresh
+    /// picture of the screen.
+    pub fn run_by_sight(
+        &mut self,
+        text: &str,
+        target: Option<WindowId>,
+        brain: &mut dyn Brain,
+    ) -> Result<Outcome> {
+        let brains = Brains {
+            local: Some(brain),
+            by_sight: true,
             ..Brains::default()
         };
         self.with_brains(text, target, brains, false)
@@ -201,15 +231,27 @@ impl Agent {
             correction: None,
             doubted: false,
             warned: false,
+            unasked: None,
             done: 0,
             finished: false,
             unseen: false,
             single: one_step,
             look: false,
+            acts: false,
             unknown: self.unknown.take(),
             seen: None,
+            again: 0,
         };
+        if let Some(home) = &goal.home
+            && self.may_look.load(SeqCst)
+        {
+            self.eyes.open(home.info.id);
+        }
         goal.look = goal.unknown.is_some();
+        if let Some(before) = self.before.take() {
+            goal.history.push(before);
+            goal.done = 1;
+        }
         self.orders = Some(goal.text.clone());
         self.summary = Summary::default();
         let result = self.task(|agent| {
@@ -228,8 +270,9 @@ impl Agent {
             }
             if let Some(brain) = local.as_deref_mut() {
                 agent.summary.level = Level::Local;
+                goal.acts = agent.may_look.load(SeqCst) && brain.acts();
                 let most = cloud.as_ref().map(|_| LOCAL_ACTIONS);
-                let result = if goal.done > 0 {
+                let result = if goal.done > 0 || brains.by_sight {
                     // A plan would begin from the start.
                     agent.work_on(&mut goal, brain, most)
                 } else if one_step {
@@ -272,6 +315,7 @@ impl Agent {
                 None => Err(Error::failed(NO_CLOUD)),
             }
         });
+        self.eyes.close();
         self.orders = None;
         if let Ok(outcome) = &result {
             self.summary.result = log::outcome(outcome);
@@ -281,6 +325,7 @@ impl Agent {
 
     /// One action, for the local model.
     fn work_once(&mut self, goal: &mut Goal, brain: &mut dyn Brain) -> Result<Outcome> {
+        let first = goal.done;
         loop {
             let actions = goal.done;
             match self.one_step(goal, brain) {
@@ -290,6 +335,17 @@ impl Agent {
                 }
                 Ok(None) if goal.done > actions => {
                     let text = goal.history.last().cloned().unwrap_or_default();
+                    // The cursor is in the text box now, and the text is next.
+                    if intent::wants_typing(&goal.text)
+                        && goal.acts
+                        && text.contains("ready for typing")
+                        && goal.done < first + 3
+                    {
+                        continue;
+                    }
+                    if text.contains("but not opened") && !goal.text.contains("select") {
+                        return Ok(Outcome::Unconfirmed(format!("{text} {NOT_OPENED}")));
+                    }
                     return Ok(match &goal.last {
                         Some((_, true)) => Outcome::Done(text),
                         _ => Outcome::Unconfirmed(text),
@@ -499,6 +555,16 @@ impl Agent {
             self.make_room(Some(home.info.id))?;
         }
         let mut look = self.look(goal)?;
+        // "Open Personalization" in Settings is no app.
+        let here = match planned {
+            Planned::Open(what) if apps::choose(what, &apps::known()?).is_err() => {
+                let names: Vec<&str> = look.view.controls.iter().map(|c| c.name.as_str()).collect();
+                matches!(router::match_name(what, &names), router::Match::One(_))
+                    .then(|| Planned::Click(what.clone()))
+            }
+            _ => None,
+        };
+        let planned = here.as_ref().unwrap_or(planned);
         let step = match planned {
             Planned::Open(what) => json!({"action": "open", "text": what}),
             Planned::Type(text) => json!({"action": "type", "text": text}),
@@ -611,7 +677,8 @@ impl Agent {
         self.budget.check_time(Instant::now())?;
         self.plan_again()?;
         let mut look = self.look(goal)?;
-        if self.may_look.load(SeqCst) && look.target.is_some() && !goal.look && brain.sees() {
+        let may_look = self.may_look.load(SeqCst) && look.target.is_some();
+        if may_look && !goal.look && !goal.acts && brain.sees() {
             // Words are read much quicker than a picture. If they are not
             // enough, the model says so.
             if !look.view.words.is_empty() {
@@ -629,6 +696,19 @@ impl Agent {
             self.go_home(goal);
         }
         stop::check()?;
+        // It decided about a screen that is not there any more, such as a page
+        // that was still loading. Another look costs a local model little.
+        if goal.again < MOST_LOOKS_AGAIN
+            && !brain.who().cloud
+            && look.target.is_some()
+            && self.eyes.is_another_screen()
+        {
+            goal.again += 1;
+            log::seeing("the screen changed meanwhile, looking again");
+            brain.take_back();
+            return Ok(None);
+        }
+        goal.again = 0;
         let checked = brain::check_reply(&reply, &look.view, &look.offered)
             .and_then(|step| check_place(step, look.snapshot.as_ref()));
         let step = match checked {
@@ -664,14 +744,37 @@ impl Agent {
         }
         goal.correction = None;
         let step = match step {
-            Step::Type { text, into } => Step::Type {
+            Step::Type {
+                text,
+                into,
+                replace,
+            } => Step::Type {
                 text: router::quoted_by_user(&goal.text, &text).unwrap_or(text),
                 into,
+                replace,
             },
             other => other,
         };
         match step {
-            Step::Done(text) => return self.finish(goal, &mut look, &text),
+            Step::Done(text) => {
+                // Seen with Holo: the folder that it should open was in the
+                // picture, so it said that it is open.
+                if goal.acts && goal.done == 0 && !goal.doubted {
+                    goal.doubted = true;
+                    goal.note(
+                        "answer: not accepted, because nothing was done yet. Do the first step, \
+                         or use answer again if the task was really complete before."
+                            .into(),
+                    );
+                    return Ok(None);
+                }
+                let last = goal.history.last().cloned().unwrap_or_default();
+                if goal.acts && last.contains("but not opened") {
+                    goal.finished = true;
+                    return Ok(Some(Outcome::Unconfirmed(format!("{last} {NOT_OPENED}"))));
+                }
+                return self.finish(goal, &mut look, &text);
+            }
             Step::Look => {
                 goal.look = true;
                 return Ok(None);
@@ -853,6 +956,11 @@ impl Agent {
         let Some(target) = &look.target else {
             return Ok(look);
         };
+        if self.may_look.load(SeqCst) {
+            self.eyes.open(target.id);
+            self.eyes.wait_until_calm()?;
+            self.eyes.mark();
+        }
         let snapshot = self.screen.read(target.id)?;
         let chosen = brain::choose(&snapshot.controls, &goal.text);
         look.offered = chosen.iter().map(|c| c.id).collect();
@@ -871,7 +979,7 @@ impl Agent {
         look.view.keyboard = self.keyboard(target.id)?;
         let few = useful_in_content(&snapshot) < FEW_CONTROLS;
         look.snapshot = Some(snapshot);
-        if few || goal.look {
+        if few || goal.look || goal.acts {
             self.add_picture(goal, &mut look)?;
         }
         Ok(look)
@@ -883,7 +991,7 @@ impl Agent {
         let Some(target) = &look.target else {
             return Ok(());
         };
-        let Some(shot) = self.take_picture(target.id)? else {
+        let Some(shot) = self.take_picture(target.id, goal.acts)? else {
             return Ok(());
         };
         let last = goal.seen.take();
@@ -910,6 +1018,12 @@ impl Agent {
         look.words = words.into_iter().map(|at| new[at]).collect();
         let text = |&at: &usize| lines[at].text.clone();
         look.view.words = look.words.iter().map(text).collect();
+        if let Some(snapshot) = &look.snapshot {
+            for (seen, id) in look.view.controls.iter_mut().zip(&look.offered) {
+                let control = snapshot.controls.get(id.index);
+                seen.place = control.map(|control| place_in(&shot.region, &control.bounds));
+            }
+        }
         look.view.shot = Some(shot.clone());
         look.shot = Some(shot.clone());
         look.lines = lines.clone();
@@ -966,7 +1080,20 @@ impl Agent {
                 .ok_or_else(changed)
         };
         match step {
-            Step::Click(id) => self.click_seen(target, control(id)?),
+            Step::Click(id) => {
+                let control = control(id)?;
+                // A small model often finds the right way then. If it still
+                // wants to, the user decides.
+                let told = goal.unasked.as_ref() == Some(&control.name);
+                if !told && self.is_unasked(snapshot, control) {
+                    goal.unasked = Some(control.name.clone());
+                    return Err(Error::failed(
+                        "the user did not ask to change or close this, so nothing was clicked. \
+                         Do only what the task says.",
+                    ));
+                }
+                self.click_seen(target, control)
+            }
             Step::ClickWord(word) => {
                 let shot = look.shot.as_ref().ok_or_else(changed)?;
                 let line = look.line(*word).ok_or_else(changed)?;
@@ -977,7 +1104,11 @@ impl Agent {
                 let (x, y) = shot.to_screen(*x, *y);
                 self.click_point(target, shot, &look.lines, Spot::At(x, y))
             }
-            Step::Type { text, into } => {
+            Step::Type {
+                text,
+                into,
+                replace,
+            } => {
                 if let Some(id) = into {
                     let control = control(id)?;
                     if !self.has_keyboard(target, control)? {
@@ -985,6 +1116,15 @@ impl Agent {
                         if !matches!(result, Outcome::Done(_)) {
                             return Ok(result);
                         }
+                        self.plan_again()?;
+                    }
+                    if *replace
+                        && self
+                            .screen
+                            .focused_text(target.id)?
+                            .is_some_and(|t| !t.is_empty())
+                    {
+                        self.press(target, &parse_keys("ctrl+a")?)?;
                         self.plan_again()?;
                     }
                 }
@@ -1127,6 +1267,22 @@ impl Agent {
             ))),
         })
     }
+}
+
+const NOT_OPENED: &str = "Hukum does not open files with a click, because that can start a \
+                          program. Press Enter to open it.";
+
+/// From 0 to 1000 in the picture.
+fn place_in(region: &Bounds, bounds: &Bounds) -> (i32, i32, i32, i32) {
+    let part = |at: i32, start: i32, end: i32| (at - start) * 1000 / (end - start).max(1);
+    let x = |at| part(at, region.left, region.right);
+    let y = |at| part(at, region.top, region.bottom);
+    (
+        x(bounds.left),
+        y(bounds.top),
+        x(bounds.right),
+        y(bounds.bottom),
+    )
 }
 
 /// A window the task may start in. Not a terminal, the desktop or Hukum.

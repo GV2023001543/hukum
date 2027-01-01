@@ -35,6 +35,37 @@ fn forms(name: &str) -> [String; 2] {
 
 /// Try exact, then starts-with, then fuzzy.
 pub fn match_name(query: &str, names: &[&str]) -> Match {
+    match match_exactly(query, names) {
+        // The calculator calls its 7 "Seven", and other apps call it "7".
+        Match::None => other_number(query).map_or(Match::None, |q| match_exactly(q, names)),
+        found => found,
+    }
+}
+
+fn other_number(query: &str) -> Option<&'static str> {
+    const DIGITS: [(&str, &str); 10] = [
+        ("0", "zero"),
+        ("1", "one"),
+        ("2", "two"),
+        ("3", "three"),
+        ("4", "four"),
+        ("5", "five"),
+        ("6", "six"),
+        ("7", "seven"),
+        ("8", "eight"),
+        ("9", "nine"),
+    ];
+    let query = normalize(query);
+    DIGITS.iter().find_map(|(digit, word)| {
+        if query == *digit {
+            Some(*word)
+        } else {
+            (query == *word).then_some(*digit)
+        }
+    })
+}
+
+fn match_exactly(query: &str, names: &[&str]) -> Match {
     let query = forms(query);
     if query[0].is_empty() {
         return Match::None;
@@ -176,9 +207,75 @@ pub fn wants_repeats(orders: &str) -> bool {
         "times", "twice", "thrice", "again", "until", "till", "every", "all", "each", "both",
         "more", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "repeat",
     ];
+    let orders = spoken(orders);
+    let words: Vec<&str> = orders.split_whitespace().collect();
+    let is_number = |word: &str| word.chars().all(|c| c.is_ascii_digit());
+    // "Delete 3 files", but not "press 8, then 5 and equals".
+    let counts = |at: usize| {
+        let before = at.checked_sub(1).map_or("", |at| words[at]);
+        let after = words.get(at + 1).copied().unwrap_or_default();
+        !["press", "click", "then", "and", "plus", "minus"].contains(&before)
+            && !["", "then", "and", "plus", "minus", "equals"].contains(&after)
+    };
+    let many = |(at, word): (usize, &&str)| MANY.contains(word) || (is_number(word) && counts(at));
+    words.iter().enumerate().any(many)
+}
+
+/// Did the user ask to change the setting with this name? One word of it is
+/// enough, together with a word for changing.
+pub fn asks_to_change(orders: &str, name: &str) -> bool {
+    const CHANGES: [&str; 32] = [
+        "turn",
+        "switch",
+        "change",
+        "set",
+        "make",
+        "enable",
+        "disable",
+        "activate",
+        "deactivate",
+        "on",
+        "off",
+        "use",
+        "choose",
+        "select",
+        "pick",
+        "tick",
+        "untick",
+        "check",
+        "uncheck",
+        "increase",
+        "decrease",
+        "raise",
+        "lower",
+        "reduce",
+        "adjust",
+        "put",
+        "stop",
+        "start",
+        "allow",
+        "block",
+        "mute",
+        "unmute",
+    ];
+    const SMALL: [&str; 12] = [
+        "the", "your", "you", "and", "for", "with", "when", "this", "that", "choose", "turn", "use",
+    ];
+    let (orders, name) = (spoken(orders), spoken(name));
+    let orders: Vec<&str> = orders.split_whitespace().collect();
+    let telling = |word: &&str| word.chars().count() >= 3 && !SMALL.contains(word);
+    orders.iter().any(|word| CHANGES.contains(word))
+        && name
+            .split_whitespace()
+            .filter(telling)
+            .any(|word| orders.contains(&word))
+}
+
+pub fn asks_to_close(orders: &str) -> bool {
+    const CLOSES: [&str; 7] = ["close", "exit", "quit", "leave", "shut", "end", "dismiss"];
     spoken(orders)
         .split_whitespace()
-        .any(|word| MANY.contains(&word) || word.chars().all(|c| c.is_ascii_digit()))
+        .any(|word| CLOSES.contains(&word))
 }
 
 /// Do the user's words have the whole name of a button, such as "skip to the
@@ -343,9 +440,26 @@ mod tests {
         assert!(!is_same_words("type Pune", "Pune") && !is_same_words("hello", "hello"));
 
         assert!(says_name("skip to the next song", "Next song"));
+        assert_eq!(match_name("7", &["Seven", "Eight"]), Match::One(0));
+        assert_eq!(match_name("seven", &["7", "8"]), Match::One(0));
+        assert_eq!(match_name("7", &["Seven", "7"]), Match::One(1));
         assert!(!says_name("play the song", "Play"), "by chance");
         assert!(!says_name("what is on this page", "This page"));
         assert!(!says_name("skip to the next song", "Next song and pay"));
+        assert!(!wants_repeats(
+            "press 8, then the plus key, then 5, then equals"
+        ));
+        assert!(wants_repeats("delete 3 files") && wants_repeats("press next 3 times"));
+        assert!(asks_to_change("turn on dark mode", "Choose your mode"));
+        assert!(asks_to_change("switch Bluetooth off", "Bluetooth"));
+        for orders in [
+            "search the settings for night light",
+            "open the Bluetooth page",
+        ] {
+            assert!(!asks_to_change(orders, "Choose your mode"), "{orders}");
+            assert!(!asks_to_change(orders, "Bluetooth"), "{orders}");
+        }
+        assert!(asks_to_close("close this window") && !asks_to_close("press the 7 key"));
         assert!(asks_to_write("open Notepad and write a poem"));
         assert!(!asks_to_write("type hello and rewrite nothing"));
     }

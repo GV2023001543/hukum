@@ -17,6 +17,7 @@ use crate::capture::Watch;
 use crate::commands::{
     Command, Direction, KeyCombo, SettingsPage, Volume, WindowChange, search_url,
 };
+use crate::eyes::Eyes;
 use crate::history::Summary;
 use crate::input::{self, Moment};
 use crate::intent;
@@ -102,10 +103,15 @@ pub struct Agent {
     pub never_ask: Arc<AtomicBool>,
     /// Pictures of the screen are allowed. The controls alone are always read.
     pub may_look: Arc<AtomicBool>,
+    /// They follow the window of a task, so that it decides only when the
+    /// screen is calm.
+    pub eyes: Eyes,
     /// This task uses pictures, because the window tells too little.
     watches: bool,
     /// The user named this, but no control has the name.
     unknown: Option<String>,
+    /// The first part of this request is done already.
+    before: Option<String>,
     state: TaskState,
     budget: Budget,
     /// How long an approval question stays open. Tests make it shorter.
@@ -130,6 +136,7 @@ impl Agent {
     pub fn with_prompt(prompt: Box<dyn Prompt>) -> Result<Self> {
         window::use_real_pixels();
         stop::set_own_window(prompt.window());
+        let may_look = Arc::new(AtomicBool::new(true));
         Ok(Self {
             screen: Screen::new()?,
             started: Instant::now(),
@@ -146,9 +153,11 @@ impl Agent {
             unanswered: false,
             by_voice: false,
             never_ask: Arc::default(),
-            may_look: Arc::new(AtomicBool::new(true)),
+            eyes: Eyes::new(Arc::clone(&may_look)),
+            may_look,
             watches: false,
             unknown: None,
+            before: None,
             state: TaskState::Idle,
             budget: Budget::start(Instant::now()),
             approval_limit: APPROVAL_LIMIT,
@@ -374,6 +383,20 @@ impl Agent {
     fn really_said(&self, name: &str) -> bool {
         let said = self.said.as_ref();
         said.is_none_or(|said| tongue::says(said, name))
+    }
+
+    /// The AI wants to change or close something, and the user said nothing
+    /// about it.
+    fn is_unasked(&self, snapshot: &Snapshot, control: &Control) -> bool {
+        let parent = control.parent.and_then(|at| snapshot.controls.get(at));
+        self.orders.as_ref().is_some_and(|orders| {
+            let asked = match safety::effect(&snapshot.window, control, parent) {
+                Some(safety::Effect::Setting) => router::asks_to_change(orders, &control.name),
+                Some(safety::Effect::Close) => router::asks_to_close(orders),
+                None => true,
+            };
+            !asked && !self.said_to_click(&control.name)
+        })
     }
 
     /// Did the user's own words ask for this? The AI cannot change them.
@@ -631,6 +654,9 @@ impl Agent {
         if self.said_to_click(&control.name) {
             verdict = verdict.named_by_user();
         }
+        if self.is_unasked(&before, &control) {
+            verdict = verdict.unasked();
+        }
         let action = format!("click \"{}\"", control.name.trim());
         let ordered = self.was_ordered(&control.name);
         let (cleared, asked) = self.permission(&before.window.clone(), verdict, action, ordered)?;
@@ -708,6 +734,13 @@ impl Agent {
                 "was clicked and the window responded"
             };
             Outcome::Done(format!("\"{name}\" {note}."))
+        } else if self
+            .screen
+            .focus(target.id)?
+            .is_some_and(|f| f.is_text() && f.control.name == control.name)
+        {
+            // The cursor was in it before, so nothing looks different.
+            Outcome::Done(format!("\"{name}\" is selected and ready for typing."))
         } else {
             unconfirmed_click(name)
         })
@@ -1096,15 +1129,28 @@ impl Agent {
     }
 
     fn open_settings(&mut self, page: SettingsPage) -> Result<Outcome> {
+        // If Settings is in front already, only another page shows that it
+        // worked.
+        let front = window::foreground().and_then(|id| window::describe(id).ok());
+        let before = match front.filter(is_settings) {
+            Some(front) => Some(self.screen.read(front.id)?),
+            None => None,
+        };
         self.begin_low_risk()?;
         apps::launch_settings(page)?;
         self.mark_sent()?;
         let label = page.label();
-        self.await_front(&format!("{label} settings"), |w| {
-            w.class_name == "ApplicationFrameWindow"
-                && window::app_id(w.id)
-                    .is_some_and(|id| id.to_lowercase().contains("immersivecontrolpanel"))
-        })
+        if let Some(before) = before
+            && !self.wait_for_change(&before, None, |after| {
+                verify::screen_changed(&before, after)
+            })?
+        {
+            return Ok(Outcome::Unconfirmed(format!(
+                "I asked Windows for the {label} settings, but the window looks the same. \
+                 Perhaps they were open already."
+            )));
+        }
+        self.await_front(&format!("{label} settings"), is_settings)
     }
 
     fn search(&mut self, words: &str) -> Result<Outcome> {
@@ -1287,6 +1333,12 @@ impl Echo {
 
 /// Is the keyboard still in the same control?
 /// The keyboard went elsewhere, and it was not the user.
+fn is_settings(window: &WindowInfo) -> bool {
+    window.class_name == "ApplicationFrameWindow"
+        && window::app_id(window.id)
+            .is_some_and(|id| id.to_lowercase().contains("immersivecontrolpanel"))
+}
+
 const FOCUS_LEFT: &str = "another window or text box was selected while typing, so I stopped. \
                           Part of the text may be there.";
 

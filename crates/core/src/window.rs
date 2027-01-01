@@ -10,9 +10,9 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CombineRgn, CreateCompatibleBitmap,
     CreateCompatibleDC, CreateRectRgn, CreateRoundRectRgn, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-    GetDC, GetDIBits, GetMonitorInfoW, GetWindowRgn, HALFTONE, HDC, HMONITOR, HRGN,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, RGN_DIFF, RGN_OR, ReleaseDC, SRCCOPY,
-    SelectObject, SetStretchBltMode, SetWindowRgn, StretchBlt,
+    GetDC, GetDIBits, GetMonitorInfoW, GetWindowRgn, GetWindowRgnBox, HALFTONE, HDC, HMONITOR,
+    HRGN, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, RGN_DIFF, RGN_ERROR, RGN_OR,
+    ReleaseDC, SRCCOPY, SelectObject, SetStretchBltMode, SetWindowRgn, StretchBlt,
 };
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
@@ -719,6 +719,31 @@ impl Drop for Unseen {
             let _ = unsafe { SetWindowDisplayAffinity(hwnd(id), WDA_NONE) };
         }
     }
+}
+
+/// Where Hukum's own windows can be seen now. Most of them are larger than
+/// what they show.
+pub fn ours_on_screen() -> Vec<Bounds> {
+    let ours = top_windows()
+        .into_iter()
+        .filter(|&id| is_visible(id) && !is_cloaked(id) && is_ours(id));
+    ours.filter_map(|id| {
+        let all = bounds(id);
+        let mut shape = windows::Win32::Foundation::RECT::default();
+        let has_shape = unsafe { GetWindowRgnBox(hwnd(id), &mut shape) } != RGN_ERROR;
+        let place = if has_shape {
+            Bounds {
+                left: all.left + shape.left,
+                top: all.top + shape.top,
+                right: all.left + shape.right,
+                bottom: all.top + shape.bottom,
+            }
+        } else {
+            all
+        };
+        (!place.is_empty()).then_some(place)
+    })
+    .collect()
 }
 
 /// The pixels of a part of the screen as red, green, blue and nothing.

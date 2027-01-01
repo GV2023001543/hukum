@@ -646,16 +646,39 @@ fn settings(text: &str) -> Option<SettingsPage> {
     let text = plain(no_article(text))
         .replace("wi-fi", "wifi")
         .replace("wi fi", "wifi");
-    let text = text
-        .strip_suffix(" settings")
-        .or_else(|| text.strip_suffix(" options"))
-        .unwrap_or(&text);
-    Some(match text {
-        "bluetooth" => SettingsPage::Bluetooth,
-        "wifi" | "wireless" | "network" => SettingsPage::Wifi,
-        "display" | "screen" | "monitor" | "brightness" => SettingsPage::Display,
-        _ => return None,
-    })
+    let text = text.strip_suffix(" page").unwrap_or(&text);
+    let named = [" settings", " options"]
+        .iter()
+        .find_map(|end| text.strip_suffix(end));
+    let page = SettingsPage::named(named.unwrap_or(text))?;
+    // "Open the camera" is the app.
+    let alone = [
+        SettingsPage::BLUETOOTH,
+        SettingsPage::WIFI,
+        SettingsPage::DISPLAY,
+    ];
+    (named.is_some() || alone.contains(&page)).then_some(page)
+}
+
+/// "Take me to the mouse page", said while Windows Settings is open.
+pub fn settings_page(text: &str) -> Option<SettingsPage> {
+    let text = clean(text);
+    let place = after_any(
+        text,
+        &[
+            "open",
+            "open up",
+            "show me",
+            "show",
+            "go to",
+            "go into",
+            "take me to",
+            "bring me to",
+            "switch to",
+        ],
+    )?;
+    let place = plain(no_article(place.trim_matches(is_edge)));
+    SettingsPage::named(place.strip_suffix(" page")?)
 }
 
 /// "wikipedia dot org" and "github.com", but not "report.txt".
@@ -1217,6 +1240,17 @@ fn sum(text: &str) -> Option<String> {
         "compute",
     ];
     let asked = after_any(text, &start).unwrap_or(text);
+    let told = told_sum(asked).map(|sum| {
+        let signs = [
+            ('*', " times "),
+            ('/', " divided by "),
+            ('+', " plus "),
+            ('-', " minus "),
+        ];
+        let words = |sum: String, (sign, word): (char, &str)| sum.replace(sign, word);
+        signs.into_iter().fold(sum, words)
+    });
+    let asked = told.as_deref().unwrap_or(asked);
     let mut line = format!(" {} ", apart(&plain(asked)));
     for (from, to) in [
         (" multiplied by ", " * "),
@@ -1300,6 +1334,102 @@ pub(crate) fn sum_keys(text: &str) -> Option<String> {
     let known = |c: char| c.is_ascii_digit() || "+-*/.=".contains(c);
     let fine = keys.len() <= 60 && keys.contains(|c: char| c.is_ascii_digit());
     (fine && keys.chars().all(known)).then_some(keys)
+}
+
+/// "Twenty one".
+fn two_words((tens, ones): (&str, &str)) -> Option<f64> {
+    const TENS: [&str; 8] = [
+        "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+    ];
+    let tens = TENS.iter().position(|word| *word == tens)? as f64 * 10.0 + 20.0;
+    let ones = quantity(ones).filter(|n| (1.0..10.0).contains(n) && n.fract() == 0.0)?;
+    Some(tens + ones)
+}
+
+/// "Multiply 6 by 7" is "6*7", and "subtract 2 from 9" is "9-2".
+fn told_sum(text: &str) -> Option<String> {
+    let text = plain(text);
+    let (verb, rest) = text.split_once(' ')?;
+    let (sign, joints): (_, &[&str]) = match verb {
+        "add" => ('+', &[" and ", " to ", " with ", " plus "]),
+        "multiply" => ('*', &[" by ", " and ", " with ", " times "]),
+        "divide" => ('/', &[" by "]),
+        "subtract" => ('-', &[" from "]),
+        _ => return None,
+    };
+    let (a, b) = joints.iter().find_map(|joint| rest.split_once(joint))?;
+    let digits = |words: &str| {
+        let words = words.trim();
+        quantity(words)
+            .or_else(|| two_words(words.split_once([' ', '-'])?))
+            .and_then(tidy_number)
+    };
+    let (a, b) = (digits(a)?, digits(b)?);
+    Some(if sign == '-' {
+        format!("{b}-{a}")
+    } else {
+        format!("{a}{sign}{b}")
+    })
+}
+
+/// What to type when Calculator is open: "press nine, then minus, four and
+/// equals", "multiply 6 by 7 on this calculator".
+pub fn calculator_keys(text: &str) -> Option<String> {
+    let mut text = plain(clean(text));
+    for end in [
+        " on this calculator",
+        " on the calculator",
+        " in this calculator",
+        " in the calculator",
+        " with this calculator",
+        " with the calculator",
+        " using the calculator",
+        " on calculator",
+        " in calculator",
+        " here",
+    ] {
+        if let Some(rest) = text.strip_suffix(end) {
+            text.truncate(rest.len());
+        }
+    }
+    if let Some(sum) = told_sum(&text) {
+        return Some(sum + "=");
+    }
+    let rest = after_any(
+        &text,
+        &["press", "click", "tap", "hit", "push", "enter", "punch in"],
+    )?;
+    let (mut keys, mut count) = (String::new(), 0);
+    let words: Vec<&str> = rest
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';'))
+        .map(|word| word.trim_end_matches('.'))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let mut at = 0;
+    while let Some(word) = words.get(at) {
+        at += 1;
+        let key = match *word {
+            "and" | "then" | "after" | "that" | "next" | "followed" | "by" | "the" | "key"
+            | "button" | "sign" | "finally" => continue,
+            "plus" | "+" => "+".into(),
+            "minus" | "-" => "-".into(),
+            "times" | "multiply" | "multiplied" | "x" | "*" => "*".into(),
+            "divide" | "divided" | "/" => "/".into(),
+            "point" | "dot" => ".".into(),
+            "equals" | "equal" | "=" => "=".into(),
+            word => {
+                // "Twenty five" is one number.
+                let both = words.get(at).and_then(|next| two_words((word, next)));
+                at += usize::from(both.is_some());
+                let one = || quantity(word).or_else(|| two_words(word.split_once('-')?));
+                tidy_number(both.or_else(one)?)?
+            }
+        };
+        keys += &key;
+        count += 1;
+    }
+    // One key is a click on it.
+    (count > 1).then(|| sum_keys(&keys)).flatten()
 }
 
 /// What a finished sum, such as "2+3*4=", must give.
@@ -1400,6 +1530,11 @@ pub fn steps_here(text: &str) -> Option<Vec<String>> {
                 let verb = ON_SCREEN.iter().find(|verb| after(last, verb).is_some())?;
                 steps.push(format!("{verb} {part}"));
             }
+            // "Press 8, then the plus key, then 5, then equals".
+            (None, Some(last)) if is_next_key(last, part) => {
+                let verb = ON_SCREEN.iter().find(|verb| after(last, verb).is_some())?;
+                steps.push(format!("{verb} {part}"));
+            }
             // "Type bread and butter" is one step.
             (None, Some(last)) if !has_second_verb(part) && after(last, "type").is_some() => {
                 last.push_str(joint);
@@ -1409,6 +1544,20 @@ pub fn steps_here(text: &str) -> Option<Vec<String>> {
         }
     }
     (steps.len() > 1).then_some(steps)
+}
+
+/// A number, a sign or something that is called a key, after another one.
+fn is_next_key(last: &str, part: &str) -> bool {
+    const SIGNS: [&str; 10] = [
+        "plus", "minus", "times", "equals", "equal", "point", "divide", "multiply", "percent",
+        "clear",
+    ];
+    let name = plain(after(part, "the").unwrap_or(part));
+    let is_key = before(&name, "key").is_some_and(|name| !name.trim().is_empty());
+    let is_number = !name.is_empty() && name.chars().all(|c| c.is_ascii_digit());
+    after_any(last, &["press", "click", "tap", "hit", "push"]).is_some()
+        && name.split(' ').count() <= 3
+        && (is_key || is_number || SIGNS.contains(&name.as_str()))
 }
 
 /// "In the city field", and not a poem that somebody has to make up.
@@ -1449,7 +1598,19 @@ fn click(text: &str) -> Option<Command> {
     }
     let presses = after_any(text, &["press", "press on", "hit", "push"]);
     let rest = clicks.or(presses)?;
+    // "Press the 7 key", on the screen. "The enter key" is on the keyboard.
+    let rest = after(rest, "the").unwrap_or(rest).trim_matches(is_edge);
     let words = plain(rest);
+    if let (None, Some(name)) = (clicks, before(rest, "key")) {
+        let name = name.trim_matches(is_edge);
+        let words = plain(name);
+        if let Ok(keys) = parse_keys(&words) {
+            return Some(Command::Press(keys));
+        }
+        let is_plain = words.chars().all(char::is_alphanumeric) && !KEYS.contains(&words.as_str());
+        let is_f = words.starts_with('f') && words[1..].parse::<u8>().is_ok();
+        return (is_plain && !words.is_empty() && !is_f).then(|| Command::Click(name.to_string()));
+    }
     let is_key = |w: &str| {
         KEYS.contains(&w) || (w.starts_with('f') && w[1..].parse::<u8>().is_ok()) || w.contains('+')
     };
@@ -1491,9 +1652,25 @@ fn click(text: &str) -> Option<Command> {
         return None;
     }
     match name.parse() {
-        Ok(number) => Some(Command::ClickNumber(number)),
+        Ok(number) if clicks.is_some() => Some(Command::ClickNumber(number)),
+        Ok(_) => Some(Command::Click(name.to_string())),
         Err(_) => Some(Command::Click(name.to_string())),
     }
+}
+
+/// "Type Hyderabad in the city field".
+pub fn wants_typing(text: &str) -> bool {
+    after_any(clean(text), &["type", "write", "enter", "fill", "put"]).is_some()
+}
+
+/// "Open the File menu" in the window that is open.
+fn menu(text: &str) -> Option<String> {
+    let rest = after_any(text, &["open", "show", "click", "click on", "go to"])?;
+    let rest = after(rest, "the").unwrap_or(rest);
+    let name = before(rest, "menu")?.trim_matches(is_edge);
+    let words = plain(name);
+    let usual = !["", "start", "main", "context", "power"].contains(&words.as_str());
+    (usual && words.split(' ').count() <= 2 && !has_second_verb(name)).then(|| name.to_string())
 }
 
 const VERBS: &[&str] = &[
@@ -1526,6 +1703,9 @@ fn known(text: &str, app_exists: AppExists) -> Option<Command> {
     let words = clean(text);
     if let Some(command) = click(words) {
         return Some(command);
+    }
+    if let Some(name) = menu(words) {
+        return Some(Command::Click(name));
     }
     if after(words, "type").is_some() && names_a_box(words) {
         return None;
@@ -1692,7 +1872,20 @@ fn is_backed(label: &str, text: &str) -> bool {
             "mute", "silen", "sound", "quiet", "audio", "volume", "noise", "shut up", "hush",
         ]),
         "volume_up" | "volume_down" => any(&[
-            "volume", "sound", "loud", "quiet", "audio", "hear", "music", "noise", "soft", "song",
+            "volume",
+            "sound",
+            "loud",
+            "quiet",
+            "audio",
+            "hear",
+            "noise",
+            "soft",
+            "turn up",
+            "turn down",
+            "music up",
+            "music down",
+            "song up",
+            "song down",
         ]),
         "scroll_up" | "scroll_down" => any(&[
             "scroll", "page", "up", "down", "further", "top", "bottom", "lower", "higher",
@@ -2552,11 +2745,11 @@ mod tests {
             ("show my music folder", Command::OpenFolder(Folder::Music)),
             (
                 "open Bluetooth",
-                Command::OpenSettings(SettingsPage::Bluetooth),
+                Command::OpenSettings(SettingsPage::BLUETOOTH),
             ),
             (
                 "open the Wi-Fi settings",
-                Command::OpenSettings(SettingsPage::Wifi),
+                Command::OpenSettings(SettingsPage::WIFI),
             ),
             (
                 "go to github.com",
@@ -2631,16 +2824,80 @@ mod tests {
             ("I want to write something, open Notepad", app("Notepad")),
             (
                 "i need to connect my headphones, open bluetooth",
-                Command::OpenSettings(SettingsPage::Bluetooth),
+                Command::OpenSettings(SettingsPage::BLUETOOTH),
             ),
             (
                 "What networks are there? Open wifi settings.",
-                Command::OpenSettings(SettingsPage::Wifi),
+                Command::OpenSettings(SettingsPage::WIFI),
             ),
         ] {
             assert_eq!(commands(text), [want], "{text}");
         }
         assert_eq!(commands("write a letter, open notepad"), []);
+    }
+
+    #[test]
+    fn what_is_said_to_an_open_calculator() {
+        for (text, keys) in [
+            ("multiply 6 by 7 on this calculator", "6*7="),
+            ("Subtract four from twenty five.", "25-4="),
+            ("add 12 and 30 here", "12+30="),
+            ("divide ninety-nine by 2", "99/2="),
+            ("press nine and after that minus, four and equals", "9-4="),
+            ("press 8, then the plus key, then 5, then equals", "8+5="),
+            ("hit 2.5 times twenty one", "2.5*21"),
+            ("press 1 2 3 divided by 4 and then equals.", "123/4="),
+        ] {
+            assert_eq!(calculator_keys(text).as_deref(), Some(keys), "{text}");
+        }
+        for text in [
+            "press the 7 key",
+            "press the clear button",
+            "press plus and equals",
+            "press 5 and then close the window",
+            "add milk and bread",
+            "add 5 to my shopping list",
+            "what is 6 times 7",
+            "press enter",
+        ] {
+            assert_eq!(calculator_keys(text), None, "{text}");
+        }
+        assert_eq!(sum("multiply 6 by 7"), sum("6 times 7"));
+        assert!(sum("subtract 2 from 9").unwrap().contains(" is 7."));
+    }
+
+    #[test]
+    fn pages_of_windows_settings_have_many_names() {
+        let label = |text: &str| match commands(text).as_slice() {
+            [Command::OpenSettings(page)] => Some(page.label()),
+            _ => None,
+        };
+        for (text, page) in [
+            ("show me the mouse settings", "Mouse"),
+            ("open sound settings", "Sound"),
+            ("take me to the date and time settings", "Date & time"),
+            ("go to the default apps settings", "Default apps"),
+            ("open the wallpaper settings", "Background"),
+            ("open the battery settings page", "Power"),
+        ] {
+            assert_eq!(label(text), Some(page), "{text}");
+        }
+        for text in [
+            "open the camera",
+            "open clock",
+            "show me the time",
+            "open storage",
+        ] {
+            assert_eq!(label(text), None, "{text}");
+        }
+        let page = |text: &str| settings_page(text).map(SettingsPage::label);
+        assert_eq!(
+            page("take me to the Windows Update page"),
+            Some("Windows Update")
+        );
+        assert_eq!(page("go to the storage page"), Some("Storage"));
+        assert_eq!(page("go to the jobs page"), None);
+        assert_eq!(page("go to storage"), None);
     }
 
     #[test]
@@ -2697,6 +2954,27 @@ mod tests {
         ] {
             assert_eq!(commands(text), [Command::Click(name.into())], "{text}");
         }
+        let click = |name: &str| vec![Command::Click(name.into())];
+        assert_eq!(commands("press the 7 key"), click("7"));
+        assert_eq!(commands("press the plus key"), click("plus"));
+        assert_eq!(commands("open the File menu"), click("File"));
+        for other in [
+            "open the start menu",
+            "press the windows key",
+            "press the f12 key",
+        ] {
+            let found = sure(other, &|_| false);
+            let clicks = matches!(found.as_deref(), Some([Command::Click(_)]));
+            assert!(!clicks, "{other}: {found:?}");
+        }
+        assert_eq!(
+            commands("press the enter key"),
+            [Command::Press(parse_keys("enter").unwrap())]
+        );
+        assert_eq!(
+            steps_here("press 8, then the plus key, then 5, then equals").unwrap(),
+            ["press 8", "press the plus key", "press 5", "press equals"]
+        );
         assert_eq!(commands("click 12"), [Command::ClickNumber(12)]);
         assert_eq!(
             commands("press enter"),

@@ -5,13 +5,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::prelude::BASE64_STANDARD;
 use serde_json::{Value, json};
 
 use super::net::{self, Net};
 use super::plan::{self, Planned};
-use super::{Brain, Sight, Talk, View};
+use super::{Brain, Sight, Talk, View, holo};
 use crate::capture::Shot;
 use crate::engine::{Connection, Engine, Eyes};
 use crate::intent::{LABELS, Sorted};
@@ -41,6 +39,9 @@ const FAST_SIDE: u32 = 1600;
 /// The processor needs seconds for each picture, and more for a large one.
 const SLOW_SIDE: u32 = 960;
 /// Letters of a page that fit next to a picture.
+/// Holo decides the next step only if it is awake by then. The other model can
+/// do it from the list of controls.
+const SIGHT_WAIT: Duration = Duration::from_secs(6);
 const PAGE_TEXT: usize = 9000;
 const HIDDEN: usize = 1500;
 
@@ -312,14 +313,7 @@ fn message(role: &str, content: &str) -> Value {
 /// far it was before the last message, so the next text about the same
 /// picture takes 0.3 seconds instead of more than one.
 fn with_picture(shot: &Shot, eyes: Eyes, text: &str) -> Vec<Value> {
-    let longest = if eyes == Eyes::Fast {
-        FAST_SIDE
-    } else {
-        SLOW_SIDE
-    };
-    let sized = shot.sized(longest);
-    let jpeg = BASE64_STANDARD.encode(&sized.as_ref().unwrap_or(shot).jpeg);
-    let url = format!("data:image/jpeg;base64,{jpeg}");
+    let url = holo::picture(shot, side(eyes));
     let picture = json!([{"type": "image_url", "image_url": {"url": url}}]);
     vec![
         message("system", LOOKING),
@@ -496,10 +490,53 @@ fn body(messages: Vec<Value>, max_tokens: u32, slot: u8, format: Option<Value>) 
     body
 }
 
+fn message_of(body: &str) -> Option<Value> {
+    let mut value: Value = serde_json::from_str(body).ok()?;
+    // An index would stop Hukum if the answer has another form.
+    let message = value.pointer_mut("/choices/0/message")?.take();
+    message.is_object().then_some(message)
+}
+
 fn text_of(body: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(body).ok()?;
-    let text = value["choices"][0]["message"]["content"].as_str()?;
-    Some(text.trim().to_string())
+    let message = message_of(body)?;
+    Some(message["content"].as_str()?.trim().to_string())
+}
+
+/// Its first picture takes some seconds, so the engine shows it one.
+pub fn warm_up_sight(connection: &Connection) -> bool {
+    let limit = Duration::from_secs(90);
+    let address = format!("{}v1/chat/completions", connection.base);
+    let Ok(shot) = crate::capture::red_square(1600, 1000, (900, 600), 60) else {
+        return false;
+    };
+    let view = View {
+        goal: "click the red square".into(),
+        ..View::default()
+    };
+    // Both kinds of work: the place of something, and the next step.
+    let url = holo::picture(&shot, side(connection.eyes));
+    let memory = holo::Memory::default();
+    [
+        holo::next_body(&view, &memory, &url),
+        holo::find_body(&url, "red square"),
+    ]
+    .iter()
+    .all(|body| {
+        Net::in_background(Arc::new(Gate::default()), limit)
+            .and_then(|net| {
+                let key = net::bearer(&connection.key)?;
+                net.send(&address, Some(body), &[key], &mut || {})
+            })
+            .is_ok_and(|answer| answer.status == 200 && message_of(&answer.body).is_some())
+    })
+}
+
+fn side(eyes: Eyes) -> u32 {
+    if eyes == Eyes::Fast {
+        FAST_SIDE
+    } else {
+        SLOW_SIDE
+    }
 }
 
 /// The first request after a start is slow, so the engine makes one.
@@ -527,6 +564,7 @@ pub fn warm_up(connection: &Connection) -> bool {
     works
 }
 
+#[derive(Clone)]
 enum Place {
     Engine(Arc<Engine>),
     #[cfg(test)]
@@ -539,12 +577,24 @@ pub const NAME: &str = "the AI on this PC";
 pub struct Local {
     net: Net,
     place: Place,
+    /// Holo, for everything with the screen. Without it, the model that thinks
+    /// uses its own eyes, if it has some.
+    sight: Option<Place>,
+    /// What Holo did for the present task.
+    memory: holo::Memory,
 }
 
 impl Local {
     /// Its own gate stays in Private Mode, so it can never reach the cloud.
     pub fn new(engine: Arc<Engine>) -> Result<Self> {
         Self::at(Place::Engine(engine))
+    }
+
+    /// The second engine looks at the screen and decides what to do there.
+    pub fn with_sight(engine: Arc<Engine>, sight: Arc<Engine>) -> Result<Self> {
+        let mut local = Self::new(engine)?;
+        local.sight = Some(Place::Engine(sight));
+        Ok(local)
     }
 
     fn at(place: Place) -> Result<Self> {
@@ -554,34 +604,57 @@ impl Local {
             "the local AI",
             "the local AI stopped. It is starting again. Please repeat that.".into(),
         )?;
-        Ok(Self { net, place })
+        Ok(Self {
+            net,
+            place,
+            sight: None,
+            memory: holo::Memory::default(),
+        })
     }
 
     fn connection(&self, wait: Duration) -> Result<Connection> {
-        match &self.place {
-            Place::Engine(engine) => engine.connection(wait),
-            #[cfg(test)]
-            Place::Fixed(connection) => Ok(connection.clone()),
-        }
+        self.place.connection(wait)
+    }
+
+    /// Holo, if it is there and has its file for pictures.
+    fn sight(&self, wait: Duration) -> Option<(Place, Eyes)> {
+        let place = self.sight.clone()?;
+        let eyes = place.connection(wait).ok()?.eyes;
+        (eyes != Eyes::None).then_some((place, eyes))
     }
 
     fn ask(&self, body: &Value) -> Result<String> {
+        let message = self.send(&self.place, body)?;
+        let text = message["content"].as_str();
+        text.map(|text| text.trim().to_string())
+            .ok_or_else(|| self.net.odd_answer())
+    }
+
+    fn ask_holo(&self, place: &Place, body: &Value) -> Result<String> {
+        let message = self.send(place, body)?;
+        match message["content"].as_str().map(str::trim) {
+            Some(text) if !text.is_empty() => Ok(text.to_string()),
+            _ => Err(self.net.odd_answer()),
+        }
+    }
+
+    fn send(&self, place: &Place, body: &Value) -> Result<Value> {
         let mut again = true;
         loop {
-            let to = self.connection(START_WAIT)?;
+            let to = place.connection(START_WAIT)?;
             let address = format!("{}v1/chat/completions", to.base);
             let start = std::time::Instant::now();
             let key = net::bearer(&to.key)?;
             let result = self.net.send(&address, Some(body), &[key], &mut || {});
             match result {
                 Ok(answer) if answer.status == 200 => {
-                    return text_of(&answer.body).ok_or_else(|| self.net.odd_answer());
+                    return message_of(&answer.body).ok_or_else(|| self.net.odd_answer());
                 }
                 Ok(_) => return Err(self.net.odd_answer()),
                 Err(Error::Failed(why)) => {
                     // Stuck, not only busy.
                     if start.elapsed() >= TIMEOUT
-                        && let Place::Engine(engine) = &self.place
+                        && let Place::Engine(engine) = place
                     {
                         engine.restart();
                     } else if again {
@@ -599,6 +672,16 @@ impl Local {
     }
 }
 
+impl Place {
+    fn connection(&self, wait: Duration) -> Result<Connection> {
+        match self {
+            Self::Engine(engine) => engine.connection(wait),
+            #[cfg(test)]
+            Self::Fixed(connection) => Ok(connection.clone()),
+        }
+    }
+}
+
 /// Can it sort a request? For the status, never next to a task.
 pub fn check_words(engine: &Arc<Engine>) -> Result<()> {
     let sorted = Local::for_tests(engine)?.sort("fire up notepad")?;
@@ -609,10 +692,20 @@ pub fn check_words(engine: &Arc<Engine>) -> Result<()> {
 
 /// Can it find a red square in a made-up picture?
 pub fn check_eyes(engine: &Arc<Engine>) -> Result<()> {
-    let local = Local::for_tests(engine)?;
+    check_square(&Local::for_tests(engine)?)
+}
+
+/// The same for Holo.
+pub fn check_sight(engine: &Arc<Engine>) -> Result<()> {
+    let mut local = Local::for_tests(engine)?;
+    local.sight = Some(Place::Engine(Arc::clone(engine)));
+    check_square(&local)
+}
+
+fn check_square(local: &Local) -> Result<()> {
     let eyes = local.connection(START_WAIT)?.eyes;
     let shot = crate::capture::red_square(1200, 800, (900, 600), 60)?;
-    let (x, y) = local.find(&shot, eyes, "click the red square")?;
+    let (x, y) = local.find(&shot, eyes, "the red square")?;
     (x.abs_diff(750) <= 60 && y.abs_diff(750) <= 60)
         .then_some(())
         .ok_or_else(wrong_answer)
@@ -629,6 +722,8 @@ impl Local {
         Ok(Self {
             net: Net::in_background(Arc::new(Gate::default()), TIMEOUT)?,
             place: Place::Engine(Arc::clone(engine)),
+            sight: None,
+            memory: holo::Memory::default(),
         })
     }
 
@@ -639,8 +734,45 @@ impl Local {
 
     /// Where this is in the picture, from 0 to 1000 in both directions.
     fn find(&self, shot: &Shot, eyes: Eyes, what: &str) -> Result<(u16, u16)> {
+        if let Some((place, eyes)) = self.sight(START_WAIT) {
+            let url = holo::picture(shot, side(eyes));
+            let reply = self.ask_holo(&place, &holo::find_body(&url, what))?;
+            return holo::point_in(&reply).ok_or_else(|| self.net.odd_answer());
+        }
         let reply = self.ask(&find_body(shot, eyes, what))?;
         point_in(&reply).ok_or_else(|| self.net.odd_answer())
+    }
+}
+
+impl Local {
+    /// The next step by Holo, from the picture and the list of controls. `None`:
+    /// its call made no sense, so the other model has to do it.
+    fn next_by_holo(&mut self, view: &View) -> Result<Option<String>> {
+        self.memory.begin();
+        let Some(shot) = &view.shot else {
+            return Ok(None);
+        };
+        let Some((place, eyes)) = self.sight(SIGHT_WAIT) else {
+            return Ok(None);
+        };
+        // The user named something that Windows does not know. Then only the
+        // place in the picture is wanted.
+        if view.unknown.is_some() && !view.names().any(|(_, name)| view.fits(name)) {
+            return self.click_in(shot, eyes, &view.goal).map(Some);
+        }
+        let url = holo::picture(shot, side(eyes));
+        self.memory.learn(view);
+        let message = self.send(&place, &holo::next_body(view, &self.memory, &url))?;
+        let Some(call) = holo::call_in(&message) else {
+            return Ok(None);
+        };
+        let proposal = holo::proposal(&call, view);
+        self.memory.add(call, url);
+        match proposal {
+            Some(holo::Proposal::Action(action)) => Ok(Some(action.to_string())),
+            Some(holo::Proposal::GiveUp) => Err(Error::failed("the local AI could not do this.")),
+            None => Ok(None),
+        }
     }
 }
 
@@ -658,9 +790,19 @@ impl Brain for Local {
         }
     }
 
+    fn take_back(&mut self) {
+        self.memory.take_back();
+    }
+
     fn sees(&self) -> bool {
-        self.connection(START_WAIT)
-            .is_ok_and(|connection| connection.eyes != Eyes::None)
+        self.sight(START_WAIT).is_some()
+            || self
+                .connection(START_WAIT)
+                .is_ok_and(|connection| connection.eyes != Eyes::None)
+    }
+
+    fn acts(&self) -> bool {
+        self.sight(SIGHT_WAIT).is_some()
     }
 
     fn see(&mut self, sight: &Sight, _: &mut dyn FnMut(Status)) -> Result<String> {
@@ -673,6 +815,10 @@ impl Brain for Local {
             if !text.is_empty() && !found_nothing(&text) {
                 return Ok(text);
             }
+        }
+        if let (Some(shot), Some((place, eyes))) = (&sight.shot, self.sight(START_WAIT)) {
+            let url = holo::picture(shot, side(eyes));
+            return self.ask_holo(&place, &holo::see_body(sight, &url));
         }
         let text = self.ask(&see_body(sight, eyes))?;
         if text.is_empty() {
@@ -690,6 +836,12 @@ impl Brain for Local {
     }
 
     fn next(&mut self, view: &View, _: &mut dyn FnMut(Status)) -> Result<String> {
+        match self.next_by_holo(view) {
+            Ok(Some(action)) => return Ok(action),
+            // It stopped just now. The list of controls is still there.
+            Ok(None) | Err(Error::Failed(_)) => {}
+            Err(error) => return Err(error),
+        }
         let eyes = self.connection(START_WAIT)?.eyes;
         let picture = view.shot.as_ref().filter(|_| eyes != Eyes::None);
         // The user named something that has no name here. From a list, a small
@@ -1038,6 +1190,7 @@ mod tests {
             value: None,
             state: None,
             disabled: false,
+            place: None,
         };
         let mut view = View {
             goal: "write Pune in the city box".into(),

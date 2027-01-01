@@ -90,6 +90,11 @@ pub fn hearing(what: &'static str) {
     tracing::info!(target: TARGET, what, "ears");
 }
 
+/// The engine for the screen.
+pub fn seeing(what: &'static str) {
+    tracing::info!(target: TARGET, what, "eyes");
+}
+
 pub fn voice(what: &'static str) {
     tracing::info!(target: TARGET, what, "voice");
 }

@@ -15,6 +15,7 @@ In the program:
 
 Downloaded after the installation, from huggingface.co:
   Qwen3.5 and Qwen3-ASR       Apache License 2.0      the text is in sherpa-onnx.txt
+  Holo3.1 0.8B, by H Company  Apache License 2.0      the text is in sherpa-onnx.txt
 
 The Rust and Tauri libraries are under the MIT License or the Apache
 License 2.0.

@@ -344,7 +344,7 @@ pub fn launch_url(url: &str) -> Result<()> {
 }
 
 pub fn launch_settings(page: SettingsPage) -> Result<()> {
-    launch(page.link().to_string())
+    launch(page.link())
 }
 
 /// Where the user allows apps to use the microphone.

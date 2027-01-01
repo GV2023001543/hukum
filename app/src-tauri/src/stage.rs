@@ -128,9 +128,26 @@ pub fn show(app: &AppHandle, label: &str, on: bool) {
     }
 }
 
+/// The user called: follow what happens in the window they work in, so that
+/// Hukum knows it when the request comes.
+pub fn watch(app: &AppHandle) {
+    if let Some(target) = target() {
+        app.state::<Hukum>().eyes.open(target);
+    }
+}
+
+/// Nobody needs Hukum now.
+fn rest(app: &AppHandle) {
+    let hukum = app.state::<Hukum>();
+    if !hukum.worker.busy.load(SeqCst) {
+        hukum.eyes.close();
+    }
+}
+
 /// The user called: show the pill, ready for typing.
 pub fn open(app: &AppHandle) {
     app.state::<Hukum>().engine.wake();
+    watch(app);
     HIDDEN.store(false, SeqCst);
     place(app);
     if let Some(bar) = app.get_webview_window("bar") {
@@ -150,6 +167,7 @@ pub fn appear(app: &AppHandle) {
 /// Nothing on the screen. Hukum is in the tray and still hears its name.
 pub fn hide(app: &AppHandle) {
     HIDDEN.store(true, SeqCst);
+    rest(app);
     show(app, "bar", false);
 }
 
@@ -284,6 +302,7 @@ pub fn menu(app: AppHandle, page: WebviewWindow) {
 /// The drop is small now, and nothing is left to read.
 #[tauri::command]
 pub fn bar_done(app: AppHandle) {
+    rest(&app);
     if HIDDEN.load(SeqCst) {
         show(&app, "bar", false);
     }

@@ -8,7 +8,7 @@ use url::Url;
 
 use super::{Agent, BROWSERS, FOCUS_LEFT, OPEN_LIMIT, expired};
 use crate::brain::plan;
-use crate::commands::{Command, parse_keys};
+use crate::commands::{Command, SettingsPage, parse_keys};
 use crate::context::{self, Mode, Nth, On, Video, Wish};
 use crate::history::Summary;
 use crate::input;
@@ -57,6 +57,7 @@ enum Place {
     Box(WindowId, Option<&'static str>),
     /// A site that is not open.
     Site(&'static str),
+    Settings,
 }
 
 /// A video link on the screen.
@@ -127,7 +128,7 @@ impl Agent {
 
     // ----- Where -----
 
-    fn is_browser(id: WindowId) -> bool {
+    pub(super) fn is_browser(id: WindowId) -> bool {
         window::describe(id).is_ok_and(|w| BROWSERS.contains(&w.exe.as_str()))
     }
 
@@ -213,6 +214,7 @@ impl Agent {
                 None => Some(Place::Site("youtube")),
             },
             (On::Site(name), _) => Some(Place::Site(name)),
+            (On::Settings, _) => Some(Place::Settings),
             (On::Here, Some(id)) => Some(Place::Box(id, open)),
             (On::Open, Some(id)) if open.is_some() => Some(Place::Box(id, open)),
             // The user opened this app with Hukum to do something in it. An
@@ -258,6 +260,7 @@ impl Agent {
             (Wish::Pause, Place::YouTube(Some(id))) => self.set_playing(id, false),
             (Wish::Resume, Place::YouTube(Some(id))) => self.set_playing(id, true),
             (Wish::Search { words, .. }, Place::Box(id, site)) => self.search_at(id, site, words),
+            (Wish::Search { words, .. }, Place::Settings) => self.search_settings(words),
             (Wish::Search { words, .. }, Place::Site(site)) => self
                 .dispatch(&plan::search_on(site, words), None)
                 .map(Here::Finished),
@@ -274,6 +277,29 @@ impl Agent {
         window::activate(id)?;
         self.mark_sent()?;
         self.plan_again()
+    }
+
+    /// The search of Windows Settings. Its first answer opens with Enter.
+    fn search_settings(&mut self, words: &str) -> Result<Here> {
+        let is_open = |id: &WindowId| {
+            window::describe(*id).is_ok_and(|w| {
+                w.class_name == "ApplicationFrameWindow"
+                    && window::app_id(w.id)
+                        .is_some_and(|id| id.to_lowercase().contains("immersivecontrolpanel"))
+            })
+        };
+        let mut found = window::list().into_iter().find(is_open);
+        if found.is_none() {
+            let _ = self.open_settings(SettingsPage::DISPLAY)?;
+            self.plan_again()?;
+            found = window::list().into_iter().find(is_open);
+            // Its search box comes a little later.
+            stop::sleep(Duration::from_millis(900))?;
+        }
+        match found {
+            Some(id) => self.search_at(id, None, words),
+            None => Ok(Here::Usual),
+        }
     }
 
     fn search_at(&mut self, id: WindowId, site: Option<&'static str>, words: &str) -> Result<Here> {
@@ -303,10 +329,15 @@ impl Agent {
             // The address has the words now, or the window shows them.
             let url = self.address(id)?;
             let told = url.is_some_and(|url| {
+                let words = intent::plain(words);
+                // Wikipedia goes directly to the article: /wiki/Black_hole.
+                let last = url.path_segments().and_then(|mut parts| parts.next_back());
+                let article = last.unwrap_or_default().replace('_', " ");
                 Some(&url) != before.as_ref()
-                    && url
-                        .query_pairs()
-                        .any(|(_, value)| intent::plain(&value) == intent::plain(words))
+                    && (intent::plain(&article) == words
+                        || url
+                            .query_pairs()
+                            .any(|(_, value)| intent::plain(&value) == words))
             });
             if told || (site.is_none() && self.mentions_on_screen(id, words)?) {
                 return Ok(Some(()));

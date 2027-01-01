@@ -427,7 +427,10 @@ impl Remote {
         able: Checked,
         tell: &mut dyn FnMut(Status),
     ) -> std::result::Result<String, Bad> {
-        let shot = view.shot.as_ref().filter(|_| able.sees.is_some());
+        // A picture with open menus can show other windows too.
+        let may_go = |shot: &&crate::capture::Shot| !(self.cloud && shot.whole_screen);
+        let shot = view.shot.as_ref().filter(may_go);
+        let shot = shot.filter(|_| able.sees.is_some());
         let mut system = SYSTEM_PROMPT.to_string();
         let mut size = None;
         if let (Some(shot), Some(Places::Pixels)) = (shot, able.sees) {
@@ -657,6 +660,7 @@ fn made_up_window() -> (View, ControlId) {
         value: None,
         state: None,
         disabled: false,
+        place: None,
     };
     let view = View {
         goal: "Click the button \"Save\"".into(),

@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use hukum_core::brain::local;
 use hukum_core::engine::Engine;
+use hukum_core::eyes::Eyes;
 use hukum_core::privacy::{Choices, Gate};
 use hukum_core::types::{Error, Result};
 use hukum_core::voice::{Mouth, better};
@@ -47,9 +48,13 @@ struct Hukum {
     /// The same as in `choices`, for the task that runs now.
     never_ask: Arc<AtomicBool>,
     may_look: Arc<AtomicBool>,
+    /// Open from the call until the end of the task.
+    eyes: Eyes,
     engine: Arc<Engine>,
     /// For the words after the name.
     hearing: Arc<Engine>,
+    /// Looks at the screen and decides what to do there.
+    sight: Arc<Engine>,
     /// Whether the local AI really works, not only whether it is here.
     parts: Parts,
     waiting: Arc<Waiting>,
@@ -84,6 +89,16 @@ fn said(error: Error) -> String {
 }
 
 impl Hukum {
+    /// What thinks, what hears and what sees.
+    fn engines(&self) -> [Arc<Engine>; 3] {
+        [&self.engine, &self.hearing, &self.sight].map(Arc::clone)
+    }
+
+    /// A file arrived, or the user wants it.
+    fn try_again(&self) {
+        self.engines().iter().for_each(|engine| engine.try_again());
+    }
+
     fn change(&self, change: impl FnOnce(&mut Choices)) -> Result<()> {
         let path = Choices::default_path()
             .ok_or_else(|| Error::failed("Windows did not say where to save settings."))?;
@@ -132,6 +147,7 @@ fn calm(app: &AppHandle, text: &str) {
     } else if hukum.mouth.is_talking() {
         "speaking"
     } else {
+        hukum.eyes.close();
         "idle"
     };
     phase(app, kind, text);
@@ -153,6 +169,7 @@ fn heard(app: &AppHandle, rest: Option<&str>) {
     }
     log::voice("request heard");
     stage::appear(app);
+    stage::watch(app);
     // The few words that are no request, in any language.
     let word = tongue::english(text, &[]);
     let word = word.as_deref().unwrap_or(text);
@@ -256,6 +273,7 @@ fn asked(app: &AppHandle, question: &prompt::Shown) {
 /// Called by the worker at the end of a task.
 fn finished(app: &AppHandle, shown: worker::Shown, by_voice: bool) {
     frame::hide(app);
+    app.state::<Hukum>().eyes.close();
     stage::appear(app);
     phase(app, "idle", "");
     let (message, state) = (shown.message.clone(), shown.state);
@@ -366,27 +384,36 @@ fn set_up(app: &AppHandle) -> tauri::Result<()> {
         models::hearing,
         Box::new(better::warm_up),
     ));
+    let sight = Arc::new(Engine::start_seeing(
+        Engine::folder(),
+        models::seeing,
+        Box::new(local::warm_up_sight),
+    ));
     let downloads = Downloads::default();
     let needs_setup = !downloads.is_complete() && !choices.setup_seen;
     let (hotkey, wake) = (choices.hotkey.clone(), choices.wake);
     let never_ask = Arc::new(AtomicBool::new(choices.never_ask));
     let may_look = Arc::new(AtomicBool::new(choices.look));
+    let eyes = Eyes::new(Arc::clone(&may_look));
     app.manage(Hukum {
         worker: worker::start(
             app.clone(),
             Arc::clone(&gate),
-            Arc::clone(&engine),
+            [Arc::clone(&engine), Arc::clone(&sight)],
             Arc::clone(&waiting),
             Arc::clone(&never_ask),
             Arc::clone(&may_look),
+            eyes.clone(),
         ),
         ears: Ears::new(),
         gate,
         choices: Mutex::new(choices),
         never_ask,
         may_look,
+        eyes,
         engine,
         hearing,
+        sight,
         parts: Parts::default(),
         waiting,
         mouth,

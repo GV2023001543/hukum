@@ -39,6 +39,8 @@ pub enum On {
     Site(&'static str),
     /// "Search here for".
     Here,
+    /// "Search the settings for".
+    Settings,
     /// The user did not say it.
     Open,
 }
@@ -307,6 +309,14 @@ fn search(text: &str, on_youtube: bool, app_exists: AppExists) -> Option<Wish> {
         rest = words;
     }
     rest = after(rest, "for").unwrap_or(rest).trim_matches(is_edge);
+    if on == On::Open
+        && let Some(words) = in_settings(no_article(place), rest)
+        && !has_second_verb(words)
+    {
+        let words = words.to_string();
+        let on = On::Settings;
+        return Some(Wish::Search { words, on });
+    }
     for name in NAMED {
         for joint in ["on", "in"] {
             if let Some(words) = before(rest, &format!("{joint} {name}")) {
@@ -357,6 +367,35 @@ fn search(text: &str, on_youtube: bool, app_exists: AppExists) -> Option<Wish> {
     }
     let words = rest.to_string();
     Some(Wish::Search { words, on })
+}
+
+/// "The settings for night light", or "night light in the settings".
+fn in_settings<'a>(place: &'a str, rest: &'a str) -> Option<&'a str> {
+    let first = after_any(place, &["settings for", "windows settings for"]);
+    let last = ["in settings", "in the settings", "in windows settings"]
+        .iter()
+        .find_map(|end| before(rest, end));
+    let words = first.or(last)?.trim_matches(is_edge);
+    (!words.is_empty()).then_some(words)
+}
+
+/// "Search Wikipedia for black hole and open the article": the search, and
+/// what comes after it.
+pub fn search_first<'a>(text: &'a str, app_exists: AppExists) -> Option<(Wish, &'a str)> {
+    const NEXT: [&str; 8] = [
+        "open", "click", "play", "select", "choose", "press", "show", "scroll",
+    ];
+    let text = clean(text);
+    [", and then ", " and then ", ", then ", " then ", " and "]
+        .iter()
+        .find_map(|joint| {
+            let (first, rest) = text.split_once(joint)?;
+            after_any(rest, &NEXT)?;
+            match wish(first, app_exists)? {
+                found @ Wish::Search { .. } => Some((found, rest)),
+                _ => None,
+            }
+        })
 }
 
 // ----- Where the user is -----
@@ -905,6 +944,12 @@ mod tests {
             ),
             ("search on Amazon for a lamp", "a lamp", On::Site("amazon")),
             ("search here for invoices", "invoices", On::Here),
+            (
+                "search the settings for night light",
+                "night light",
+                On::Settings,
+            ),
+            ("search for mouse in settings", "mouse", On::Settings),
             ("find invoices on this page", "invoices", On::Here),
             ("search for cats and dogs", "cats and dogs", On::Open),
         ] {

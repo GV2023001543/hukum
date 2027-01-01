@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use hukum_core::brain::local;
 use hukum_core::engine::{self, Engine, State};
 use hukum_core::log;
+use hukum_core::models;
 use hukum_core::types::Result;
 use hukum_core::voice::better;
 use serde::Serialize;
@@ -36,7 +37,7 @@ type Test = fn(&Arc<Engine>) -> Result<()>;
 #[derive(Default)]
 pub struct Parts {
     rows: Mutex<Vec<Row>>,
-    again: [AtomicBool; 2],
+    again: [AtomicBool; 3],
 }
 
 impl Parts {
@@ -65,7 +66,9 @@ pub fn start(app: &AppHandle) {
     let think: &[(&str, Test)] = &[("ai", local::check_words), ("eyes", local::check_eyes)];
     let hear: &[(&str, Test)] = &[("ears", better::check)];
     watch(app, 0, Arc::clone(&hukum.engine), think);
+    let look: &[(&str, Test)] = &[("eyes", local::check_sight)];
     watch(app, 1, Arc::clone(&hukum.hearing), hear);
+    watch(app, 2, Arc::clone(&hukum.sight), look);
 }
 
 fn watch(
@@ -84,6 +87,10 @@ fn watch(
             let status = engine.status();
             if status.state != State::Ready {
                 tested = None;
+                if number == 2 && status.state == State::Missing {
+                    // Until Holo is here, the other model may have eyes.
+                    continue;
+                }
                 let state = if status.state == State::Starting {
                     "starting"
                 } else {
@@ -93,6 +100,9 @@ fn watch(
                     &status.state,
                 )));
                 for (part, _) in parts {
+                    if number == 0 && *part == "eyes" && models::seeing().is_some() {
+                        continue;
+                    }
                     all.set(Row {
                         part,
                         state,

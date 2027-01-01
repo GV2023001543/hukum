@@ -554,6 +554,46 @@ questions), `frame.rs` (the blue frame).
 - Pictures stay in memory. One of the whole screen never leaves the PC. The
   user can turn all of this off.
 
+### Holo decides what to do on the screen
+Asked for by the user on 1 January 2027. Code: `brain/holo.rs` (H Company's own
+message format), `brain/local.rs`, `engine.rs` (`Work::See`), `agent/goal.rs`.
+- Holo3.1 0.8B runs in an own llama.cpp engine beside Qwen and Qwen3-ASR, on PCs
+  with 7 GB of memory or more. H Company published no file for llama.cpp, so a
+  public conversion is used, with a fixed version and checksum. Qwen stays the
+  model for plans and answers, Qwen3-ASR for speech.
+- The order: fixed rules, then Qwen's plan, and Holo for every step that has to be
+  found on the screen. It gets a fresh picture with the open menus, the names and
+  places that Windows reports, and its own earlier steps with their results. If
+  it is missing or fails, Qwen chooses from the list of names, and then a cloud
+  service, if the user allowed one.
+- Holo only proposes one action. It becomes the action of section 12, and the
+  rules of section 14 decide about it, as for any model. It cannot start programs
+  or commands.
+- "It is done" before anything was done is not accepted the first time. A change
+  that the user did not ask for, such as a switch in Settings or closing a
+  window, is refused once with the reason. If it still wants it, the user decides.
+- Restart, shut down, sign out and hibernate always ask, also with "Do everything
+  without asking". On 1 January 2027 a test clicked "Restart now" by mistake.
+
+### Watching the screen while Hukum is called
+Asked for by the user on 1 January 2027. It replaces "no live video" of section
+1 in this one way. Code: `eyes.rs`.
+- From the call (name, hotkey, microphone or a typed request) until the end of the
+  task, the window the user works in is looked at about 4 times a second. No
+  model takes part: two pictures in a row tell what moves. It ends by itself
+  after 60 seconds if no task needs it.
+- A decision waits until nothing moved for a quarter of a second, 1.5 seconds at
+  most. A place that moves for longer than a second, such as a video, and
+  Hukum's own windows do not count.
+- If a quarter of the window changed while a model on this PC was thinking, its
+  decision is thrown away and it looks again, at most twice for a step. A cloud
+  service is not asked twice.
+- The model is not told what changed. Measured with 29 recorded situations,
+  Holo then decided worse: 22 right instead of 26.
+- Only the last picture is kept, in memory. Nothing is saved, logged or sent.
+  Blocked windows, such as terminals, are not watched, and "Look at the screen"
+  in Settings turns this off too.
+
 ### Telugu and Hindi (later)
 Asked for by the user on 31 December 2026, and put off on 1 January 2027: first
 English has to become more accurate. They were in version 0.3.0. The code is
@@ -586,6 +626,7 @@ English has to become more accurate. They were in version 0.3.0. The code is
 | Part | Choice |
 |---|---|
 | Local AI | llama.cpp with Vulkan, Qwen3.5 4B, 2B or 0.8B, 4 bit, each with its vision file |
+| What to do on the screen | Holo3.1 0.8B, 4 bit, with its vision file, in an own llama.cpp engine |
 | Words in pictures | Text recognition of Windows |
 | Speech or not | Silero VAD |
 | Name | openWakeWord's general parts and an own last part, see voice-training |

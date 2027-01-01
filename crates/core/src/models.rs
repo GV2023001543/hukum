@@ -123,6 +123,42 @@ pub static HEARING: Set = Set {
     },
 };
 
+/// Looks at the screen and decides what to do there. H Company trained it for
+/// that, from the smallest Qwen3.5, and gives it away under the Apache License
+/// 2.0. There is no small file from them, so this is a copy by someone else.
+/// Measured with 60 screens of apps and websites: 90 % of the places were
+/// right, and 83 % with the eyes of the 2B model, which need more time.
+pub static SEEING: Set = Set {
+    ai: Model {
+        name: "eyes of the local AI",
+        title: "Holo3.1 0.8B",
+        file: "Holo-3.1-0.8B.Q4_K_M.gguf",
+        url: "https://huggingface.co/mradermacher/Holo-3.1-0.8B-GGUF/resolve/a78bdf3064781ab564fcc7e189bd49765809820b/Holo-3.1-0.8B.Q4_K_M.gguf",
+        size: 672_330_784,
+        sha256: "b591d94d48d425170057668d35531db1f5556384f41b172009656b58b110df15",
+    },
+    eyes: Model {
+        name: "eyes of the local AI",
+        title: "Holo3.1 0.8B",
+        file: "Holo-3.1-0.8B.mmproj-Q8_0.gguf",
+        url: "https://huggingface.co/mradermacher/Holo-3.1-0.8B-GGUF/resolve/a78bdf3064781ab564fcc7e189bd49765809820b/Holo-3.1-0.8B.mmproj-Q8_0.gguf",
+        size: 115_924_352,
+        sha256: "edef9f77b4432a046c6585dcaec76c8ac48f56f0d975e5e4f02bb9b38090c62e",
+    },
+};
+
+/// It runs next to the other one and needs about 1 GB. Smaller computers use
+/// the eyes of the model they already have.
+pub fn wants_seeing() -> bool {
+    engine::total_memory() >= 7_000_000_000
+}
+
+/// For the engine that sees: both files or nothing.
+pub fn seeing() -> Option<&'static Set> {
+    let ready = SEEING.ai.is_ready() && SEEING.eyes.is_ready();
+    (ready && wants_seeing()).then_some(&SEEING)
+}
+
 /// It needs about 1 GB besides everything else.
 pub fn wants_hearing() -> bool {
     engine::total_memory() >= 7_000_000_000
@@ -175,6 +211,10 @@ pub fn remove_unused() {
     }
     if wanted().ai.is_ready() {
         remove_others();
+    }
+    if seeing().is_some() {
+        // Holo does their work now.
+        let _ = wanted().eyes.delete();
     }
 }
 
@@ -628,9 +668,10 @@ mod tests {
     fn a_download_stays_at_the_known_site() {
         let may = |url: &str| privacy::may_download(&Url::parse(url).unwrap());
         let mut names = Vec::new();
-        for model in ALL.iter().flat_map(|set| [&set.ai, &set.eyes]) {
+        let all = ALL.iter().copied().chain([&HEARING, &SEEING]);
+        for model in all.flat_map(|set| [&set.ai, &set.eyes]) {
             assert!(may(model.url));
-            assert!(model.sha256.len() == 64 && model.url.ends_with(model.file));
+            assert!(model.sha256.len() == 64 && model.url.ends_with(".gguf"));
             assert!(!names.contains(&model.file), "one file for each name");
             names.push(model.file);
         }

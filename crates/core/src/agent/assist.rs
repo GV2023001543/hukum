@@ -92,6 +92,9 @@ impl Agent {
         if text.is_empty() {
             return Err(Error::failed("tell me what to do, such as: open notepad."));
         }
+        if let Some(command) = target.and_then(|id| Self::said_to_app(text, id)) {
+            return self.run(&command, target);
+        }
         let list = apps::known()?;
         let exists = |name: &str| apps::choose(name, &list).is_ok();
         let heard;
@@ -103,8 +106,21 @@ impl Agent {
         let exact = router::route(text);
         if let Err(Error::Refused(why)) = &exact
             && intent::sure(text, &exists).is_none()
+            && intent::steps_here(text).is_none()
         {
             return Err(Error::Refused(why.clone()));
+        }
+        if brains.any_ready()
+            && let Some((first, _)) = context::search_first(text, &exists)
+            && let Here::Finished(outcome) = self.do_wish(&first, text, target)?
+        {
+            let (Outcome::Done(done) | Outcome::Unconfirmed(done)) = outcome else {
+                return Ok(outcome);
+            };
+            // The rest is on the screen now.
+            self.before = Some(done);
+            let here = window::foreground().filter(|&id| !window::is_ours(id));
+            return self.with_brains(text, here.or(target), brains, false);
         }
         // Something for the page or the app that is open now?
         if let Some(wish) = context::wish(text, &exists) {
@@ -118,6 +134,14 @@ impl Agent {
                     return Err(Error::failed(
                         "I see no videos for that here. Please try other words.",
                     ));
+                }
+                // Not on YouTube, but the page in front may have a button for it.
+                Here::Usual
+                    if matches!(wish, Wish::Resume | Wish::Pause)
+                        && brains.any_ready()
+                        && target.is_some_and(Self::is_browser) =>
+                {
+                    return self.with_brains(text, target, brains, true);
                 }
                 Here::Look(_) | Here::Usual => {}
             }
@@ -190,6 +214,17 @@ impl Agent {
             Plan::Chat => self.answer(text, brains, false),
             Plan::Explain => self.answer(text, brains, true),
         }
+    }
+
+    /// Sentences that are clear only because this app is open.
+    fn said_to_app(text: &str, id: WindowId) -> Option<Command> {
+        let app = window::describe(id).ok()?;
+        if safety::is_calculator(&app) {
+            return intent::calculator_keys(text).map(Command::Type);
+        }
+        super::is_settings(&app)
+            .then(|| intent::settings_page(text).map(Command::OpenSettings))
+            .flatten()
     }
 
     /// A request in another language, in English. Fixed rules know the usual
@@ -895,6 +930,7 @@ mod tests {
                 local: Some(&mut local),
                 cloud: Some(&mut cloud),
                 cloud_first,
+                ..Brains::default()
             };
             let answer = agent.answer("why is the sky blue", brains, false);
             let Ok(Outcome::Answer(text)) = answer else {

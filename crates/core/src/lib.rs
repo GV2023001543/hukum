@@ -11,6 +11,7 @@ pub mod capture;
 pub mod commands;
 pub mod context;
 pub mod engine;
+pub mod eyes;
 pub mod files;
 pub mod history;
 pub mod input;

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hukum_core::engine::{self, Engine};
-use hukum_core::models::{self, HEARING, Model};
+use hukum_core::models::{self, HEARING, Model, SEEING};
 use hukum_core::types::Result;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -15,7 +15,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::{Hukum, Reply, lock, said, stage};
 
 pub struct Item {
-    /// The ears have two files, but that is nothing the user has to know.
+    /// The ears and Holo have two files, but that is nothing the user has to know.
     files: Vec<&'static Model>,
     busy: AtomicBool,
     checking: AtomicBool,
@@ -65,7 +65,11 @@ impl Default for Downloads {
         if models::wants_hearing() {
             all.push(item(vec![&HEARING.ai, &HEARING.eyes]));
         }
-        all.push(item(vec![&wanted.eyes]));
+        all.push(item(if models::wants_seeing() {
+            vec![&SEEING.ai, &SEEING.eyes]
+        } else {
+            vec![&wanted.eyes]
+        }));
         Self(all.into())
     }
 }
@@ -197,8 +201,7 @@ impl Downloads {
             item.checking.store(false, SeqCst);
             item.busy.store(false, SeqCst);
             all.tell(&app);
-            app.state::<Hukum>().engine.try_again();
-            app.state::<Hukum>().hearing.try_again();
+            app.state::<Hukum>().try_again();
             stage::tell(&app, "changed", ());
         });
         Ok(())
@@ -250,7 +253,7 @@ pub fn model_cancel(hukum: State<Hukum>, id: usize) {
 /// Check the whole file, and get it again if it is damaged.
 #[tauri::command]
 pub fn model_repair(app: AppHandle, hukum: State<Hukum>, id: usize) -> Reply<()> {
-    let engines = [Arc::clone(&hukum.engine), Arc::clone(&hukum.hearing)];
+    let engines = hukum.engines();
     hukum.downloads.work(&app, id, move |item, tell| {
         item.checking.store(true, SeqCst);
         tell();
@@ -268,7 +271,7 @@ pub fn model_repair(app: AppHandle, hukum: State<Hukum>, id: usize) -> Reply<()>
 #[tauri::command]
 pub fn model_delete(app: AppHandle, hukum: State<Hukum>, id: usize) -> Reply<()> {
     let _ = hukum.change(|choices| choices.get_models = false);
-    let engines = [Arc::clone(&hukum.engine), Arc::clone(&hukum.hearing)];
+    let engines = hukum.engines();
     hukum.downloads.work(&app, id, move |item, _| {
         rest(&engines, || {
             let result = item.files.iter().try_for_each(|file| file.delete());

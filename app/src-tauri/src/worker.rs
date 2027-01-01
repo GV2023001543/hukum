@@ -12,6 +12,7 @@ use hukum_core::brain::remote::{Chain, Remote};
 use hukum_core::brain::services::{Checked, Id};
 use hukum_core::commands::{Command, parse};
 use hukum_core::engine::Engine;
+use hukum_core::eyes::Eyes;
 use hukum_core::history::{History, Level};
 use hukum_core::privacy::{Choices, Gate};
 use hukum_core::prompt::Who;
@@ -74,10 +75,11 @@ pub struct Worker {
 pub fn start(
     app: AppHandle,
     gate: Arc<Gate>,
-    engine: Arc<Engine>,
+    [engine, sight]: [Arc<Engine>; 2],
     waiting: Arc<Waiting>,
     never_ask: Arc<AtomicBool>,
     may_look: Arc<AtomicBool>,
+    eyes: Eyes,
 ) -> Worker {
     let (jobs, inbox) = mpsc::channel::<Job>();
     let busy = Arc::new(AtomicBool::new(false));
@@ -94,10 +96,11 @@ pub fn start(
                 }))?;
                 agent.never_ask = Arc::clone(&never_ask);
                 agent.may_look = Arc::clone(&may_look);
+                agent.eyes = eyes.clone();
                 Ok(agent)
             };
             let mut agent: Result<Agent> = new_agent();
-            let mut local = Local::new(engine);
+            let mut local = Local::with_sight(engine, sight);
             let mut list: List = None;
             while let Ok(job) = inbox.recv() {
                 let by_voice = matches!(
@@ -246,6 +249,7 @@ fn work(
         local: local.map(|local| local as &mut dyn Brain),
         cloud: others.as_mut().map(|chain| chain as &mut dyn Brain),
         cloud_first: choices.cloud_first,
+        ..Brains::default()
     };
     agent.handle(&text, target, brains)
 }

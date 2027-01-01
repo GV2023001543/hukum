@@ -131,10 +131,17 @@ showModels("models", true, () => undefined);
 async function showLocal(): Promise<void> {
   if (document.hidden) return;
   const local = await invoke<Local>("local_status");
-  const place = local.on_graphics_card ? "the graphics card" : "the processor";
-  const crashes = local.restarts > 0 ? ` It was started again ${local.restarts} times after a crash.` : "";
+  const where = (on: boolean): string => (on ? "the graphics card" : "the processor");
+  const again = (times: number): string => (times > 0 ? ` It was started again ${times} times after a crash.` : "");
+  const { sight } = local;
+  const sees = local.sees ? " It can see the screen." : sight ? "" : " It cannot see the screen yet.";
+  const looks = !sight
+    ? ""
+    : sight.ready
+      ? ` ${sight.title} looks at the screen and decides where to click. It runs on ${where(sight.on_graphics_card)} and uses ${sight.memory} MB.${again(sight.restarts)}`
+      : ` For the screen: ${sight.text}`;
   find("local-result").textContent = local.ready
-    ? `${local.text} ${local.title} runs on ${place} and uses ${local.memory} MB of memory. ${local.sees ? "It can see the screen." : "It cannot see the screen yet."}${crashes}`
+    ? `${local.text} ${local.title} runs on ${where(local.on_graphics_card)} and uses ${local.memory} MB of memory.${sees}${again(local.restarts)}${looks}`
     : local.text;
   find("local-again").hidden = !local.problem;
 }

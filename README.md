@@ -42,7 +42,7 @@ To update, install the new version over the old one. Your settings stay.
 
 The local AI has parts for words, for listening and for pictures. Hukum chooses
 them for your memory and graphics card, see [Local AI](#local-ai-screen-and-voice).
-On most PCs that is 2.3 GB. The window shows how much space they need and how
+On most PCs that is 3.1 GB. The window shows how much space they need and how
 much is free. Hukum checks the files and starts the AI, and from then on it starts together with Hukum. A lost
 connection or a restart does not matter, the download goes on. You can cancel
 it, and repair or delete the files in Settings. Hukum was tested on one PC, with
@@ -74,13 +74,16 @@ them too, first use the Remove and Delete buttons in Settings.
 | Long questions, tasks with several steps | The AI on your PC tries. If it cannot do it, the service you chose goes on, if you chose one |
 | "Hukum, ask the cloud AI why the sky is blue" | The service you chose |
 | "Hukum, ask Gemini why the sky is blue" | Google Gemini, if you set it up. Never another one instead |
+| "Hukum, show me the mouse settings" | It opens that page of Windows Settings |
+| "Multiply 6 by 7", while Calculator is open | It types the sum and reads the result |
 | "Hukum, stop" | Stops the task. Esc does too |
 
 - Typing works too. "Hukum" is not needed there.
 - If something is risky, Hukum asks on the screen. Only a click allows it.
 - To never be asked, turn on "Do everything without asking" in Settings, or
   click "Always allow everything" in a question. Hukum still asks before it
-  sends or deletes something. Terminals, passwords and payments stay blocked.
+  sends or deletes something, or restarts the PC. Terminals, passwords and payments
+  stay blocked.
 - While the PC is locked, Hukum ignores all voices.
 - No pause is needed before the name, and other people may talk meanwhile.
 - Settings turn off the name, the voice or the microphone.
@@ -136,7 +139,7 @@ Everything here runs on this computer, also in Private Mode. Hukum starts the
 local AI in the background, on the graphics card if there is one, and starts it
 again if it crashes or hangs. After every start each part gets a small real task,
 and Settings shows the result. If other apps need memory, the local AI makes
-itself smaller and goes on. It uses up to 2.6 GB of the graphics card. On battery it leaves the
+itself smaller and goes on. It uses up to 3.1 GB of the graphics card. On battery it leaves the
 graphics card after twenty minutes without work, and comes back as soon as you
 say "Hukum". With the battery saver on, it uses the processor.
 
@@ -146,6 +149,10 @@ say "Hukum". With the battery saver on, it uses the processor.
 | 11 GB of memory, or 7 GB and a graphics card with 4 GB | Qwen3.5 2B |
 | Less | Qwen3.5 0.8B |
 
+With 7 GB of memory or more, a second model, Holo3.1 0.8B by H Company, decides
+what to click on the screen. It only proposes one action at a time. Hukum checks it with
+the same rules as always and does it itself.
+
 **The screen.** Hukum first asks Windows for the names of buttons and texts, as a
 screen reader does. That is quick and exact. Some apps do not tell them. Then
 Hukum takes a picture of that window and reads the words in it, and if that is
@@ -153,6 +160,10 @@ not enough, the local AI looks at the picture. After a click it looks whether
 something changed. A blue frame and an eye show when Hukum looks. Pictures are
 never saved, and a picture of the whole screen never leaves your PC. You can
 turn this off in Settings.
+
+From the moment you call Hukum until the task ends, it also follows the window you
+are in. It waits for a page that is still loading, and looks again if the screen
+changed while it was deciding. For this it only compares pictures in memory.
 
 On the test PC with an RTX 3050 a new picture takes about 1 to 2 seconds. Without
 a graphics card it took about 9 seconds, and short requests about 1 second.

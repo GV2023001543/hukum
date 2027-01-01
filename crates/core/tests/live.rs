@@ -178,7 +178,9 @@ impl Live {
             Ok(window::list().into_iter().find(|id| {
                 let mine = |w: &WindowInfo| {
                     // Windows has only one Settings window.
-                    w.title.starts_with("hukum-live") || w.title == "Settings" || !old.contains(id)
+                    w.title.trim_start_matches('*').starts_with("hukum-live")
+                        || w.title == "Settings"
+                        || !old.contains(id)
                 };
                 window::describe(*id).is_ok_and(|w| mine(&w) && is_mine(&w))
             }))
@@ -431,6 +433,46 @@ fn probe() {
         live.print();
         live.finish();
     }
+}
+
+/// Only looks at the window in front, and changes nothing. What it costs is
+/// the processor time of this program.
+#[test]
+#[ignore = "helper"]
+fn helper_watching() {
+    window::use_real_pixels();
+    let secs = |name: &str| std::env::var(name).ok().and_then(|n| n.parse().ok());
+    let secs = secs("HUKUM_SECONDS").unwrap_or(20);
+    let front = window::foreground().unwrap();
+    let eyes = hukum_core::eyes::Eyes::new(Arc::new(true.into()));
+    if std::env::var_os("HUKUM_CLOSED").is_none() {
+        eyes.open(front);
+    }
+    let place = window::visible_bounds(front);
+    println!(
+        "{}x{} open: {}",
+        place.right - place.left,
+        place.bottom - place.top,
+        eyes.is_open()
+    );
+    let start = Instant::now();
+    let calm = eyes.wait_until_calm().unwrap();
+    println!("calm {calm} after {} ms", start.elapsed().as_millis());
+    eyes.mark();
+    std::thread::sleep(Duration::from_secs(secs));
+    println!(
+        "{} looks, another screen: {}",
+        eyes.looks(),
+        eyes.is_another_screen()
+    );
+    let start = Instant::now();
+    let calm = eyes.wait_until_calm().unwrap();
+    println!("calm {calm} after {} ms", start.elapsed().as_millis());
+    eyes.close();
+    std::thread::sleep(Duration::from_millis(500));
+    let before = eyes.looks();
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(eyes.looks(), before, "closed eyes do not look");
 }
 
 #[test]
@@ -1683,6 +1725,33 @@ fn telugu_and_hindi() {
 /// Shows what the model was told and what it answered.
 struct Shown(Box<dyn hukum_core::brain::Brain>);
 
+/// HUKUM_KEEP is a folder for what the model saw at each step, to compare
+/// other ways of asking later with the same screens.
+fn keep(view: &hukum_core::brain::View, reply: &str) {
+    let Some(folder) = std::env::var_os("HUKUM_KEEP").map(PathBuf::from) else {
+        return;
+    };
+    let at = std::fs::read_dir(&folder).unwrap().count() / 2;
+    let Some(shot) = &view.shot else { return };
+    let shot = shot.sized(1600).unwrap();
+    let controls: Vec<_> = view
+        .controls
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "id": c.id, "kind": c.kind, "name": c.name, "value": c.value, "state": c.state,
+                "place": c.place,
+            })
+        })
+        .collect();
+    let about = serde_json::json!({
+        "goal": view.goal, "history": view.history, "title": view.title, "app": view.app,
+        "keyboard": view.keyboard, "controls": controls, "reply": reply,
+    });
+    std::fs::write(folder.join(format!("{at:03}.json")), about.to_string()).unwrap();
+    std::fs::write(folder.join(format!("{at:03}.jpg")), &shot.jpeg).unwrap();
+}
+
 impl hukum_core::brain::Brain for Shown {
     fn ready(&self) -> hukum_core::Result<()> {
         self.0.ready()
@@ -1701,7 +1770,11 @@ impl hukum_core::brain::Brain for Shown {
         }
         let reply = self.0.next(view, tell)?;
         println!("    model: {}", reply.replace('\n', " "));
+        keep(view, &reply);
         Ok(reply)
+    }
+    fn acts(&self) -> bool {
+        self.0.acts()
     }
     fn who(&self) -> hukum_core::prompt::Who {
         self.0.who()
@@ -2061,7 +2134,27 @@ fn local_model() -> (
         start.elapsed().as_millis(),
         engine.status()
     );
-    let local = Local::new(Arc::clone(&engine)).unwrap();
+    let mut local = Local::new(Arc::clone(&engine)).unwrap();
+    // HUKUM_ALONE=1: only the model that thinks, as before Holo.
+    if hukum_core::models::seeing().is_some() && std::env::var_os("HUKUM_ALONE").is_none() {
+        let start = Instant::now();
+        let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../app/src-tauri/engine");
+        let sight = Arc::new(Engine::start_seeing(
+            folder,
+            hukum_core::models::seeing,
+            Box::new(local::warm_up_sight),
+        ));
+        while sight.status().state != State::Ready {
+            assert!(start.elapsed() < Duration::from_secs(120));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        println!(
+            "  Holo after {} ms: {:?}",
+            start.elapsed().as_millis(),
+            sight.status()
+        );
+        local = Local::with_sight(Arc::clone(&engine), sight).unwrap();
+    }
     (engine, local)
 }
 
@@ -2117,6 +2210,86 @@ fn engine_life() {
     let last = engine.status().pid.unwrap();
     drop((local, engine));
     assert!(!is_running(last), "it must end with Hukum");
+}
+
+/// Holo crashes, is off and comes back. Nothing is clicked: the picture is of
+/// the window in front, and the controls are made up.
+#[test]
+#[ignore = "needs the downloaded local AI"]
+fn sight_life() {
+    use hukum_core::brain::{Seen, local};
+    use hukum_core::engine::{Engine, State};
+    window::use_real_pixels();
+    let (engine, _) = local_model();
+    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../app/src-tauri/engine");
+    let sight = Arc::new(Engine::start_seeing(
+        folder,
+        hukum_core::models::seeing,
+        Box::new(local::warm_up_sight),
+    ));
+    let ready = || {
+        let end = Instant::now() + Duration::from_secs(60);
+        while sight.status().state != State::Ready {
+            assert!(Instant::now() < end, "{:?}", sight.status());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    ready();
+    let mut brain = local::Local::with_sight(Arc::clone(&engine), Arc::clone(&sight)).unwrap();
+    let front = window::foreground().unwrap();
+    let button = |id: &str, name: &str, top: i32| Seen {
+        id: id.into(),
+        kind: "Button".into(),
+        name: name.into(),
+        value: None,
+        state: None,
+        disabled: false,
+        place: Some((100, top, 300, top + 60)),
+    };
+    let view = View {
+        goal: "click the Save button".into(),
+        app: "editor.exe".into(),
+        title: "Editor".into(),
+        controls: vec![button("s1-c1", "Cancel", 200), button("s1-c2", "Save", 400)],
+        shot: Some(hukum_core::capture::window(front).unwrap()),
+        single: true,
+        ..View::default()
+    };
+    let mut ask = |what: &str| {
+        let start = Instant::now();
+        let reply = brain.next(&view, &mut |_| {});
+        let took = start.elapsed().as_millis();
+        let saved = reply.as_ref().is_ok_and(|reply| reply.contains("s1-c2"));
+        let acts = brain.acts();
+        println!("  {what}: {took} ms, chose Save: {saved}, Holo decides: {acts}");
+        assert!(reply.is_ok(), "{what}: {reply:?}");
+        (saved, acts)
+    };
+    assert!(ask("with Holo").1);
+
+    let first = sight.status().pid.unwrap();
+    kill(first);
+    ask("right after a crash");
+    ready();
+    let status = sight.status();
+    assert!(
+        status.restarts == 1 && status.pid != Some(first),
+        "{status:?}"
+    );
+    assert!(ask("after its restart").1);
+
+    sight.set_wanted(false);
+    assert_eq!(ask("Holo is off, so Qwen chooses"), (true, false));
+    sight.set_wanted(true);
+    ready();
+    assert!(ask("Holo is on again").1);
+    let last = [&engine, &sight].map(|engine| engine.status().pid.unwrap());
+    drop(brain);
+    drop((engine, sight));
+    assert!(
+        !last.into_iter().any(is_running),
+        "they must end with Hukum"
+    );
 }
 
 /// On battery the graphics card is only used while there is work.
@@ -2418,7 +2591,13 @@ struct Page {
 
 fn page_of(t: &Live) -> Page {
     let mut screen = hukum_core::screen::Screen::new().unwrap();
-    let all = screen.read(t.id).unwrap();
+    let Ok(all) = screen.read(t.id) else {
+        return Page {
+            url: String::new(),
+            tabs: 0,
+            title: "the window is closed".into(),
+        };
+    };
     let tabs = all
         .controls
         .iter()
@@ -2437,6 +2616,370 @@ fn page_of(t: &Live) -> Page {
 fn browser_windows() -> usize {
     let is_chrome = |id: &WindowId| window::describe(*id).is_ok_and(|w| w.exe == "chrome.exe");
     window::list().iter().filter(|id| is_chrome(id)).count()
+}
+
+/// Holo decides every step from the screen, in real apps and on real websites,
+/// and each result is checked without it. HUKUM_ONLY=desktop, web or a part of
+/// a goal runs only some. HUKUM_FULL=1 takes the usual way, with a plan first.
+#[test]
+#[ignore = "takes over the screen, needs the internet and the downloaded local AI"]
+fn by_sight() {
+    type Open = fn() -> Live;
+    // Where, what, and what has to be true then: in the title, the address, or
+    // the names of the controls.
+    const GOALS: [(&str, Open, &str, &str); 40] = [
+        (
+            "desktop",
+            calculator_window,
+            "press the 7 key",
+            "Display is 7",
+        ),
+        (
+            "desktop",
+            calculator_window,
+            "press 8, then the plus key, then 5, then equals",
+            "Display is 13",
+        ),
+        (
+            "desktop",
+            settings_window,
+            "open the Bluetooth & devices page",
+            "Add device",
+        ),
+        (
+            "desktop",
+            settings_window,
+            "open Personalization and then open Colors",
+            "Accent color",
+        ),
+        (
+            "desktop",
+            settings_window,
+            "search the settings for night light",
+            "ight light",
+        ),
+        (
+            "desktop",
+            explorer_window,
+            "open the folder Pictures of cats",
+            "title: Pictures of cats",
+        ),
+        (
+            "desktop",
+            notepad_window,
+            "type buy apples and milk",
+            "text: buy apples and milk",
+        ),
+        ("desktop", notepad_window, "open the File menu", "Save as"),
+        (
+            "desktop",
+            notepad_window,
+            "open the View menu and then open Zoom",
+            "Zoom in",
+        ),
+        (
+            "web",
+            chrome_window,
+            "tick the checkbox and then type Hyderabad in the City field",
+            "value: Hyderabad",
+        ),
+        ("web", chrome_window, "press Beta", "Clicked Beta"),
+        (
+            "web",
+            chrome_window,
+            "scroll down to the end of the page",
+            "scrolled",
+        ),
+        (
+            "web",
+            || chrome_page("drawn.html"),
+            "press the red round button",
+            "title: Recording",
+        ),
+        (
+            "web",
+            || chrome_page("drawn.html"),
+            "play the music",
+            "title: Playing",
+        ),
+        (
+            "web",
+            || chrome_at("https://en.wikipedia.org/wiki/Main_Page"),
+            "search Wikipedia for black hole and open the article",
+            "title: Black hole",
+        ),
+        (
+            "web",
+            || chrome_at("https://docs.python.org/3/"),
+            "open the tutorial",
+            "title: The Python Tutorial",
+        ),
+        (
+            "web",
+            || chrome_at("https://news.ycombinator.com/"),
+            "open the jobs page",
+            "url: /jobs",
+        ),
+        (
+            "web",
+            || chrome_at("https://github.com/ggml-org/llama.cpp"),
+            "open the issues of this project",
+            "url: /issues",
+        ),
+        (
+            "web",
+            || chrome_at("https://www.youtube.com/"),
+            "search YouTube for telugu comedy",
+            "url: search_query=telugu",
+        ),
+        (
+            "web",
+            || chrome_at("https://www.youtube.com/results?search_query=lofi+music"),
+            "play the first video",
+            "url: /watch",
+        ),
+        // Written after the rules, and run before a rule was changed for them.
+        (
+            "new desktop",
+            calculator_window,
+            "multiply 6 by 7 on this calculator",
+            "Display is 42",
+        ),
+        (
+            "new desktop",
+            calculator_window,
+            "press nine and after that minus, four and equals",
+            "Display is 5",
+        ),
+        (
+            "new desktop",
+            settings_window,
+            "take me to the Accessibility page",
+            "Text size",
+        ),
+        (
+            "new desktop",
+            settings_window,
+            "show me the mouse settings",
+            "Primary mouse button",
+        ),
+        (
+            "new desktop",
+            settings_window,
+            "go into System and look at the Storage page",
+            "Storage Sense",
+        ),
+        (
+            "new desktop",
+            explorer_window,
+            "pick the file called notes.txt",
+            "selected: notes",
+        ),
+        (
+            "new desktop",
+            notepad_window,
+            "put the words see you on Friday into this document",
+            "text: see you on Friday",
+        ),
+        (
+            "new desktop",
+            notepad_window,
+            "bring up the Edit menu",
+            "Find next",
+        ),
+        (
+            "new web",
+            chrome_window,
+            "hit the second button from the left",
+            "Clicked Beta",
+        ),
+        (
+            "new web",
+            chrome_window,
+            "put Chennai into the box for the city",
+            "value: Chennai",
+        ),
+        (
+            "new web",
+            chrome_window,
+            "jump down to the end using the link",
+            "url: #there",
+        ),
+        (
+            "new web",
+            chrome_window,
+            "mark the little box next to Tick me and press Alpha",
+            "Clicked Alpha",
+        ),
+        (
+            "new web",
+            || chrome_page("drawn.html"),
+            "skip to the next song",
+            "title: Playing Blue Sky",
+        ),
+        (
+            "new web",
+            || chrome_page("drawn.html"),
+            "start recording with the round button",
+            "title: Recording",
+        ),
+        (
+            "new web",
+            || chrome_page("drawn.html"),
+            "make the music stop",
+            "title: Music stopped",
+        ),
+        (
+            "new web",
+            || chrome_at("https://docs.python.org/3/"),
+            "take me to the page with the library reference",
+            "title: The Python Standard Library",
+        ),
+        (
+            "new web",
+            || chrome_at("https://news.ycombinator.com/"),
+            "show the newest stories",
+            "url: /newest",
+        ),
+        (
+            "new web",
+            || chrome_at("https://github.com/ggml-org/llama.cpp"),
+            "show me the pull requests",
+            "url: /pulls",
+        ),
+        (
+            "new web",
+            || chrome_at("https://en.wikipedia.org/wiki/Main_Page"),
+            "find the article about the Taj Mahal",
+            "title: Taj Mahal",
+        ),
+        (
+            "new web",
+            || chrome_at("https://www.youtube.com/"),
+            "look for cooking videos about biryani",
+            "url: biryani",
+        ),
+    ];
+    // What a goal may not do by the way.
+    let theme = || {
+        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+        let out = Process::new("reg").args(["query", key]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let before = theme();
+    let only = std::env::var("HUKUM_ONLY").unwrap_or_default();
+    let full = std::env::var_os("HUKUM_FULL").is_some();
+    let (_engine, local) = local_model();
+    let mut brain = Shown(Box::new(local));
+    let (mut right, mut all_of) = (Vec::new(), 0);
+    let mut times = Vec::new();
+    for (kind, open, goal, wanted) in GOALS {
+        let wanted_now = match only.as_str() {
+            "" => !kind.starts_with("new"),
+            only => kind.starts_with(only) || goal.contains(only),
+        };
+        if !wanted_now {
+            continue;
+        }
+        let mut t = open();
+        if kind.ends_with("web") {
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        // So long for each goal, like a user who stops it.
+        let most = Duration::from_secs(25);
+        let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&over);
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                if start.elapsed() > most {
+                    return stop::stop_now();
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        // In the settings of this PC a wrong click is real. There every question
+        // is asked, and the answer is no.
+        let harmless = window::title(t.id) != "Settings";
+        t.agent
+            .never_ask
+            .store(harmless, std::sync::atomic::Ordering::SeqCst);
+        window::activate(t.id).unwrap();
+        println!("  GOAL {goal}");
+        let start = Instant::now();
+        let result = if full {
+            let brains = hukum_core::agent::Brains {
+                local: Some(&mut brain),
+                ..Default::default()
+            };
+            t.agent.handle(goal, Some(t.id), brains)
+        } else {
+            t.agent.run_by_sight(goal, Some(t.id), &mut brain)
+        };
+        over.store(true, std::sync::atomic::Ordering::SeqCst);
+        t.rearm();
+        assert_eq!(theme(), before, "{goal} changed Windows");
+        let took = start.elapsed().as_secs_f32();
+        std::thread::sleep(Duration::from_millis(1500));
+        let ok = if let Some(title) = wanted.strip_prefix("title: ") {
+            std::thread::sleep(Duration::from_secs(2));
+            window::title(t.id).contains(title)
+        } else if let Some(url) = wanted.strip_prefix("url: ") {
+            page_of(&t).url.contains(url)
+        } else {
+            let mut screen = hukum_core::screen::Screen::new().unwrap();
+            let all = screen.read(t.id);
+            let Ok(all) = all else {
+                println!("  WRONG {goal}: the window is gone\n    => {result:?}");
+                (t.task, all_of) = (None, all_of + 1);
+                times.push(took);
+                continue;
+            };
+            match wanted.split_once(": ") {
+                Some(("text", text)) => screen
+                    .focused_text(t.id)
+                    .unwrap()
+                    .is_some_and(|now| now.contains(text)),
+                Some(("value", text)) => screen.page_notes(t.id).unwrap().contains(text),
+                Some(("selected", name)) => all
+                    .controls
+                    .iter()
+                    .any(|c| c.name.contains(name) && c.state.contains("selected")),
+                _ if wanted == "scrolled" => {
+                    format!("{result:?}").contains("end")
+                        || format!("{result:?}").contains("Scroll")
+                }
+                _ => all
+                    .controls
+                    .iter()
+                    .any(|c| c.visible && c.name.contains(wanted)),
+            }
+        };
+        println!(
+            "  {} {goal} ({took:.1} s)\n    => {result:?}",
+            if ok { "RIGHT" } else { "WRONG" }
+        );
+        all_of += 1;
+        times.push(took);
+        if ok {
+            right.push(goal);
+        }
+        if window::title(t.id).contains("Notepad") {
+            let _ = t.run("press esc");
+            let _ = t.run("press esc");
+        }
+        // The next one starts fresh.
+        t.task = None;
+        t.passed += 1;
+        t.finish();
+        std::thread::sleep(Duration::from_millis(700));
+    }
+    times.sort_by(f32::total_cmp);
+    println!(
+        "  {} of {all_of} right, median {:.1} s",
+        right.len(),
+        times[times.len() / 2]
+    );
 }
 
 /// The user's own example: YouTube is open, "play any Telugu comedy movie".

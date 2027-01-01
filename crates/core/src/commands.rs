@@ -77,29 +77,192 @@ pub enum Folder {
     Videos,
 }
 
+/// A page of Windows Settings. Opening one changes nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettingsPage {
-    Bluetooth,
-    Wifi,
-    Display,
+pub struct SettingsPage {
+    link: &'static str,
+    label: &'static str,
 }
 
 impl SettingsPage {
-    pub fn link(self) -> &'static str {
-        match self {
-            Self::Bluetooth => "ms-settings:bluetooth",
-            Self::Wifi => "ms-settings:network-wifi",
-            Self::Display => "ms-settings:display",
-        }
+    pub const BLUETOOTH: Self = Self::new("bluetooth", "Bluetooth");
+    pub const WIFI: Self = Self::new("network-wifi", "Wi-Fi");
+    pub const DISPLAY: Self = Self::new("display", "Display");
+
+    const fn new(link: &'static str, label: &'static str) -> Self {
+        Self { link, label }
+    }
+    pub fn link(self) -> String {
+        format!("ms-settings:{}", self.link)
     }
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Bluetooth => "Bluetooth",
-            Self::Wifi => "Wi-Fi",
-            Self::Display => "Display",
-        }
+        self.label
+    }
+
+    /// The page that the user calls this, in lower case and without the word
+    /// "settings".
+    pub fn named(name: &str) -> Option<Self> {
+        PAGES
+            .iter()
+            .find(|(_, names)| names.contains(&name))
+            .map(|(page, _)| *page)
     }
 }
+
+/// Names from Microsoft's page "Launch Windows Settings", read on 1 January
+/// 2027. Only pages that are in Windows 11.
+const PAGES: &[(SettingsPage, &[&str])] = &[
+    (SettingsPage::BLUETOOTH, &["bluetooth"]),
+    (
+        SettingsPage::WIFI,
+        &["wifi", "wireless", "network", "internet"],
+    ),
+    (
+        SettingsPage::DISPLAY,
+        &["display", "screen", "monitor", "brightness"],
+    ),
+    (
+        SettingsPage::new("sound", "Sound"),
+        &["sound", "audio", "speaker", "speakers", "volume"],
+    ),
+    (
+        SettingsPage::new("mousetouchpad", "Mouse"),
+        &["mouse", "cursor"],
+    ),
+    (
+        SettingsPage::new("devices-touchpad", "Touchpad"),
+        &["touchpad", "trackpad"],
+    ),
+    (
+        SettingsPage::new("typing", "Typing"),
+        &["typing", "keyboard"],
+    ),
+    (
+        SettingsPage::new("printers", "Printers"),
+        &[
+            "printer",
+            "printers",
+            "scanner",
+            "printers and scanners",
+            "printers & scanners",
+        ],
+    ),
+    (
+        SettingsPage::new("storagesense", "Storage"),
+        &["storage", "disk space"],
+    ),
+    (
+        SettingsPage::new("powersleep", "Power"),
+        &[
+            "power",
+            "battery",
+            "sleep",
+            "power and battery",
+            "power & battery",
+            "power and sleep",
+        ],
+    ),
+    (
+        SettingsPage::new("notifications", "Notifications"),
+        &["notification", "notifications"],
+    ),
+    (SettingsPage::new("clipboard", "Clipboard"), &["clipboard"]),
+    (
+        SettingsPage::new("multitasking", "Multitasking"),
+        &["multitasking"],
+    ),
+    (
+        SettingsPage::new("appsfeatures", "Installed apps"),
+        &["apps", "app", "installed apps"],
+    ),
+    (
+        SettingsPage::new("defaultapps", "Default apps"),
+        &["default app", "default apps", "default browser"],
+    ),
+    (
+        SettingsPage::new("startupapps", "Startup apps"),
+        &["startup", "startup app", "startup apps"],
+    ),
+    (
+        SettingsPage::new("dateandtime", "Date & time"),
+        &[
+            "date",
+            "time",
+            "clock",
+            "date and time",
+            "date & time",
+            "time and date",
+            "time zone",
+        ],
+    ),
+    (
+        SettingsPage::new("regionlanguage", "Language"),
+        &[
+            "language",
+            "languages",
+            "region",
+            "language and region",
+            "language & region",
+        ],
+    ),
+    (
+        SettingsPage::new("personalization", "Personalization"),
+        &["personalization", "personalisation"],
+    ),
+    (
+        SettingsPage::new("personalization-background", "Background"),
+        &["background", "wallpaper", "desktop background"],
+    ),
+    (
+        SettingsPage::new("personalization-colors", "Colors"),
+        &["color", "colors", "colour", "colours", "dark mode"],
+    ),
+    (
+        SettingsPage::new("lockscreen", "Lock screen"),
+        &["lock screen"],
+    ),
+    (SettingsPage::new("themes", "Themes"), &["theme", "themes"]),
+    (
+        SettingsPage::new("personalization-start", "Start"),
+        &["start", "start menu"],
+    ),
+    (SettingsPage::new("taskbar", "Taskbar"), &["taskbar"]),
+    (SettingsPage::new("fonts", "Fonts"), &["font", "fonts"]),
+    (SettingsPage::new("network-vpn", "VPN"), &["vpn"]),
+    (
+        SettingsPage::new("network-airplanemode", "Airplane mode"),
+        &["airplane mode", "flight mode"],
+    ),
+    (
+        SettingsPage::new("network-mobilehotspot", "Mobile hotspot"),
+        &["hotspot", "mobile hotspot"],
+    ),
+    (
+        SettingsPage::new("windowsupdate", "Windows Update"),
+        &["update", "updates", "windows update", "windows updates"],
+    ),
+    (
+        SettingsPage::new("easeofaccess-display", "Text size"),
+        &["text size"],
+    ),
+    (
+        SettingsPage::new("easeofaccess-magnifier", "Magnifier"),
+        &["magnifier"],
+    ),
+    (
+        SettingsPage::new("nightlight", "Night light"),
+        &["night light"],
+    ),
+    (SettingsPage::new("camera", "Camera"), &["camera", "webcam"]),
+    (
+        SettingsPage::new("privacy-microphone", "Microphone"),
+        &["microphone", "mic"],
+    ),
+    (
+        SettingsPage::new("privacy-location", "Location"),
+        &["location"],
+    ),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -303,12 +466,12 @@ pub fn parse(text: &str) -> Result<Command> {
         // "Open music" means an app.
         ("open", "music folder") => Command::OpenFolder(Folder::Music),
         ("open", "bluetooth" | "bluetooth settings") => {
-            Command::OpenSettings(SettingsPage::Bluetooth)
+            Command::OpenSettings(SettingsPage::BLUETOOTH)
         }
         ("open", "wifi" | "wi-fi" | "wifi settings" | "wi-fi settings") => {
-            Command::OpenSettings(SettingsPage::Wifi)
+            Command::OpenSettings(SettingsPage::WIFI)
         }
-        ("open", "display" | "display settings") => Command::OpenSettings(SettingsPage::Display),
+        ("open", "display" | "display settings") => Command::OpenSettings(SettingsPage::DISPLAY),
         ("open", p) if p.contains("://") => Command::OpenUrl(check_url(arg)?),
         ("open", _) => Command::OpenApp(arg.to_string()),
         ("click", "") => return Err(need("click Save")),
@@ -370,15 +533,15 @@ mod tests {
             ("open music", Command::OpenApp("music".into())),
             (
                 "open bluetooth settings",
-                Command::OpenSettings(SettingsPage::Bluetooth),
+                Command::OpenSettings(SettingsPage::BLUETOOTH),
             ),
             (
                 "open wifi settings",
-                Command::OpenSettings(SettingsPage::Wifi),
+                Command::OpenSettings(SettingsPage::WIFI),
             ),
             (
                 "open display settings",
-                Command::OpenSettings(SettingsPage::Display),
+                Command::OpenSettings(SettingsPage::DISPLAY),
             ),
             ("click Save As", Command::Click("Save As".into())),
             ("click 12", Command::ClickNumber(12)),
