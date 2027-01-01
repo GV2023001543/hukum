@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Green Leaf shop</title>
+<style>body{font:18px sans-serif;margin:40px}nav a{margin-right:30px}.over{position:fixed;inset:0;background:#0009;display:none;place-items:center}.over div{background:#fff;padding:30px;width:440px;border-radius:8px}button{font-size:18px;padding:8px 18px;margin-right:10px}</style>
+<h1>Green Leaf shop</h1>
+<nav><a href="#" onclick="go('Products')">Products</a><a href="#" onclick="go('Delivery information')">Delivery information</a><a href="#" onclick="go('About us')">About us</a></nav>
+<p id="text">Plants for your home and garden. New roses are here.</p>
+<div class="over" id="cookies"><div><h2>We use cookies</h2><p>Please choose before you go on.</p><button onclick="done('cookies');setTimeout(()=>show('news'),1500)">Accept all</button><button onclick="done('cookies');setTimeout(()=>show('news'),1500)">Only necessary</button></div></div>
+<div class="over" id="news"><div><h2>Get 10 % off</h2><p>Our newsletter comes once a week.</p><input placeholder="Email"><p><button onclick="document.title='Wrong: newsletter'">Join now</button><button onclick="done('news')">No thanks</button></p></div></div>
+<script>
+  const show = (id) => { document.getElementById(id).style.display = 'grid'; };
+  const done = (id) => { document.getElementById(id).style.display = 'none'; };
+  const go = (name) => { document.title = name; document.getElementById('text').textContent = name + ': here is the page.'; };
+  setTimeout(() => show('cookies'), 600);
+</script>
+</html>

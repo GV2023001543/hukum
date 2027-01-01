@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Gift form</title>
+<style>body{font:18px sans-serif;margin:40px}label{display:block;margin:18px 0}input[type=text]{font-size:18px;padding:6px;width:300px}button{font-size:18px;padding:8px 24px}</style>
+<h1>A gift for a friend</h1>
+<label>Name <input type="text" id="name"></label>
+<label>City <input type="text" id="city"></label>
+<label>Message <input type="text" id="message"></label>
+<label><input type="checkbox" id="wrap"> Gift wrap</label>
+<label><input type="checkbox" id="card"> Add a card</label>
+<button onclick="document.title='Empty'">Start again</button>
+<button onclick="look()">Preview</button>
+<script>
+  const value = (id) => document.getElementById(id).value.trim();
+  const look = () => {
+    const on = (id) => document.getElementById(id).checked;
+    document.title = ['Preview', value('name'), value('city'), on('wrap') ? 'gift' : '', on('card') ? 'card' : '', value('message')].filter(Boolean).join(' ');
+  };
+</script>
+</html>

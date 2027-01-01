@@ -244,6 +244,12 @@ impl Memory {
         }
     }
 
+    /// What it said to the last question, if that was for it.
+    pub(super) fn newest(&self) -> Option<String> {
+        let (call, _) = self.steps.last().filter(|_| self.is_new)?;
+        Some(format!("{} {}", call.name, call.arguments))
+    }
+
     /// There is a new question.
     pub(super) fn begin(&mut self) {
         self.is_new = false;

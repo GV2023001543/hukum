@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Booking</title>
+<style>body{font:18px sans-serif;margin:40px}button{display:block;font-size:20px;padding:12px 40px;margin:16px 0;width:260px}#bar{width:0;height:12px;background:#27c}#news{display:none;background:#fe9;padding:30px;height:36px}</style>
+<div id="news">Trains are late today because of snow. Please plan more time.</div>
+<h1>Your booking</h1>
+<div id="wait"><p>Loading ...</p><div id="bar"></div></div>
+<div id="page" hidden><p>Seat 14, window.</p><button onclick="document.title='Cancelled'">Cancel</button><button onclick="document.title='Continued'">Continue</button></div>
+<script>
+  // First a bar that moves, then the page, then something that pushes it down.
+  let at = 0;
+  const timer = setInterval(() => {
+    at += 2;
+    document.getElementById('bar').style.width = at * 6 + 'px';
+    if (at < 100) return;
+    clearInterval(timer);
+    document.getElementById('wait').remove();
+    document.getElementById('page').hidden = false;
+    setTimeout(() => { document.getElementById('news').style.display = 'block'; }, 700);
+  }, 70);
+</script>
+</html>

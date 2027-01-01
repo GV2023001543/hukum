@@ -8,6 +8,9 @@
 // These apps outlive the test on purpose; Windows has no zombie processes.
 #![allow(clippy::zombie_processes)]
 
+#[path = "live/report.rs"]
+mod report;
+
 use std::path::PathBuf;
 use std::process::Command as Process;
 use std::sync::mpsc::{Receiver, channel};
@@ -380,17 +383,21 @@ fn chrome_window() -> Live {
 }
 
 fn chrome_page(page: &str) -> Live {
-    let page = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/pages")
-        .join(page);
-    let page = std::fs::canonicalize(page).unwrap();
-    chrome_at(&format!(
-        "file:///{}",
-        page.to_str()
-            .unwrap()
-            .trim_start_matches(r"\\?\")
-            .replace('\\', "/")
-    ))
+    chrome_pages(&[page])
+}
+
+/// Test pages, each in a tab. The first one is in front.
+fn chrome_pages(pages: &[&str]) -> Live {
+    let address = |page: &&str| {
+        let page = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/pages")
+            .join(page);
+        let page = std::fs::canonicalize(page).unwrap();
+        let page = page.to_str().unwrap().trim_start_matches(r"\\?\");
+        format!("file:///{}", page.replace('\\', "/"))
+    };
+    let all: Vec<String> = pages.iter().map(address).collect();
+    chrome_at(&all.join(" "))
 }
 
 /// Chrome with an empty profile of its own. Nothing gets into the history or
@@ -410,8 +417,8 @@ fn chrome_at(url: &str) -> Live {
                     "--mute-audio",
                     "--no-default-browser-check",
                     "--new-window",
-                    url,
                 ])
+                .args(url.split(' '))
                 .spawn()
                 .unwrap();
         },
@@ -1993,6 +2000,13 @@ fn blank_notepad(agent: &mut Agent) -> bool {
     };
     let _ = agent.run(&parse("press ctrl+n").unwrap(), Some(id));
     std::thread::sleep(Duration::from_millis(1000));
+    // The title is empty for a moment.
+    for _ in 0..20 {
+        if front().is_some_and(|w| w.title.starts_with("Untitled")) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
     let mut screen = hukum_core::screen::Screen::new().unwrap();
     front().is_some_and(|w| {
         println!("  Notepad shows {:?}", w.title);
@@ -2013,16 +2027,25 @@ fn blank_chrome(agent: &mut Agent) -> bool {
             .and_then(|id| window::describe(id).ok())
             .filter(|w| w.exe == "chrome.exe")
     };
-    let _ = agent.run(&parse("open chrome").unwrap(), None);
+    let said = agent.run(&parse("open chrome").unwrap(), None);
     std::thread::sleep(Duration::from_millis(1500));
     let Some(old) = front() else {
+        println!("  no Chrome in front after {said:?}");
         return false;
     };
-    if !old.title.starts_with("New Tab") {
-        let _ = agent.run(&parse("press ctrl+n").unwrap(), Some(old.id));
-        std::thread::sleep(Duration::from_millis(1500));
+    let is_blank = |w: &hukum_core::types::WindowInfo| w.title.starts_with("New Tab");
+    if is_blank(&old) {
+        return true;
     }
-    front().is_some_and(|w| w.title.starts_with("New Tab"))
+    let said = agent.run(&parse("press ctrl+n").unwrap(), Some(old.id));
+    for _ in 0..25 {
+        std::thread::sleep(Duration::from_millis(200));
+        if front().is_some_and(|w| is_blank(&w)) {
+            return true;
+        }
+    }
+    println!("  no blank Chrome window after {said:?}");
+    false
 }
 
 fn show_desktop() {
@@ -2921,40 +2944,7 @@ fn by_sight() {
         assert_eq!(theme(), before, "{goal} changed Windows");
         let took = start.elapsed().as_secs_f32();
         std::thread::sleep(Duration::from_millis(1500));
-        let ok = if let Some(title) = wanted.strip_prefix("title: ") {
-            std::thread::sleep(Duration::from_secs(2));
-            window::title(t.id).contains(title)
-        } else if let Some(url) = wanted.strip_prefix("url: ") {
-            page_of(&t).url.contains(url)
-        } else {
-            let mut screen = hukum_core::screen::Screen::new().unwrap();
-            let all = screen.read(t.id);
-            let Ok(all) = all else {
-                println!("  WRONG {goal}: the window is gone\n    => {result:?}");
-                (t.task, all_of) = (None, all_of + 1);
-                times.push(took);
-                continue;
-            };
-            match wanted.split_once(": ") {
-                Some(("text", text)) => screen
-                    .focused_text(t.id)
-                    .unwrap()
-                    .is_some_and(|now| now.contains(text)),
-                Some(("value", text)) => screen.page_notes(t.id).unwrap().contains(text),
-                Some(("selected", name)) => all
-                    .controls
-                    .iter()
-                    .any(|c| c.name.contains(name) && c.state.contains("selected")),
-                _ if wanted == "scrolled" => {
-                    format!("{result:?}").contains("end")
-                        || format!("{result:?}").contains("Scroll")
-                }
-                _ => all
-                    .controls
-                    .iter()
-                    .any(|c| c.visible && c.name.contains(wanted)),
-            }
-        };
+        let ok = reached(&t, wanted);
         println!(
             "  {} {goal} ({took:.1} s)\n    => {result:?}",
             if ok { "RIGHT" } else { "WRONG" }
@@ -2980,6 +2970,40 @@ fn by_sight() {
         right.len(),
         times[times.len() / 2]
     );
+}
+
+/// What has to be true after a goal, seen from outside.
+fn reached(t: &Live, wanted: &str) -> bool {
+    if let Some(title) = wanted.strip_prefix("title: ") {
+        std::thread::sleep(Duration::from_secs(2));
+        return window::title(t.id).contains(title);
+    }
+    if let Some(url) = wanted.strip_prefix("url: ") {
+        return page_of(t).url.contains(url);
+    }
+    let mut screen = hukum_core::screen::Screen::new().unwrap();
+    let Ok(all) = screen.read(t.id) else {
+        println!("  the window is gone");
+        return false;
+    };
+    match wanted.split_once(": ") {
+        Some(("text", text)) => screen
+            .focused_text(t.id)
+            .ok()
+            .flatten()
+            .is_some_and(|now| now.contains(text)),
+        Some(("value", text)) => screen
+            .page_notes(t.id)
+            .is_ok_and(|notes| notes.contains(text)),
+        Some(("selected", name)) => all
+            .controls
+            .iter()
+            .any(|c| c.name.contains(name) && c.state.contains("selected")),
+        _ => all
+            .controls
+            .iter()
+            .any(|c| c.visible && c.name.contains(wanted)),
+    }
 }
 
 /// The user's own example: YouTube is open, "play any Telugu comedy movie".

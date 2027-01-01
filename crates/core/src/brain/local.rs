@@ -747,6 +747,11 @@ impl Local {
 impl Local {
     /// The next step by Holo, from the picture and the list of controls. `None`:
     /// its call made no sense, so the other model has to do it.
+    /// What Holo itself said last, to measure it. `None`: another model did.
+    pub fn own_words(&self) -> Option<String> {
+        self.memory.newest()
+    }
+
     fn next_by_holo(&mut self, view: &View) -> Result<Option<String>> {
         self.memory.begin();
         let Some(shot) = &view.shot else {

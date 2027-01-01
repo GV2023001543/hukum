@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Garden magazine</title>
+<style>body{font:18px sans-serif;margin:40px;max-width:760px}button{font-size:20px;padding:10px 30px}</style>
+<h1>Garden magazine</h1>
+<div id="text"></div>
+<button onclick="document.title='More shown'">Show more</button>
+<p>The end of the page.</p>
+<script>
+  const topics = ['Roses', 'Tomatoes', 'Herbs', 'Trees', 'Ponds', 'Tools'];
+  document.getElementById('text').innerHTML = Array.from({ length: 24 }, (_, i) =>
+    `<h2>${i + 1}. ${topics[i % 6]}</h2><p>${'Water them in the morning and give them enough light. '.repeat(5)}</p>`).join('');
+</script>
+</html>

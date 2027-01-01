@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>City library</title>
+<style>body{font:18px sans-serif;margin:40px}a{display:inline-block;margin:0 30px 16px 0}</style>
+<h1 id="head">City library</h1>
+<div id="links"></div>
+<p id="text"></p>
+<script>
+  const pages = {
+    'City library': [['About us', 'Visit', 'Catalogue', 'Events'], 'Welcome to the library.'],
+    'About us': [['Our history', 'The team', 'Back'], 'The library was founded in 1911.'],
+    'Visit': [['How to find us', 'Opening hours', 'Parking', 'Back'], 'We are glad to see you.'],
+    'Catalogue': [['Books', 'Films', 'Back'], 'More than 90,000 books.'],
+    'Events': [['Reading club', 'Music', 'Back'], 'Something happens every week.'],
+    'Opening hours': [['Back'], 'Monday to Friday 9 to 18, Saturday 10 to 14.'],
+  };
+  const go = (name) => {
+    const [links, text] = pages[name] ?? [['Back'], 'Nothing about this yet.'];
+    document.title = name;
+    document.getElementById('head').textContent = name;
+    document.getElementById('text').textContent = text;
+    document.getElementById('links').replaceChildren(...links.map((link) => {
+      const a = document.createElement('a');
+      a.href = '#';
+      a.textContent = link;
+      a.onclick = () => go(link === 'Back' ? 'City library' : link);
+      return a;
+    }));
+  };
+  go('City library');
+</script>
+</html>
