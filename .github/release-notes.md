@@ -4,13 +4,20 @@ You say it. Your PC does it.
 
 Hukum is not signed yet, so Windows may show "Windows protected your PC". If you downloaded the file from this page, click **More info**, then **Run anyway**.
 
-After the installation Hukum downloads its local AI by itself (2.3 GB on most PCs, less with little memory, 3.8 GB with a large graphics card). If you had Hukum before, only what is new is downloaded.
+After the installation Hukum downloads its local AI by itself (3.1 GB on most PCs, less with little memory, more with a large graphics card). If you had Hukum before, only what is new is downloaded.
 
 **New in this version**
-- Hukum understands English much better. A second speech model reads what you say after "Hukum". In the tests, commands without any wrong word went from 63 % to 84 %, and requests by real people from 39 % to 52 %.
-- Telugu and Hindi are out again for now. English comes first, and they will return later.
-- Newly downloaded parts of the AI are used after a few seconds.
-- H Company can have several keys. If one does not work, the next one goes on. Settings shows the health, use and limit of each key.
+- A second local model, Holo3.1 0.8B by H Company, finds and clicks things on the screen. Hukum checks every step, and it runs on your PC.
+- Hukum follows your window while it works. It waits for pages that are still loading, and looks again if something changed.
+- It says "done" only if it did every part that it can check. Otherwise it tells you what is missing.
+- It stays in the open page instead of opening another app, and goes on after a "Save as" window.
+- The local AI starts by itself, comes back after a crash, and does more without the cloud.
+- **Important:** restarting, shutting down and signing out now always ask, also with "Do everything without asking". Please update if you use that setting.
+
+**New since 0.3.0**
+- A second speech model reads what you say after "Hukum". In the tests, commands without any wrong word went from 63 % to 84 %.
+- Telugu and Hindi are out for now. English comes first, and they will return later.
+- H Company can have several keys of the same account.
 
 **New since 0.2**
 - It can see. Ask "what is on this screen", or say "click the red circle". The local AI looks at the picture, on your PC. A blue frame and an eye show when it looks.
@@ -18,7 +25,7 @@ After the installation Hukum downloads its local AI by itself (2.3 GB on most PC
 - Sending and deleting always ask, also with "Do everything without asking".
 
 **Good to know**
-- The local AI is small, and its answers can be wrong.
+- The local AI is small, and its answers can be wrong. The [test report](https://github.com/GV2023001543/hukum/blob/main/tests/report-2027-01-01.md) shows what works and what does not.
 - It was tested on one PC, and "Hukum" itself only with computer voices.
 - Passwords, payments and terminals stay blocked.
 - `SHA256.txt` has the checksum of the installer.

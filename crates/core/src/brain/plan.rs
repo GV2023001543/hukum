@@ -402,6 +402,72 @@ pub fn tidy(goal: &str, plan: Vec<Planned>, app_exists: &dyn Fn(&str) -> bool) -
     out
 }
 
+/// Does this plan begin with an app that the user did not name, although it
+/// goes on with something to click? Then the click may be meant for the window
+/// that is open. Gives back the names to look for there.
+pub fn doubtful_start(goal: &str, plan: &[Planned]) -> Vec<String> {
+    let Some(Planned::Open(app)) = plan.first() else {
+        return Vec::new();
+    };
+    let named = app
+        .split_whitespace()
+        .any(|word| router::mentions(goal, word));
+    if named {
+        return Vec::new();
+    }
+    let said = |name: &str| {
+        let mut words = name.split_whitespace().filter(|w| w.chars().count() > 2);
+        words.any(|word| router::mentions(goal, word))
+    };
+    plan.iter()
+        .filter_map(clicked)
+        .filter(|name| said(name))
+        .collect()
+}
+
+/// The model writes "press Alpha" for a button too.
+fn clicked(step: &Planned) -> Option<String> {
+    match step {
+        Planned::Click(name) => Some(name.clone()),
+        Planned::Press(keys) if commands::parse_keys(keys).is_err() => Some(keys.clone()),
+        _ => None,
+    }
+}
+
+/// Is one of the names in the open window? All its words have to be in one
+/// control: "Library" fits "Library reference".
+pub fn is_here(names: &[String], controls: &[&str]) -> bool {
+    let words = |text: &str| -> Vec<String> {
+        text.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let controls: Vec<Vec<String>> = controls.iter().map(|name| words(name)).collect();
+    names.iter().any(|name| {
+        let name = words(name);
+        !name.is_empty()
+            && controls
+                .iter()
+                .any(|control| name.iter().all(|word| control.contains(word)))
+    })
+}
+
+/// The plan for the window that is open. Nothing if text has to be typed: only
+/// a look at the screen tells where it belongs.
+pub fn without_start(plan: Vec<Planned>) -> Vec<Planned> {
+    let rest = plan.into_iter().skip(1);
+    let rest: Vec<Planned> = rest
+        .map(|step| match clicked(&step) {
+            Some(name) => Planned::Click(name),
+            None => step,
+        })
+        .collect();
+    let only_clicks = rest.iter().all(|step| matches!(step, Planned::Click(_)));
+    if only_clicks { rest } else { Vec::new() }
+}
+
 /// "Skip to the next song" is for the window in front. The model likes to open
 /// a "music player" first, but there is none.
 fn is_invented(goal: &str, name: &str, app_exists: &dyn Fn(&str) -> bool) -> bool {
@@ -666,6 +732,49 @@ mod tests {
         );
         // Not an app.
         assert_eq!(tidy("Note: type a", vec![lines.clone()], &exists), [lines]);
+    }
+
+    /// Seen in the test session: a form was open, and Word was opened for it.
+    #[test]
+    fn what_is_in_the_open_window_needs_no_other_app() {
+        use Planned::{Click, Open, Press, Type};
+        let form = "fill in the name Asha and the city Pune, tick Gift wrap and press Preview";
+        let plan = vec![
+            Open("word".into()),
+            Type("Asha".into()),
+            Click("Gift wrap".into()),
+            Press("enter".into()),
+            Click("Preview".into()),
+        ];
+        let names = doubtful_start(form, &plan);
+        assert_eq!(names, ["Gift wrap", "Preview"]);
+        assert!(is_here(&names, &["Name", "Gift wrap", "Preview"]));
+        assert!(!is_here(&names, &["File", "Home", "Insert"]));
+        assert!(without_start(plan).is_empty());
+
+        let boxes = "mark the little box next to Tick me and press Alpha";
+        let plan = vec![
+            Open("word".into()),
+            Click("tick me".into()),
+            Press("alpha".into()),
+        ];
+        assert_eq!(doubtful_start(boxes, &plan), ["tick me", "alpha"]);
+        let here = [Click("tick me".into()), Click("alpha".into())];
+        assert_eq!(without_start(plan), here);
+
+        let library = "take me to the page with the library reference";
+        let plan = vec![Open("settings".into()), Click("Library".into())];
+        let names = doubtful_start(library, &plan);
+        assert!(is_here(&names, &["Tutorial", "Library reference"]));
+
+        // The user named the app, or there is nothing to click.
+        let named = [Open("word".into()), Click("Insert".into())];
+        assert!(doubtful_start("open word and click insert", &named).is_empty());
+        let poem = [Open("word".into()), Type("Roses".into())];
+        assert!(doubtful_start("a poem about roses", &poem).is_empty());
+        // The name is the model's own idea.
+        let dark = [Open("settings".into()), Click("Personalization".into())];
+        assert!(doubtful_start("make everything dark", &dark).is_empty());
     }
 
     #[test]

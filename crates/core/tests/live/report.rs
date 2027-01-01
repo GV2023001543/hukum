@@ -636,6 +636,11 @@ fn report_more() {
         );
         session.diary.end(about);
         if window::title(t.id).contains("Notepad") {
+            // The text is in the test's own file. Without this, Notepad asks
+            // about it, and that is in the way of everything later.
+            if window::title(t.id).starts_with("*hukum-live.txt") {
+                let _ = t.run("press ctrl+s");
+            }
             let _ = t.run("press esc");
             let _ = t.run("press esc");
         }

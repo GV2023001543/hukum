@@ -30,7 +30,7 @@ use crate::types::{
 };
 use crate::verify::{self, Seen};
 use crate::window;
-use serde_json::json;
+use serde_json::{Value, json};
 
 const HISTORY: usize = 5;
 /// After this many actions the cloud AI may take over from the local one.
@@ -44,6 +44,13 @@ const LOCAL_TRIES: u32 = 2;
 const FEW_CONTROLS: usize = 5;
 /// For one step, if the screen changes while a model on this PC thinks.
 const MOST_LOOKS_AGAIN: u32 = 2;
+/// A dialog that is closing stays in front for a moment, without its controls.
+const CLOSING: Duration = Duration::from_millis(2000);
+/// A page may need this long before Hukum says that it cannot see the result.
+const LOADING: Duration = Duration::from_secs(8);
+/// So many actions may come before the words are typed, such as a click in the
+/// text box.
+const BEFORE_TYPING: u32 = 4;
 const MAX_KEYBOARD_TEXT: usize = 500;
 
 const TAKEN_OVER: &str = "you used the mouse or keyboard. The last action may already be done.";
@@ -94,6 +101,14 @@ struct Goal {
     unasked: Option<String>,
     /// Actions that were sent.
     done: u32,
+    /// The names of what was clicked, typed and opened, and all shortcuts.
+    did: Vec<String>,
+    /// Why the last action did not work.
+    trouble: Option<String>,
+    /// Hukum never does that, so nobody else has to try it.
+    blocked: bool,
+    /// It was already told that a part of the request is not done.
+    reminded: bool,
     /// The model said it is done.
     finished: bool,
     /// It said so, but something the user named is not on the screen.
@@ -111,6 +126,9 @@ struct Goal {
     seen: Option<(Shot, Vec<Line>)>,
     /// How often the screen changed while the model thought about this step.
     again: u32,
+    /// How often in a row an action came too late, because its control had
+    /// moved. Nothing was done then.
+    late: u32,
 }
 
 impl Goal {
@@ -127,6 +145,7 @@ impl Goal {
         self.correction = None;
         self.failures = 0;
         self.doubted = false;
+        self.reminded = false;
         self.warned = false;
         // Its pictures can show more than the window.
         self.acts = false;
@@ -233,6 +252,10 @@ impl Agent {
             warned: false,
             unasked: None,
             done: 0,
+            did: Vec::new(),
+            trouble: None,
+            blocked: false,
+            reminded: false,
             finished: false,
             unseen: false,
             single: one_step,
@@ -241,6 +264,7 @@ impl Agent {
             unknown: self.unknown.take(),
             seen: None,
             again: 0,
+            late: 0,
         };
         if let Some(home) = &goal.home
             && self.may_look.load(SeqCst)
@@ -249,6 +273,7 @@ impl Agent {
         }
         goal.look = goal.unknown.is_some();
         if let Some(before) = self.before.take() {
+            goal.did.push(before.clone());
             goal.history.push(before);
             goal.done = 1;
         }
@@ -326,6 +351,10 @@ impl Agent {
     /// One action, for the local model.
     fn work_once(&mut self, goal: &mut Goal, brain: &mut dyn Brain) -> Result<Outcome> {
         let first = goal.done;
+        if goal.acts && intent::wants_typing(&goal.text) && self.is_in_document(goal)? {
+            // Without this, Holo looks for a new document in the File menu.
+            goal.note("The document was clicked. The cursor is in it, so type now.".into());
+        }
         loop {
             let actions = goal.done;
             match self.one_step(goal, brain) {
@@ -335,11 +364,27 @@ impl Agent {
                 }
                 Ok(None) if goal.done > actions => {
                     let text = goal.history.last().cloned().unwrap_or_default();
+                    let left = self.left_out(goal);
                     // The cursor is in the text box now, and the text is next.
+                    // Or a menu is open, and that alone is not what was asked.
+                    let typed = (goal.last.as_ref()).is_some_and(|(w, _)| w.starts_with("type "));
                     if intent::wants_typing(&goal.text)
                         && goal.acts
-                        && text.contains("ready for typing")
-                        && goal.done < first + 3
+                        && !typed
+                        && (text.contains("ready for typing") || left.is_some())
+                    {
+                        if goal.done < first + BEFORE_TYPING {
+                            continue;
+                        }
+                        return Err(Error::failed("I did not find the place for the text."));
+                    }
+                    // A cookie box was in the way. What the user wants is
+                    // behind it.
+                    let clicked = goal.did.last().map(String::as_str).unwrap_or_default();
+                    if goal.acts
+                        && left.is_some()
+                        && closes_a_box(clicked)
+                        && goal.done < first + BEFORE_TYPING
                     {
                         continue;
                     }
@@ -347,7 +392,15 @@ impl Agent {
                         return Ok(Outcome::Unconfirmed(format!("{text} {NOT_OPENED}")));
                     }
                     return Ok(match &goal.last {
-                        Some((_, true)) => Outcome::Done(text),
+                        Some((_, true)) if left.is_none() => Outcome::Done(text),
+                        // It may be another word for the same thing, so no
+                        // other service has to try.
+                        Some((_, true)) => {
+                            goal.finished = true;
+                            Outcome::Unconfirmed(format!(
+                                "{text} I am not sure that this is what you meant."
+                            ))
+                        }
                         _ => Outcome::Unconfirmed(text),
                     });
                 }
@@ -364,6 +417,19 @@ impl Agent {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    /// Can the text go right where the cursor is? Only in an editor, where there
+    /// is one big place for text.
+    fn is_in_document(&mut self, goal: &Goal) -> Result<bool> {
+        let Some(home) = &goal.home else {
+            return Ok(false);
+        };
+        let focus = self.screen.focus(home.info.id)?;
+        Ok(focus.is_some_and(|focus| {
+            let is_page = focus.control.framework == "Chrome";
+            focus.is_text() && focus.multiline && focus.control.kind == "Document" && !is_page
+        }))
     }
 
     /// The model plans everything at once, and Rust does it. `None`: it did
@@ -395,6 +461,21 @@ impl Agent {
         let mut steps = plan::tidy(&goal.text, planned, &|name| {
             apps::choose(name, &list).is_ok()
         });
+        // The model does not know what is open. It likes to start Word for a
+        // form that is right there.
+        let names = plan::doubtful_start(&goal.text, &steps);
+        if !names.is_empty() && goal.home.is_some() {
+            let look = self.look(goal)?;
+            let controls = look.snapshot.iter().flat_map(|s| &s.controls);
+            let here: Vec<&str> = controls
+                .filter(|c| c.visible)
+                .map(|c| c.name.as_str())
+                .collect();
+            if plan::is_here(&names, &here) {
+                log::seeing("this is in the open window, so no other app is opened");
+                steps = plan::without_start(steps);
+            }
+        }
         if steps.is_empty() {
             return Ok(None);
         }
@@ -437,7 +518,7 @@ impl Agent {
             opened = matches!(planned, Planned::Open(_));
         }
         let mut look = self.look(goal)?;
-        let outcome = self.finish(goal, &mut look, "")?;
+        let outcome = self.finish(goal, &mut look, "", false)?;
         goal.finished = outcome.is_some();
         Ok(outcome.map(|outcome| match outcome {
             Outcome::Unconfirmed(_) if sure && !goal.unseen => {
@@ -482,7 +563,10 @@ impl Agent {
                 self.prompt.tell(&Status::Step(step.clone()));
                 self.declined = false;
                 result = self.dispatch(&command[0], here);
-                goal.done += u32::from(result.is_ok());
+                if result.is_ok() {
+                    goal.done += 1;
+                    goal.did.push(step.clone());
+                }
             }
             if matches!(result, Err(Error::Failed(_))) && !self.declined {
                 goal.unknown = self.unknown.take();
@@ -522,10 +606,32 @@ impl Agent {
         question: &str,
     ) -> Result<Option<Outcome>> {
         let window = goal.home.as_ref().map(|home| home.info.id);
-        if self.may_look.load(SeqCst) && window.is_some() {
-            let (sight, _) = self.sight(question, Scope::Window, window)?;
+        // Settings draws its values a moment after the page, so look twice.
+        for _ in 0..2 {
+            let Some(id) = window.filter(|_| self.may_look.load(SeqCst)) else {
+                break;
+            };
+            self.eyes.open(id);
+            self.eyes.wait_until_calm()?;
+            let (mut sight, _) = self.sight(question, Scope::Window, window)?;
+            if let (Some(shot), None) = (&sight.shot, &sight.page) {
+                let rows = ocr::rows(&ocr::read(shot));
+                if !rows.is_empty() {
+                    sight.text += &format!("\n\nNext to each other:\n{}", rows.join("\n"));
+                }
+            }
+            let given = [
+                sight.text.as_str(),
+                sight.page.as_deref().unwrap_or_default(),
+                sight.hidden.as_str(),
+            ]
+            .join("\n");
             match brain.see(&sight, &mut |_| {}) {
-                Ok(answer) if !is_unsure(&answer) => {
+                Ok(answer)
+                    if !is_unsure(&answer)
+                        && !is_unseen(&answer)
+                        && !has_new_number(question, &answer, &given) =>
+                {
                     goal.finished = true;
                     return Ok(Some(Outcome::Done(answer)));
                 }
@@ -599,7 +705,14 @@ impl Agent {
                         };
                         json!({"action": "click", "control_id": brain::word_id(at)})
                     }
-                    router::Match::Many(_) => {
+                    router::Match::Many(found) => {
+                        // Its menu is open, and only one of them is in a menu.
+                        let controls = &look.view.controls;
+                        let mut items = found.iter().filter(|&&at| controls[at].kind == "MenuItem");
+                        if let (Some(&at), None) = (items.next(), items.next()) {
+                            let click = json!({"action": "click", "control_id": controls[at].id});
+                            return self.do_checked(goal, &look, &click);
+                        }
                         goal.note(format!("click \"{name}\": there are several here"));
                         return Ok(false);
                     }
@@ -612,14 +725,45 @@ impl Agent {
         let step = match planned {
             Planned::Search(words) => Step::Open(Command::Search(words.clone())),
             Planned::SearchOn(site, words) => Step::Open(plan::search_on(site, words)),
-            _ => match brain::check_reply(&step.to_string(), &look.view, &look.offered) {
-                Ok(step) => step,
-                Err(_) => return Ok(false),
-            },
+            _ => {
+                let mut step = step;
+                let types = matches!(planned, Planned::Type(_) | Planned::Write(_));
+                if types && let Some(id) = self.only_text_area(&look)? {
+                    step["control_id"] = json!(id);
+                }
+                return self.do_checked(goal, &look, &step);
+            }
         };
-        let failures = goal.failures;
+        let before = (goal.failures, goal.late);
         self.carry_out(goal, &look, step)?;
-        Ok(goal.failures == failures)
+        Ok(goal.failures == before.0 && goal.late <= before.1)
+    }
+
+    /// The cursor is in no text, such as on a tab of Notepad, but the window has
+    /// one big place for text. Then the text belongs there.
+    fn only_text_area(&mut self, look: &Look) -> Result<Option<String>> {
+        let (Some(target), Some(snapshot)) = (&look.target, &look.snapshot) else {
+            return Ok(None);
+        };
+        if self.screen.focus(target.id)?.is_some_and(|f| f.is_text()) {
+            return Ok(None);
+        }
+        let pairs = look.view.controls.iter().zip(&look.offered);
+        let mut areas = pairs.filter(|(seen, id)| {
+            let control = snapshot.controls.get(id.index);
+            seen.kind == "Document" && control.is_some_and(|c| c.framework != "Chrome")
+        });
+        let first = areas.next().map(|(seen, _)| seen.id.clone());
+        Ok(first.filter(|_| areas.next().is_none()))
+    }
+
+    fn do_checked(&mut self, goal: &mut Goal, look: &Look, step: &Value) -> Result<bool> {
+        let Ok(step) = brain::check_reply(&step.to_string(), &look.view, &look.offered) else {
+            return Ok(false);
+        };
+        let before = (goal.failures, goal.late);
+        self.carry_out(goal, look, step)?;
+        Ok(goal.failures == before.0 && goal.late <= before.1)
     }
 
     /// Until it is done, or for `most` actions.
@@ -698,10 +842,11 @@ impl Agent {
         stop::check()?;
         // It decided about a screen that is not there any more, such as a page
         // that was still loading. Another look costs a local model little.
+        // The same for a dialog that closed: the task goes on in its window.
+        let closed = look.target.as_ref().is_some_and(|t| is_gone(goal, t.id));
         if goal.again < MOST_LOOKS_AGAIN
-            && !brain.who().cloud
             && look.target.is_some()
-            && self.eyes.is_another_screen()
+            && (closed || (!brain.who().cloud && self.eyes.is_another_screen()))
         {
             goal.again += 1;
             log::seeing("the screen changed meanwhile, looking again");
@@ -773,7 +918,7 @@ impl Agent {
                     goal.finished = true;
                     return Ok(Some(Outcome::Unconfirmed(format!("{last} {NOT_OPENED}"))));
                 }
-                return self.finish(goal, &mut look, &text);
+                return self.finish(goal, &mut look, &text, true);
             }
             Step::Look => {
                 goal.look = true;
@@ -799,11 +944,9 @@ impl Agent {
         };
         if once && goal.last == Some((what.clone(), true)) && !router::wants_repeats(&goal.text) {
             if goal.warned {
-                goal.finished = true;
-                return self.finish(goal, &mut look, "").map(|end| {
-                    let last = goal.history.last().cloned().unwrap_or_default();
-                    end.or(Some(Outcome::Unconfirmed(last)))
-                });
+                let end = self.finish(goal, &mut look, "", true)?;
+                goal.finished = end.is_some();
+                return Ok(end);
             }
             goal.warned = true;
             goal.note(format!(
@@ -812,7 +955,13 @@ impl Agent {
             ));
             return Ok(None);
         }
+        let late = goal.late;
         self.carry_out(goal, &look, step)?;
+        if goal.late > late {
+            // Seen with Holo: told that the click did not work, it said that
+            // it is done. It never has to know, a new look is enough.
+            brain.take_back();
+        }
         Ok(None)
     }
 
@@ -853,6 +1002,16 @@ impl Agent {
                 if confirmed {
                     goal.failures = 0;
                 }
+                let mut did = name_of(&what, &text, &look.view.title);
+                if let (Step::Type { into: Some(id), .. }, Some(snapshot)) = (&step, &look.snapshot)
+                    && let Some(field) = snapshot.controls.get(id.index)
+                {
+                    did += &format!(" {}", field.name);
+                }
+                goal.did.push(did);
+                goal.trouble = None;
+                goal.blocked = false;
+                goal.late = 0;
                 goal.note(format!("{what}: {text}"));
                 goal.last = Some((what, confirmed));
                 goal.done += 1;
@@ -864,6 +1023,11 @@ impl Agent {
                 if acted {
                     goal.last = Some((what.clone(), false));
                 }
+                if !acted && goal.late < MOST_LOOKS_AGAIN && is_too_late(&error) {
+                    goal.late += 1;
+                    log::seeing("the control moved before the click, looking again");
+                    return Ok(());
+                }
                 let (Error::Failed(why) | Error::Refused(why)) = &error else {
                     return Err(error);
                 };
@@ -874,6 +1038,8 @@ impl Agent {
                 {
                     return Err(error);
                 }
+                goal.trouble = Some(why.clone());
+                goal.blocked = matches!(error, Error::Refused(_));
                 goal.note(format!("{what}: did not work: {why}"));
                 Ok(())
             }
@@ -934,7 +1100,31 @@ impl Agent {
         Ok(Some(info))
     }
 
+    /// A dialog that closes right now is no place to work in. Its window is.
     fn look(&mut self, goal: &mut Goal) -> Result<Look> {
+        let end = Instant::now() + CLOSING;
+        loop {
+            let front = window::foreground();
+            let look = self.look_once(goal);
+            let closes = match &look {
+                Ok(look) => look.target.as_ref().is_some_and(|t| {
+                    let is_empty = || {
+                        let controls = look.snapshot.iter().flat_map(|s| &s.controls);
+                        !controls.into_iter().any(Control::is_useful)
+                    };
+                    is_gone(goal, t.id) || (is_dialog_of(goal, t.id) && is_empty())
+                }),
+                Err(Error::Failed(_)) => front.is_some_and(|id| is_gone(goal, id)),
+                Err(_) => false,
+            };
+            if !closes || Instant::now() >= end {
+                return look;
+            }
+            stop::sleep(Duration::from_millis(100))?;
+        }
+    }
+
+    fn look_once(&mut self, goal: &mut Goal) -> Result<Look> {
         let target = self.follow(goal)?;
         let mut look = Look {
             snapshot: None,
@@ -1214,8 +1404,77 @@ impl Agent {
         Ok(())
     }
 
-    /// "done" is only a claim (PRD section 12).
-    fn finish(&mut self, goal: &mut Goal, look: &mut Look, text: &str) -> Result<Option<Outcome>> {
+    /// A part of the request with a name in it that nobody clicked, typed or
+    /// opened so far.
+    fn left_out(&self, goal: &Goal) -> Option<String> {
+        let home = goal.home.as_ref().map(|home| window::title(home.info.id));
+        verify::left_out(&goal.text, &goal.did, &home.unwrap_or_default())
+    }
+
+    /// The mark for changes stays in the title for a moment after saving.
+    fn is_unsaved(&self, goal: &Goal) -> Result<bool> {
+        let Some(home) = &goal.home else {
+            return Ok(false);
+        };
+        let saved = stop::wait_for(Duration::from_millis(1200), || {
+            let title = window::title(home.info.id);
+            Ok((!verify::is_unsaved(&goal.text, &title)).then_some(()))
+        })?;
+        Ok(saved.is_none())
+    }
+
+    /// "done" is only a claim (PRD section 12). `claimed`: a model says it. A
+    /// plan that was carried out step by step does not need that check.
+    fn finish(
+        &mut self,
+        goal: &mut Goal,
+        look: &mut Look,
+        text: &str,
+        claimed: bool,
+    ) -> Result<Option<Outcome>> {
+        // Seen with Holo: it closed a cookie box, and said that the page it
+        // was sent for is open.
+        let browser = look.target.as_ref().is_some_and(|t| is_browser(&t.exe));
+        if let Some(home) = goal.home.as_ref().filter(|_| browser) {
+            let id = home.info.id;
+            let is_loading = || verify::is_loading(&window::title(id));
+            if is_loading() {
+                stop::wait_for(LOADING, || Ok((!is_loading()).then_some(())))?;
+                if is_loading() {
+                    goal.finished = true;
+                    return Ok(Some(Outcome::Unconfirmed(
+                        "The page is still loading, so I cannot see the result yet.".into(),
+                    )));
+                }
+                *look = self.look(goal)?;
+            }
+        }
+        let left = if self.is_unsaved(goal)? {
+            Some("save the file, because it has changes that are not saved".to_string())
+        } else {
+            self.left_out(goal).filter(|_| claimed)
+        };
+        if let Some(part) = left {
+            if !goal.reminded {
+                goal.reminded = true;
+                goal.note(format!(
+                    "answer: not accepted, because this part was not done yet: {part}. Do it now, \
+                     or use answer again if it is impossible."
+                ));
+                return Ok(None);
+            }
+            goal.unseen = !goal.blocked;
+            goal.finished = goal.blocked;
+            return Ok(Some(Outcome::Unconfirmed(match &goal.trouble {
+                Some(why) => format!("I could not finish this part: {part}. {why}"),
+                None => format!("I did not see that this part was done: {part}. Please check."),
+            })));
+        }
+        if claimed && let Some(why) = &goal.trouble {
+            return Ok(Some(Outcome::Unconfirmed(format!(
+                "Please check, the last step did not work: {why}"
+            ))));
+        }
         let says = if text.is_empty() {
             String::new()
         } else {
@@ -1244,6 +1503,11 @@ impl Agent {
             seen = verify::goal_seen(&goal.text, &screen);
         }
         let last_worked = goal.last.as_ref().is_none_or(|(_, confirmed)| *confirmed);
+        // Every part that has a name was done, and the last step was seen to
+        // work. Then no service has to look at it once more.
+        if claimed && last_worked && goal.done > 0 {
+            goal.finished = true;
+        }
         Ok(match seen {
             Seen::All if last_worked => Some(Outcome::Done(format!(
                 "Finished, and I can see the result.{says}"
@@ -1271,6 +1535,122 @@ impl Agent {
 
 const NOT_OPENED: &str = "Hukum does not open files with a click, because that can start a \
                           program. Press Enter to open it.";
+
+/// A dialog or another window of the task, not the main one.
+fn is_dialog_of(goal: &Goal, id: WindowId) -> bool {
+    goal.home.as_ref().is_some_and(|home| home.info.id != id)
+}
+
+/// This dialog closed, and the window of the task is still there.
+fn is_gone(goal: &Goal, id: WindowId) -> bool {
+    is_dialog_of(goal, id)
+        && !window::is_open(id)
+        && goal
+            .home
+            .as_ref()
+            .is_some_and(|home| window::is_open(home.info.id))
+}
+
+/// The control was not where it was seen, so nothing was sent.
+fn is_too_late(error: &Error) -> bool {
+    matches!((error, changed()), (Error::Failed(why), Error::Failed(late)) if *why == late)
+}
+
+/// A button that only makes a message go away, such as one about cookies.
+fn closes_a_box(name: &str) -> bool {
+    const NAMES: [&str; 20] = [
+        "accept",
+        "accept all",
+        "accept all cookies",
+        "agree",
+        "i agree",
+        "allow all",
+        "close",
+        "continue without accepting",
+        "decline",
+        "dismiss",
+        "essential only",
+        "got it",
+        "maybe later",
+        "necessary only",
+        "no thanks",
+        "not now",
+        "ok",
+        "only necessary",
+        "reject all",
+        "skip",
+    ];
+    let name = router::normalize(name.trim_matches('"'));
+    NAMES.contains(&name.as_str())
+}
+
+fn is_browser(exe: &str) -> bool {
+    ["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe"].contains(&exe.to_lowercase().as_str())
+}
+
+/// It looked, but the answer was not there.
+fn is_unseen(answer: &str) -> bool {
+    let answer = answer.to_lowercase();
+    ["not visible", "not shown", "cannot see", "can't see"]
+        .iter()
+        .any(|part| answer.contains(part))
+}
+
+/// A number that is nowhere on the screen is made up, unless the user wants
+/// something counted.
+fn has_new_number(question: &str, answer: &str, given: &str) -> bool {
+    let numbers = |text: &str| -> HashSet<String> {
+        text.split(|c: char| !c.is_ascii_digit())
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let counts = ["how many", "count", "number of", "total", "sum"]
+        .iter()
+        .any(|words| router::mentions(question, words));
+    !counts && !numbers(answer).is_subset(&numbers(given))
+}
+
+/// What an action was about, without the word for the action. To compare it
+/// with the request.
+fn name_of(what: &str, text: &str, title: &str) -> String {
+    let (action, name) = what.split_once(' ').unwrap_or((what, ""));
+    let keys = match name {
+        "ctrl+t" | "ctrl+n" => "new tab window",
+        "ctrl+shift+n" => "new folder",
+        "ctrl+s" | "ctrl+shift+s" => "save",
+        "ctrl+f" => "find search",
+        "ctrl+a" => "select all everything",
+        "ctrl+c" => "copy",
+        "ctrl+x" => "cut",
+        "ctrl+v" => "paste",
+        "ctrl+z" => "undo",
+        "ctrl+y" => "redo",
+        "ctrl+b" => "bold",
+        "ctrl+i" => "italic",
+        "ctrl+u" => "underline",
+        "ctrl+p" => "print",
+        "f5" | "ctrl+r" => "reload refresh",
+        "f11" => "full screen",
+        "alt+left" => "back",
+        "alt+right" => "forward",
+        _ => name,
+    };
+    if action == "press" {
+        return keys.into();
+    }
+    if !(name.is_empty() || name.starts_with("at ")) {
+        return name.into();
+    }
+    // What was clicked is only in the result.
+    let quoted = text.split('"').nth(1).unwrap_or_default();
+    let is_page = !quoted.is_empty() && title.starts_with(quoted);
+    if action == "click" && is_page {
+        verify::DRAWN.into()
+    } else {
+        quoted.into()
+    }
+}
 
 /// From 0 to 1000 in the picture.
 fn place_in(region: &Bounds, bounds: &Bounds) -> (i32, i32, i32, i32) {
@@ -1387,5 +1767,51 @@ fn describe(step: &Step, look: &Look) -> String {
         Step::Wait => "wait".into(),
         Step::AskUser(_) => "ask_user".into(),
         Step::Done(_) => "done".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_action_is_remembered_by_its_name() {
+        let clicked = "\"Gift wrap\" was clicked and the window responded.";
+        let name = |what: &str, text: &str| name_of(what, text, "Gift form - Google Chrome");
+        assert_eq!(name("click \"Gift wrap\"", clicked), "\"Gift wrap\"");
+        assert_eq!(name("click at 5, 6 in the picture", clicked), "Gift wrap");
+        let page = "\"Gift form\" was clicked and the window responded.";
+        assert_eq!(name("click at 5, 6 in the picture", page), verify::DRAWN);
+        assert_eq!(name("type \"Asha\"", "The text is there."), "\"Asha\"");
+        assert_eq!(name("press ctrl+s", "ctrl+s was pressed."), "save");
+        assert_eq!(name("press enter", "enter was pressed."), "enter");
+        let search = "the search for \"opening hours\" is open.";
+        assert_eq!(name("open", search), "opening hours");
+        assert_eq!(name("open Bluetooth settings", ""), "Bluetooth settings");
+    }
+
+    #[test]
+    fn a_moved_control_and_a_cookie_box_are_no_end() {
+        assert!(is_too_late(&changed()));
+        assert!(!is_too_late(&Error::failed("no text box is selected.")));
+        assert!(!is_too_late(&Error::Refused("blocked".into())));
+        assert!(closes_a_box("\"Only necessary\"") && closes_a_box("OK"));
+        assert!(!closes_a_box("Delete all") && !closes_a_box(""));
+    }
+
+    #[test]
+    fn an_answer_that_saw_nothing_is_no_answer() {
+        assert!(is_unseen("The current scale is not visible on the screen."));
+        assert!(!is_unseen("The scale is 125%."));
+        // Seen with Qwen: it said 100 %, and the screen showed 125 %.
+        let screen = "Scale | 125% (Recommended)\n1920 x 1080";
+        let scale = "What is the current scale?";
+        assert!(has_new_number(scale, "The current scale is 100%.", screen));
+        assert!(!has_new_number(scale, "It is 125%.", screen));
+        assert!(!has_new_number(
+            "how many files are here",
+            "3 files",
+            "a b c"
+        ));
     }
 }

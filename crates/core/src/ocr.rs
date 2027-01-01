@@ -21,6 +21,39 @@ pub struct Line {
     pub place: Bounds,
 }
 
+/// What stands in one row, from left to right, such as "Scale | 125%". Windows
+/// gives the name of a setting and its value as two lines that are far apart.
+/// Only rows with more than one part.
+pub fn rows(lines: &[Line]) -> Vec<String> {
+    let middle = |line: &Line| i32::midpoint(line.place.top, line.place.bottom);
+    let high = |line: &Line| line.place.bottom - line.place.top;
+    let mut sorted: Vec<&Line> = lines.iter().collect();
+    sorted.sort_by_key(|line| middle(line));
+    let mut rows: Vec<Vec<&Line>> = Vec::new();
+    for line in sorted {
+        let fits = |row: &Vec<&Line>| {
+            let first = row[0];
+            let near = (middle(line) - middle(first)) * 10 <= high(line).max(high(first)) * 6;
+            let apart = |other: &&Line| {
+                other.place.right <= line.place.left || line.place.right <= other.place.left
+            };
+            near && row.iter().all(apart)
+        };
+        match rows.iter_mut().rev().find(|row| fits(row)) {
+            Some(row) => row.push(line),
+            None => rows.push(vec![line]),
+        }
+    }
+    rows.iter_mut()
+        .filter(|row| row.len() > 1)
+        .map(|row| {
+            row.sort_by_key(|line| line.place.left);
+            let texts: Vec<&str> = row.iter().map(|line| line.text.as_str()).collect();
+            texts.join(" | ")
+        })
+        .collect()
+}
+
 /// The lines at a place or right beside it. The words on a button are smaller
 /// than the button.
 pub fn near(lines: &[Line], x: i32, y: i32) -> Vec<&Line> {
@@ -235,6 +268,26 @@ mod tests {
             right,
             bottom: 26.0,
         }
+    }
+
+    #[test]
+    fn a_setting_and_its_value_are_one_row() {
+        let line = |text: &str, left: i32, top: i32, right: i32| Line {
+            text: text.into(),
+            place: Bounds {
+                left,
+                top,
+                right,
+                bottom: top + 20,
+            },
+        };
+        let lines = [
+            line("Scale", 590, 630, 640),
+            line("Change the size of text", 590, 651, 900),
+            line("125% (Recommended)", 1490, 638, 1670),
+            line("Display resolution", 590, 719, 760),
+        ];
+        assert_eq!(rows(&lines), ["Scale | 125% (Recommended)"]);
     }
 
     #[test]

@@ -105,7 +105,7 @@ npx tauri build          # the app and its installer
 The installer is then in `target\release\bundle\nsis`. GitHub builds the
 releases in the same way, see
 [release.yml](.github/workflows/release.yml). To publish a version, change it in
-`app/src-tauri/tauri.conf.json`, commit, and push a tag such as `v0.3.5`.
+`app/src-tauri/tauri.conf.json`, commit, and push a tag such as `v0.3.6`.
 
 The command line tool alone needs only Rust and the C++ Build Tools:
 
@@ -282,7 +282,8 @@ The voice tests use the voices of Windows with added noise. They make no sound:
 cargo test --release -p hukum-core --features voice --test voice -- --ignored --nocapture
 ```
 
-[tests/tasks.md](tests/tasks.md) lists the test tasks. `holo_tasks` runs the
+[The report of 1 January 2027](tests/report-2027-01-01.md) shows 31 tasks on the screen, with
+all failures. [tests/tasks.md](tests/tasks.md) lists the test tasks. `holo_tasks` runs the
 10 tasks of the PRD with the service you chose. It needs its
 key and Private Mode off. `$env:HUKUM_BRAIN = "local"` uses the local AI
 instead. `$env:HUKUM_TASKS = "1,5"` picks some of them.

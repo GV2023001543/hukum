@@ -1500,6 +1500,7 @@ fn drawn_buttons() {
         "the AI finds the words",
         done(&r) && now == "Playing Long Road",
     );
+    let before = t.asked().len();
     let r = say(&mut t, "click the red circle", true);
     let now = title(&t);
     t.check(
@@ -1508,7 +1509,7 @@ fn drawn_buttons() {
     );
     t.check(
         "a place without words was asked about",
-        t.asked().len() == 1,
+        t.asked().len() == before + 1,
     );
     for (question, wanted) in [
         ("what is on this screen", ["music", "music"]),
