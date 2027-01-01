@@ -2,7 +2,7 @@ import { find, invoke, make, words } from "./common.js";
 
 interface Checked { structured: boolean; functions: boolean; sees: "thousand" | "pixels" | null }
 interface KeyRow {
-  number: number; name: string; permitted: string | null;
+  number: number; name: string;
   health: { state: "new" | "good" | "limited" | "resting" | "bad"; text: string; requests_today: number; failed_today: number; tokens_today: number; per_minute: number | null };
 }
 interface Service {
@@ -63,6 +63,7 @@ function build(start: Service): HTMLElement {
   const { id, name } = start;
   let now = start;
   const box = make("details", "", "service");
+  box.id = `service-${id}`;
   const badge = make("span", "", "soft");
   const head = make("summary");
   head.append(make("b", name), badge);
@@ -126,61 +127,39 @@ function build(start: Service): HTMLElement {
     void attempt("", () => invoke("save_key", { id, key: value }), () => "Saved in Windows Credential Manager.");
   }, key, submit("Save key"));
 
-  // More keys, only for H Company
-  const more = make("div", "", "keys");
-  const keyList = make("div");
-  const keyName = field("Name of the other key");
-  keyName.placeholder = "Name, such as Spare key";
+  // H Company can have several keys, each with a name
+  const many = id === "holo";
+  let usable = false;
+  const keyList = make("div", "", "keys");
+  const keyName = field("Name of the key");
+  keyName.placeholder = "Name";
   keyName.maxLength = 40;
-  const moreKey = field("The other key", "password");
-  moreKey.placeholder = "Paste the other key";
-  const whose = make("select") as HTMLSelectElement;
-  whose.setAttribute("aria-label", "Whose key is it");
-  for (const [value, text] of [["same", "From the same account"], ["other", "From another account"]] as const) {
-    const option = make("option", text) as HTMLOptionElement;
-    option.value = value;
-    whose.append(option);
-  }
-  const permit = make("label", "", "permit");
-  const permitBox = make("input") as HTMLInputElement;
-  permitBox.type = "checkbox";
-  permit.append(permitBox, make("span", "H Company allowed me to use this other account. Its terms allow each person only one."));
-  permit.hidden = true;
-  whose.addEventListener("change", () => {
-    permit.hidden = whose.value !== "other";
-    permitBox.checked = false;
-  });
+  const newKey = field("API key", "password");
+  newKey.placeholder = "API key";
   const addForm = form(() => {
-    const args = { name: keyName.value, key: moreKey.value, other: whose.value === "other", allowed: permitBox.checked };
-    moreKey.value = "";
-    void attempt("", () => invoke("add_key", args), () => {
+    const [name, value] = [keyName.value.trim(), newKey.value];
+    newKey.value = "";
+    void attempt(`Adding ${name}`, async () => {
+      const number = await invoke<number>("add_key", { name, key: value });
       keyName.value = "";
-      whose.value = "same";
-      permit.hidden = true;
-      permitBox.checked = false;
-      return "Saved in Windows Credential Manager. It helps if an earlier key does not work.";
-    });
-  }, keyName, moreKey, whose, submit("Add key"));
-  more.append(
-    make("b", "Keys"),
-    make("p", "The keys take turns. If one is refused, or H Company has a problem with it, the next one goes on. A rate limit counts for all keys together, and Hukum waits for it.", "soft"),
-    keyList, addForm, permit,
-  );
-  const keyLine = (row: KeyRow, usable: boolean): HTMLElement => {
-    const { health } = row;
+      if (!usable) return false;
+      // Free, and it sends nothing about the user.
+      await invoke("test_key", { number }).catch((error: unknown) => {
+        throw `${name} was added, but the check failed. ${words(error)}`;
+      });
+      return true;
+    }, (works) => works ? `${name} was added and works.` : `${name} was added. Hukum can check it when you have agreed and Private Mode is off.`);
+  }, keyName, newKey, submit("Add key"));
+  const keyLine = ({ number, name, health }: KeyRow): HTMLElement => {
     const line = make("div", "", `key ${health.state}`);
-    const head = make("div", "", "line");
-    head.append(make("b", row.name), make("span", health.text, "soft"));
-    const limit = health.per_minute ? ` Limit: ${health.per_minute} a minute.` : "";
-    const failed = health.failed_today ? `, ${health.failed_today} without an answer` : "";
-    const use = `Today: ${health.requests_today} ${health.requests_today === 1 ? "request" : "requests"}${failed}, ${health.tokens_today.toLocaleString("en")} tokens.${limit}`;
-    const buttons = make("div", "", "row");
-    const check = button("Check", () => void attempt(`Checking ${row.name}`, () => invoke("test_key", { number: row.number }), () => `${row.name} works.`));
+    const states = { new: "Not checked yet", good: "Working", limited: "Working, at its limit", resting: "Not working right now", bad: "Not working" };
+    const check = button("Check", () => void attempt(`Checking ${name}`, () => invoke("test_key", { number }), () => `${name} works.`));
     check.disabled = !usable;
-    buttons.append(check);
-    if (row.number !== 1)
-      buttons.append(button("Delete", () => void attempt("", () => invoke("remove_key", { number: row.number }), () => `${row.name} was deleted.`)));
-    line.append(head, make("p", `${use}${row.permitted ? ` Another account, allowed by H Company as you said on ${row.permitted}.` : ""}`, "soft"), buttons);
+    check.setAttribute("aria-label", `Check ${name}`);
+    const drop = button("Delete", () => void attempt("", () => invoke("remove_key", { number }), () => `${name} was deleted.`));
+    drop.setAttribute("aria-label", `Delete ${name}`);
+    line.append(make("b", name), make("span", states[health.state], "state"), check, drop);
+    if (health.state !== "good" && health.state !== "new") line.append(make("p", health.text, "soft"));
     return line;
   };
 
@@ -211,7 +190,12 @@ function build(start: Service): HTMLElement {
   });
   const last = make("div", "", "row");
   last.append(test, remove);
-  box.append(head, about, address, consent, keyForm, keyNote, more, modelForm, last, testNote, able, result);
+  if (many) {
+    // A name and a key are enough. The rest is for those who look for it.
+    const options = make("details", "", "options");
+    options.append(make("summary", "More options"), modelForm, last, testNote, able);
+    box.append(head, about, consent, addForm, result, keyNote, keyList, options);
+  } else box.append(head, about, address, consent, keyForm, keyNote, modelForm, last, testNote, able, result);
 
   // What the user is typing is never replaced.
   const fill = (input: HTMLInputElement, old: string, value: string): void => {
@@ -238,11 +222,13 @@ function build(start: Service): HTMLElement {
     agree.textContent = all.private ? "Agree and turn off Private Mode" : "Agree";
     keyForm.hidden = keyNote.hidden = !service.takes_key || !known;
     key.placeholder = service.has_key ? "A key is saved" : service.needs_key ? "Paste your key" : "Paste a key, if it needs one";
-    const kept = "Windows Credential Manager keeps it, and Hukum never shows it again.";
+    const kept = many
+      ? "Add 3 to 4 keys from different accounts. They take turns, and if one fails or reaches its limit, the next one goes on."
+      : "Windows Credential Manager keeps it, and Hukum never shows it again.";
     const host = service.key_page.split("/")[0];
     keyNote.replaceChildren(...(service.key_page ? [getKey, ` (${host}). `] : []), kept);
-    more.hidden = service.keys.length === 0;
-    keyList.replaceChildren(...service.keys.map((row) => keyLine(row, service.agreed && !all.private)));
+    usable = service.agreed && !all.private;
+    keyList.replaceChildren(...service.keys.map(keyLine));
     modelForm.hidden = last.hidden = testNote.hidden = !known;
     model.placeholder = service.usual_model || "Name of the model";
     list.disabled = !service.agreed || (service.needs_key && !service.has_key);
@@ -271,6 +257,14 @@ function choices(select: HTMLSelectElement, none: string, chosen: string | null,
   };
   select.replaceChildren(option("", none), ...services.map((s) => option(s.id, `${s.name} (${place(s)})`)));
   select.value = chosen ?? "";
+}
+
+/** Shows the place where its key goes. */
+export function openService(id: string): void {
+  const box = find<HTMLDetailsElement>(`service-${id}`);
+  box.open = true;
+  box.scrollIntoView();
+  box.querySelector("input")?.focus({ preventScroll: true });
 }
 
 export async function showServices(): Promise<void> {

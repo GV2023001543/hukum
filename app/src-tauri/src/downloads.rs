@@ -134,21 +134,57 @@ impl Downloads {
     }
 
     fn tell(&self, app: &AppHandle) {
+        let _ = app.emit_to("settings", "models", self.shown());
+    }
+
+    /// For the note after the installation: what happens with the files.
+    /// `wanted`: the user did not cancel it.
+    pub fn about(&self, wanted: bool) -> String {
         let shown = self.shown();
-        for page in ["settings", "setup"] {
-            let _ = app.emit_to(page, "models", shown.clone());
+        let missing = || shown.iter().filter(|file| !file.ready);
+        let gb = |bytes: u64| format!("{:.1} GB", bytes as f64 / 1e9);
+        let Some(first) = missing().next() else {
+            return "Its AI is on this PC already.".into();
+        };
+        let (free, needs) = (first.free, missing().map(|file| file.needs).sum());
+        if engine::check_computer().is_err() {
+            return first.problem.clone();
         }
+        if needs > free {
+            return format!(
+                "Its AI needs {} of free space, but drive {} has only {}. Make room, then the \
+                 download starts by itself.",
+                gb(needs),
+                first.drive.trim_end_matches(':'),
+                gb(free)
+            );
+        }
+        if !wanted {
+            return "Its AI is not on this PC yet. You can download it in Settings.".into();
+        }
+        let left: u64 = missing()
+            .map(|file| file.size - file.received.min(file.size))
+            .sum();
+        format!(
+            "Its AI is being downloaded now ({}). That goes on in the background. Simple \
+             commands work already.",
+            gb(left)
+        )
     }
 
     /// Gets what is missing, now and after every lost connection.
     pub fn start(&self, app: &AppHandle) {
         let (all, app) = (self.clone(), app.clone());
         std::thread::spawn(move || {
+            let were_missing = !all.is_complete();
             loop {
                 // Also files of an earlier version, once they are not needed.
                 models::remove_unused();
                 let wanted = lock(&app.state::<Hukum>().choices).get_models;
                 if wanted && all.is_complete() {
+                    if were_missing {
+                        arrived(&app);
+                    }
                     return;
                 }
                 // One after the other, or both would be slow.
@@ -205,6 +241,13 @@ impl Downloads {
             stage::tell(&app, "changed", ());
         });
         Ok(())
+    }
+}
+
+/// Everything is here. Say so, but never in the middle of something else.
+fn arrived(app: &AppHandle) {
+    if !app.state::<Hukum>().worker.busy.load(SeqCst) {
+        stage::tell(app, "news", "Hukum's AI is here and starts now.");
     }
 }
 
@@ -288,12 +331,4 @@ fn rest<T>(engines: &[Arc<Engine>], work: impl FnOnce() -> T) -> T {
     let result = work();
     engines.iter().for_each(|engine| engine.set_wanted(true));
     result
-}
-
-/// The setup window was closed with its button.
-#[tauri::command]
-pub fn setup_seen(hukum: State<Hukum>) -> Reply<()> {
-    hukum
-        .change(|choices| choices.setup_seen = true)
-        .map_err(said)
 }

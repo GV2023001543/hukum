@@ -43,15 +43,6 @@ function proof(model: Model): HTMLElement | undefined {
   return found.text ? make("p", found.text, found.state === "broken" ? "bad" : "soft") : undefined;
 }
 
-/** For all files that are not here yet. */
-export function room(models: Model[]): string {
-  const left = models.filter((model) => !model.ready);
-  const [first] = left;
-  if (!first) return "";
-  const size = left.reduce((sum, model) => sum + model.size - model.received, 0);
-  return `${mb(size)} to go. Drive ${first.drive.replace(":", "")} has ${mb(first.free)} free.`;
-}
-
 /** How much room it takes, before and after. */
 function space(model: Model): string {
   const drive = model.drive.replace(":", "");
@@ -62,13 +53,12 @@ function space(model: Model): string {
   return `Needs ${mb(model.size)} on drive ${drive}. ${mb(model.free)} is free.`;
 }
 
-/** The files with their progress, and with buttons if `full`. */
-export function showModels(place: string, full: boolean, changed: (models: Model[]) => void): void {
+/** The files with their progress and their buttons. */
+export function showModels(place: string): void {
   let last: Model[] = [];
   const show = (models: Model[]): void => {
     last = models;
-    find(place).replaceChildren(...models.map((model) => one(model, full)));
-    changed(models);
+    find(place).replaceChildren(...models.map((model) => one(model)));
   };
   listen<Model[]>("models", show);
   void invoke<Model[]>("models_state").then(show);
@@ -83,18 +73,16 @@ export function showModels(place: string, full: boolean, changed: (models: Model
   setInterval(() => void look(), 1000);
 }
 
-function one(model: Model, full: boolean): HTMLElement {
+function one(model: Model): HTMLElement {
   const [name, about] = ABOUT[model.part] ?? ["", ""];
   const box = make("div", "", model.ready && part(model)?.state === "works" ? "model ready" : "model");
   const line = make("div", "", "line");
   line.append(make("b", `${name} (${model.title})`), make("span", state(model), "soft state"));
   box.append(line, make("p", about, "soft"));
-  // The setup window shows the room for all files together.
   const tight = !model.ready && model.needs > model.free;
-  if (full || tight) box.append(make("p", space(model), tight ? "bad" : "soft"));
+  box.append(make("p", space(model), tight ? "bad" : "soft"));
   const tested = proof(model);
-  // The setup window has no room for good news.
-  if (tested && (full || tested.className === "bad")) box.append(tested);
+  if (tested) box.append(tested);
   if (!model.ready || model.busy) {
     const progress = make("progress") as HTMLProgressElement;
     progress.max = model.size;
@@ -103,7 +91,7 @@ function one(model: Model, full: boolean): HTMLElement {
     box.append(progress);
   }
   if (model.problem && model.needs <= model.free) box.append(make("p", model.problem, "bad"));
-  if (full) box.append(buttons(model));
+  box.append(buttons(model));
   return box;
 }
 

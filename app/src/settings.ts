@@ -1,6 +1,6 @@
 import { find, invoke, listen, make, words } from "./common.js";
 import { showModels, type Local } from "./models.js";
-import { showServices } from "./services.js";
+import { openService, showServices } from "./services.js";
 
 interface Settings {
   hotkey: string; private: boolean; never_ask: boolean; look: boolean; wake: boolean; speak: boolean; mic_problem: string; note: string;
@@ -45,11 +45,13 @@ function showNow(now: Settings): void {
   find("mic-line").hidden = !now.mic_problem;
   find("mic-why").textContent = now.mic_problem;
   if (now.note === "consent") void askConsent();
+  else if (now.note === "keys") void showServices().then(() => openService("holo"));
   else if (now.note) {
-    find("notice").textContent = now.note;
+    find("notice-text").textContent = now.note;
     find("notice").hidden = false;
   }
 }
+find("notice-close").addEventListener("click", () => (find("notice").hidden = true));
 
 // ----- Hotkey -----
 const NAMES: Record<string, string> = { Control: "", Alt: "", Shift: "", Meta: "" };
@@ -127,7 +129,7 @@ for (const name of ["wake", "speak"] as const) {
   });
 }
 find("mic-fix").addEventListener("click", () => void invoke("open_mic_settings"));
-showModels("models", true, () => undefined);
+showModels("models");
 async function showLocal(): Promise<void> {
   if (document.hidden) return;
   const local = await invoke<Local>("local_status");

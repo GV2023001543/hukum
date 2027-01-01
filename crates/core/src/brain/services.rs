@@ -205,6 +205,8 @@ pub struct Services {
     pub first: Option<Id>,
     /// Who goes on, without a question, if the first one does not answer.
     pub then: Option<Id>,
+    /// What the user calls the first key for H Company. Empty: nothing yet.
+    pub key_name: String,
     /// Further keys for H Company, in the order in which they help.
     pub accounts: Vec<Account>,
 }
@@ -215,6 +217,7 @@ impl Default for Services {
             setups: BTreeMap::new(),
             first: Some(Id::Holo),
             then: None,
+            key_name: String::new(),
             accounts: Vec::new(),
         }
     }
@@ -283,6 +286,13 @@ impl Services {
     /// Does its data stay on this PC?
     pub fn is_local(&self, id: Id) -> bool {
         Url::parse(self.base(id)).is_ok_and(|url| is_this_pc(&url))
+    }
+
+    pub fn first_key_name(&self) -> &str {
+        match self.key_name.as_str() {
+            "" => "First key",
+            name => name,
+        }
     }
 
     /// Did the user agree to send data to exactly this address?
@@ -355,6 +365,7 @@ impl Services {
     pub fn remove(&mut self, id: Id) {
         self.setups.remove(&id);
         if id == Id::Holo {
+            self.key_name.clear();
             self.accounts.clear();
         }
         self.first = self.first.filter(|first| *first != id);

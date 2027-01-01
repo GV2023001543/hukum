@@ -19,10 +19,13 @@
         <svg data-icon="send" hidden width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.500 20 11.500l-1.700 1.700-5.100-5.100V21h-2.400V8.100l-5.100 5.100L4 11.500z"/></svg>
         <svg data-icon="stop" hidden width="8" height="8" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 0h10v10H0z"/></svg>
       </button>
+      <button type="button" class="close" id="away" aria-label="Close" title="Close"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.400 0 5 3.600 8.600 0 10 1.400 6.400 5 10 8.600 8.600 10 5 6.400 1.400 10 0 8.600 3.600 5 0 1.400z"/></svg></button>
     </form>
     <section class="glass" id="card" hidden aria-label="Answer">
+      <button class="close" id="close" aria-label="Close" title="Close"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.400 0 5 3.600 8.600 0 10 1.400 6.400 5 10 8.600 8.600 10 5 6.400 1.400 10 0 8.600 3.600 5 0 1.400z"/></svg></button>
       <div id="scroll" role="log" aria-live="polite"></div>
       <ul id="list" hidden></ul>
+      <div id="foot" hidden><button class="plain" id="later">Later</button><button class="plain main" id="keys">Add keys</button></div>
     </section>
   </body>
 </html>

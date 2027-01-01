@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-first-note-done"
+description = "Enables the first_note_done command without any pre-configured scope."
+commands.allow = ["first_note_done"]
+
+[[permission]]
+identifier = "deny-first-note-done"
+description = "Denies the first_note_done command without any pre-configured scope."
+commands.deny = ["first_note_done"]

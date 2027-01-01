@@ -66,8 +66,8 @@
 !macroend
 
 ; Hukum opens while the installer is still there and gets its AI for this
-; computer: which one depends on the memory and the graphics card. The download
-; has a window with progress and Cancel, and goes on after a lost connection.
+; computer: which one depends on the memory and the graphics card. Settings
+; shows the progress. The download goes on after a lost connection.
 !macro NSIS_HOOK_POSTINSTALL
   Delete "$INSTDIR\${MAINBINARYNAME}.exe.old"
   ${IfNot} ${Silent}

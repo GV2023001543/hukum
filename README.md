@@ -20,18 +20,18 @@ what is on the screen, and its AI runs on your own PC.
 >
 > **Step 3. Add your Holo keys.** Under **AI services**, open H Company Holo and
 > agree. [Get a key from H Company](https://platform.hcompany.ai/?product=modelsapi),
-> save it and press **Test**. Then choose Holo under **Service**. You can add up
-> to five keys, and 3 or 4 are a good number: if one stops working, the next one
-> goes on. Make them in your own account, because H Company allows
-> [one account per person](https://www.hcompany.ai/cgv).
+> give it a name, paste it and press **Add key**. Hukum checks it at once, and the
+> list shows which keys work. Add 3 to 4 keys from different accounts. They take
+> turns, and if one fails or reaches its limit, the next one goes on.
 >
-> **Step 4. Download all the Qwen models and turn off Private Mode.** Under
-> **On this PC**, press **Download** for every model that is not there yet. Then
-> check that **Private Mode** is off, so that Holo can help when the AI on your
-> PC cannot do something.
+> **Step 4. Let the Qwen models download, and keep Private Mode off.** Hukum gets
+> all its models by itself after the installation. **On this PC** in Settings
+> shows how far they are. **Private Mode** is off in a new installation, so that
+> Holo can help when the AI on your PC cannot do something.
 
 With Private Mode off, Hukum may send your request and what it needs from the
-window, such as its texts or a picture of it, to the service you chose. Before you agree, Settings shows what is sent.
+window, such as its texts or a picture of it, to the service you chose. Nothing
+is sent before you agreed to that service, and Settings shows first what it gets.
 With Private Mode on, Hukum still works, but only with the AI on your PC.
 
 [![Hukum answers a question, opens an app, asks before it deletes, and plays a film on YouTube](docs/demo.gif)](docs/demo.mp4)
@@ -57,7 +57,8 @@ microphone for speaking, and the internet for the first start.
 3. Click through the installer. It installs for your user only and needs no
    administrator.
 4. Hukum opens and gets its local AI by itself. Wait for it, or start already:
-   voice and simple commands work without it.
+   voice and simple commands work without it. A note tells you about Holo keys,
+   only this once. Click **Add keys**, or close it and do it later.
 5. Say "Hukum, open Notepad".
 
 To check the file first, compare this with `SHA256.txt` of the release:
@@ -70,7 +71,7 @@ To update, install the new version over the old one. Your settings stay.
 
 The local AI has parts for words, for listening and for pictures. Hukum chooses
 them for your memory and graphics card, see [Local AI](#local-ai-screen-and-voice).
-On most PCs that is 3.1 GB. The window shows how much space they need and how
+On most PCs that is 3.1 GB. Settings shows how much space they need and how
 much is free. Hukum checks the files and starts the AI, and from then on it starts together with Hukum. A lost
 connection or a restart does not matter, the download goes on. You can cancel
 it, and repair or delete the files in Settings. Hukum was tested on one PC, with
@@ -81,6 +82,7 @@ Hukum is a blue drop of light at the top of the screen. It becomes small when yo
 not need it. Pull it to another place, click it or press Ctrl+Alt+Space to
 type, and right-click it for the menu. There is also an icon next to the clock.
 It answers in writing. If you want it to speak too, turn that on in Settings.
+Every message has an X to close it, and goes away by itself.
 
 To remove Hukum, open Windows Settings, Apps, Installed apps. That keeps your
 settings, history and models in `%LOCALAPPDATA%\Hukum`, and your keys. To remove
@@ -243,14 +245,12 @@ and names the service and the model under the answer. In Private Mode nothing
 goes to a cloud service. One on this PC still works. Models that Ollama runs in
 its own cloud are refused. "Remove" deletes the key and takes the consent back.
 
-H Company can have up to five keys. Settings shows for each one whether it works,
-its requests and tokens today, and its limit. The keys take turns. If one is
-refused or H Company has a problem with it, the next one goes on, and the broken
-one rests. A rate limit counts for all keys together, and Hukum waits as long as
-H Company says. H Company's
-[conditions](https://www.hcompany.ai/cgv) allow each person only one account. So
-use further keys of the same account, and one of another account only if H Company
-allowed you that.
+For H Company, give a name and a key and press "Add key". Hukum checks it at once,
+and a list shows which keys work. You can add up to five. Its usual model needs no
+test. The model and the test are under "More options". The keys take turns
+(round robin). If one is refused, has no credit, reaches its limit or H Company
+has a problem with it, the next one goes on, and that one rests. If all are at
+their limit, Hukum waits for the one that is free first.
 
 The same without the app:
 

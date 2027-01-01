@@ -16,11 +16,14 @@ const looking = find("looking");
 const card = find("card");
 const scroll = find("scroll");
 const list = find("list");
+const foot = find("foot");
 const orb = new Orb(find<HTMLCanvasElement>("picture"));
 
 /** What fits into the pill. Anything longer gets the card below it. */
 const SHORT = 44;
 const SHRINK = 260;
+/** Nothing stays forever. A list and the first note have more time. */
+const LONG = 60_000;
 
 let phase: Phase["kind"] = "idle";
 let rest = "";
@@ -55,8 +58,16 @@ function leaveLater(time: number): void {
   leaving = setTimeout(() => {
     const used = document.body.matches(":hover") || (document.hasFocus() && input.value !== "");
     if (phase !== "idle" || used) return leaveLater(2000);
-    putAway();
+    dismiss();
   }, time);
+}
+
+/** The message was read or closed. */
+function dismiss(): void {
+  // Something else covered the first note.
+  if (note && foot.hidden) return showNote();
+  if (note) noteDone();
+  putAway();
 }
 
 function putAway(): void {
@@ -131,10 +142,45 @@ listen<{ kind: string; text: string }>("status", ({ kind, text }) => {
 });
 listen<number>("level", (level) => orb.hear(level));
 
+// ----- The only note after the installation -----
+
+let note = "";
+function showNote(): void {
+  setSmall(false);
+  closeCard();
+  write(false);
+  tell(rest);
+  scroll.append(
+    make("h1", "Welcome to Hukum"),
+    make("p", `Say “Hukum” and then what you want. ${note}`),
+    make("p", "For harder tasks, add 3 to 4 Holo API keys from different accounts in Settings. You can also do it later."),
+  );
+  foot.hidden = card.hidden = false;
+  leaveLater(LONG);
+}
+function noteDone(): void {
+  note = "";
+  void invoke("first_note_done").catch(() => undefined);
+}
+find("keys").addEventListener("click", () => {
+  noteDone();
+  putAway();
+  void invoke("open_keys");
+});
+find("later").addEventListener("click", dismiss);
+void invoke<string | null>("first_note").then((text) => {
+  note = text ?? "";
+  if (note && phase === "idle") showNote();
+});
+// Not while the user reads or writes something.
+listen<string>("news", (text) => {
+  if (phase === "idle" && card.hidden && input.hidden) result({ state: "", message: text, choices: [], level: "", by: null });
+});
+
 // ----- What came out -----
 
 function closeCard(): void {
-  card.hidden = list.hidden = true;
+  card.hidden = list.hidden = foot.hidden = true;
   scroll.replaceChildren();
 }
 
@@ -157,9 +203,7 @@ function result({ state, message, choices, level, by }: Result): void {
     card.hidden = false;
     scroll.scrollTop = 0;
   }
-  // A list waits for its answer. Everything else leaves after it was read.
-  if (choices.length > 0) clearTimeout(leaving);
-  else leaveLater((short ? 4000 : 9000) + message.length * 45);
+  leaveLater(choices.length > 0 ? LONG : (short ? 4000 : 9000) + message.length * 45);
 }
 listen<Result>("result", result);
 
@@ -215,9 +259,15 @@ input.addEventListener("blur", () => {
 });
 window.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
-  if (phase === "idle") putAway();
-  else stop();
+  close();
 });
+function close(): void {
+  if (phase === "idle") return dismiss();
+  stop();
+  // While it reads the answer aloud, the answer is there to close.
+  if (phase === "speaking") putAway();
+}
+for (const button of ["away", "close"]) find(button).addEventListener("click", close);
 window.addEventListener("contextmenu", (e) => {
   if (e.target !== input) void invoke("menu");
 });

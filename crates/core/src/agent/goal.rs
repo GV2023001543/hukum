@@ -54,8 +54,8 @@ const BEFORE_TYPING: u32 = 4;
 const MAX_KEYBOARD_TEXT: usize = 500;
 
 const TAKEN_OVER: &str = "you used the mouse or keyboard. The last action may already be done.";
-pub(super) const NO_CLOUD: &str = "This needs another AI service, and none is ready. Choose one in \
-    Settings and turn off Private Mode, or use one simple command, such as: open notepad.";
+pub(super) const NO_CLOUD: &str = "This needs another AI service, and none is ready. Set one up in \
+    Settings under AI services, or use one simple command, such as: open notepad.";
 
 /// The models Hukum may ask, if they are set up. The local one comes first.
 /// The service that the user chose helps if that did not work, or if the user

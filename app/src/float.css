@@ -39,6 +39,12 @@ html, body { background: transparent; overflow: hidden; }
 #sending, #looking { flex: none; color: #8fe0ff; }
 #go { flex: none; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; background: rgb(255 255 255 / 0.92); color: #1b2a4a; transition: transform 0.12s; }
 #go:hover { transform: scale(1.08); }
+/* Every message can be closed. */
+.close { flex: none; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; }
+.close:hover { background: var(--lifted); }
+#away { margin-left: -4px; }
+body:not([data-phase="idle"]) #away, #pill:has(~ #card:not([hidden])) #away { display: none; }
+#card .close { position: absolute; z-index: 1; right: 7px; top: 7px; }
 
 /* ----- What does not fit into the pill ----- */
 #card {
@@ -47,7 +53,7 @@ html, body { background: transparent; overflow: hidden; }
 }
 [data-behind="dark"] #card { background-color: rgb(70 95 145 / 0.3); }
 [data-behind="bright"] #card { background-color: rgb(20 30 50 / 0.76); }
-#scroll { max-height: 210px; overflow-y: auto; margin: 10px 5px 10px 0; padding: 1px 10px 1px 16px; font-size: 0.96rem; line-height: 1.5; user-select: text; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+#scroll { max-height: 210px; overflow-y: auto; margin: 10px 5px 10px 0; padding: 1px 30px 1px 16px; font-size: 0.96rem; line-height: 1.5; user-select: text; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
 #scroll p { margin: 0 0 6px; overflow-wrap: anywhere; }
 #scroll > :last-child { margin-bottom: 0; }
 #scroll .note { margin-top: 6px; color: var(--soft); font-size: 0.86rem; }
@@ -63,9 +69,12 @@ html, body { background: transparent; overflow: hidden; }
 #list b { font-variant-numeric: tabular-nums; color: #8fe0ff; }
 #list .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
+#scroll h1 { margin: 0 0 6px; font: 600 1.05rem/1.4 "Segoe UI Variable Display", "Segoe UI", sans-serif; }
+#foot { display: flex; justify-content: flex-end; gap: 8px; padding: 2px 12px 12px; }
+
 /* ----- The question before something risky ----- */
 #card.ask { width: auto; margin: 8px 18px; padding: 16px 18px 14px; }
-.ask h1 { margin: 0 0 6px; font: 600 0.96rem/1.4 "Segoe UI Variable Text", "Segoe UI", sans-serif; color: var(--amber); }
+.ask h1 { margin: 0 24px 6px 0; font: 600 0.96rem/1.4 "Segoe UI Variable Text", "Segoe UI", sans-serif; color: var(--amber); }
 .ask .scroll { max-height: 260px; overflow-y: auto; }
 #action { margin: 0 0 10px; font: 600 1.12rem/1.35 "Segoe UI Variable Display", "Segoe UI", sans-serif; overflow-wrap: anywhere; user-select: text; }
 .ask dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 14px; margin: 0 0 4px; font-size: 0.96rem; }
@@ -80,3 +89,4 @@ html, body { background: transparent; overflow: hidden; }
 .ask .foot .main, .ask .foot .main:hover:not(:disabled) { background: #fff; color: #1b2a4a; }
 .plain { height: 32px; padding: 0 14px; border-radius: 16px; background: var(--raised); white-space: nowrap; }
 .plain:hover:not(:disabled) { background: var(--lifted); }
+.plain.main, .plain.main:hover:not(:disabled) { background: #fff; color: #1b2a4a; }

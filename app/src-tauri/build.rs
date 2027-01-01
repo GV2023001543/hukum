@@ -49,7 +49,9 @@ fn main() {
         "model_cancel",
         "model_repair",
         "model_delete",
-        "setup_seen",
+        "first_note",
+        "first_note_done",
+        "open_keys",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("the Tauri build files are not right");

@@ -1,4 +1,4 @@
-/* Settings and Setup: normal windows. */
+/* Settings: a normal window. */
 body { background: rgb(24 25 29 / 0.72); overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
 main { max-width: 640px; margin: 0 auto; padding: 24px 28px 40px; }
 section { padding: 22px 0; border-top: 1px solid var(--line); }
@@ -21,7 +21,9 @@ button.main, button.main:hover:not(:disabled) { background: #fff; color: #242528
 .toggle + .soft { margin-top: 0; }
 .result { margin: 10px 0 0; white-space: pre-line; user-select: text; }
 .result:empty { display: none; }
-.notice { padding: 12px 16px; margin: 0 0 16px; background: var(--raised); border-radius: 12px; color: var(--amber); }
+.notice { display: flex; align-items: flex-start; gap: 12px; padding: 12px 16px; margin: 0 0 16px; background: var(--raised); border-radius: 12px; color: var(--amber); }
+.notice p { flex: 1; margin: 0; }
+.notice button { flex: none; display: grid; place-items: center; width: 24px; min-height: 24px; padding: 0; background: none; }
 .consent { margin-top: 12px; padding: 16px; background: var(--raised); border-radius: 12px; }
 .consent p { white-space: pre-line; }
 .model { padding: 12px 0; }
@@ -52,13 +54,17 @@ select option { background: #24262b; color: #fff; }
 .service .result:empty { display: none; }
 .link, .link:hover:not(:disabled) { display: inline; min-height: 0; padding: 0; border-radius: 3px; background: none; color: var(--blue); text-decoration: underline; text-underline-offset: 3px; }
 .link:hover:not(:disabled) { color: #fff; }
-.key { margin: 10px 0 14px; }
-.key .line { display: flex; align-items: baseline; gap: 12px; }
-.key .line b { flex: 1; font-weight: 600; }
-.key p { margin: 4px 0 8px; }
-.key.good .line span { color: var(--mint); }
-.permit { display: flex; align-items: flex-start; gap: 10px; margin-top: 10px; }
-.permit input { margin-top: 4px; }
+.key { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 10px 0; border-top: 1px solid var(--line); }
+.key b { flex: 1; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.key .state { margin-right: 6px; color: var(--soft); }
+.key.good .state { color: var(--mint); }
+.key.bad { color: inherit; }
+.key.bad .state { color: var(--red); }
+.key.limited .state, .key.resting .state { color: var(--amber); }
+.key p { flex-basis: 100%; margin: 0; }
+.options summary { display: list-item; padding: 6px 2px; list-style: revert; color: var(--soft); }
+.options summary::before { content: none; }
+.options > :not(summary) { margin: 12px 0 0; }
 .able { padding: 0; list-style: none; }
 table { width: 100%; border-collapse: collapse; margin-top: 12px; }
 th { text-align: left; font-weight: 400; color: var(--soft); }
@@ -66,10 +72,4 @@ th, td { padding: 6px 10px 6px 0; border-bottom: 1px solid var(--line); vertical
 td { font-variant-numeric: tabular-nums; }
 td:last-child, th:last-child { text-align: right; padding-right: 0; }
 
-/* Setup */
-.setup main { display: flex; flex-direction: column; height: 100%; padding: 30px 36px 26px; }
-.setup canvas { width: 120px; height: 120px; margin: -24px 0 -8px -24px; }
-.setup .foot { display: flex; align-items: center; gap: 10px; margin-top: auto; padding-top: 14px; }
-.setup .foot p { flex: 1; margin: 0; }
-.setup .foot button { min-height: 38px; padding: 0 20px; border-radius: 19px; }
 .gap { margin-top: 12px; }

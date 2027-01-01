@@ -322,6 +322,9 @@ User takeover:
 - Private Mode does not stop websites or apps the user asks to open. Say
   this in Settings.
 - Ask for consent before first cloud use and list what may be sent.
+- Since version 0.3.6 Private Mode is off in a new installation, as the user
+  asked on 1 January 2027. Each service still needs its own consent before
+  anything is sent, and a damaged settings file turns Private Mode on.
 - Show an icon whenever data is sent.
 - By default, never save screenshots, typed text or full commands.
 - History saves time, level used, action types, count and result.
@@ -418,6 +421,8 @@ deletion.
    voice, history
 4. History: time, level, action count, result, delete
 5. Tray: Open, Private Mode, Settings, Quit
+6. First start: one note about the download and the Holo keys, once. Every
+   message has an X and leaves by itself.
 
 Never show success before the check passes. Every error suggests what to do
 next.
@@ -461,7 +466,7 @@ privacy) stay as they are.
 | Ollama and qwen3-vl, set up by hand | Own engine (llama.cpp) inside the installer. Hukum starts, watches and restarts it |
 | Holo for everything unclear | The local AI sorts each request. Only long questions and tasks with several steps use Holo |
 | Results on the screen | On the screen, and spoken |
-| Models by hand | The local AI is downloaded by itself after the installation, with progress, cancel, continue and repair |
+| Models by hand | The local AI is downloaded by itself after the installation, with progress, cancel, continue and repair in Settings |
 | Holo or the local AI | The local AI always first. Holo only if the local AI gives up or the user asks for it |
 | A question before every High action | The same, but the user can turn it off: Settings, "Do everything without asking" |
 | Pictures only for Holo | The local AI sees too |
@@ -506,11 +511,14 @@ the service that the user chose.
   "Do everything without asking". Private Mode stops every service in the cloud.
 - An answer from one company is never sent to another.
 - H Company can have several keys (`brain/accounts.rs`, asked for on 1 January
-  2027). The keys take turns, and requests wait in one queue. A refused key or a
-  server problem leads to the next key. A rate limit or missing credit never does, and a limit counts for
-  all keys together. H Company's conditions of June 2026 forbid several accounts
-  for one person, so a key of another account needs the user's word that H
-  Company allowed it. Health, use and limits are kept for each key in
+  2027). The keys take turns (round robin), and requests wait in one queue.
+  Each key has its own limit. A refused key, missing credit, a rate limit or a
+  server problem leads to the next key. If all are at their limit, Hukum waits for
+  the one that is free first. The user adds a name and a key, Hukum checks the key
+  at once, and a list shows which keys work. Hukum asks for 3 to 4 keys from
+  different accounts, as its owner decided on 1 January 2027. H Company's
+  conditions of June 2026 allow one person only one account.
+  Health, use and limits are kept for each key in
   `accounts.json`, without keys and without anything that was sent.
 - If a model declines a request, Hukum says so. It does not try another one.
 - A service named in the request ("ask Gemini ...") gets it, or nobody.
@@ -574,6 +582,16 @@ message format), `brain/local.rs`, `engine.rs` (`Work::See`), `agent/goal.rs`.
   window, is refused once with the reason. If it still wants it, the user decides.
 - Restart, shut down, sign out and hibernate always ask, also with "Do everything
   without asking". On 1 January 2027 a test clicked "Restart now" by mistake.
+
+### Hearing a request to its end
+Asked for by the user on 1 January 2027. Code: `voice/mod.rs` (`Start`),
+`voice/listener.rs`, `voice/agree.rs`.
+- If the sound of the name was not sure, the text of the first second decides. That
+  text can end in the middle of a word ("Hukum, and"). Then Hukum goes on listening
+  and looks again every second, without showing anything, until the text shows the
+  name and a request, or the user is done.
+- If the name is in the last text, but no request begins like the words after it,
+  the better model is asked. Its words have to look like a request too.
 
 ### Watching the screen while Hukum is called
 Asked for by the user on 1 January 2027. It replaces "no live video" of section

@@ -54,6 +54,7 @@ function reply(agree: boolean, forever = false): void {
 yes.addEventListener("click", () => reply(true));
 always.addEventListener("click", () => reply(true, true));
 no.addEventListener("click", () => reply(false));
+find("close").addEventListener("click", () => reply(false));
 text.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !yes.disabled) reply(true);
 });

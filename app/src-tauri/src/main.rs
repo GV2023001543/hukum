@@ -390,7 +390,6 @@ fn set_up(app: &AppHandle) -> tauri::Result<()> {
         Box::new(local::warm_up_sight),
     ));
     let downloads = Downloads::default();
-    let needs_setup = !downloads.is_complete() && !choices.setup_seen;
     let (hotkey, wake) = (choices.hotkey.clone(), choices.wake);
     let never_ask = Arc::new(AtomicBool::new(choices.never_ask));
     let may_look = Arc::new(AtomicBool::new(choices.look));
@@ -427,7 +426,7 @@ fn set_up(app: &AppHandle) -> tauri::Result<()> {
     parts::start(app);
     // Only now: a page asks for its state as soon as it loads.
     for config in &app.config().app.windows {
-        if matches!(config.label.as_str(), "settings" | "setup") {
+        if config.label == "settings" {
             continue;
         }
         // Just after an update or a restart, WebView2 can still be busy closing.
@@ -443,9 +442,6 @@ fn set_up(app: &AppHandle) -> tauri::Result<()> {
     let hukum = app.state::<Hukum>();
     hukum.ears.start(app, Arc::clone(&hukum.mouth), wake);
     stage::appear(app);
-    if needs_setup {
-        stage::open_page(app, "setup");
-    }
     hukum.downloads.start(app);
 
     let registered =
@@ -525,11 +521,13 @@ fn main() {
             downloads::model_cancel,
             downloads::model_repair,
             downloads::model_delete,
-            downloads::setup_seen,
+            pages::first_note,
+            pages::first_note_done,
+            pages::open_keys,
         ])
         .setup(|app| Ok(set_up(app.handle())?))
         .on_window_event(|window, event| match (event, window.label()) {
-            // Alt+F4. Settings and Setup really close, which frees memory.
+            // Alt+F4. Settings really closes, which frees memory.
             (WindowEvent::CloseRequested { api, .. }, "bar" | "ask") => {
                 api.prevent_close();
                 if window.label() == "ask" {

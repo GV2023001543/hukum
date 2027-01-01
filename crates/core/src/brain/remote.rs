@@ -53,9 +53,10 @@ struct Bad {
     error: Error,
     /// The service answered, but this model cannot do what was asked.
     unable: bool,
-    /// It was because of this key, or the service had a problem with it. A
-    /// limit is no such problem: that would be a way around the limit.
+    /// It was because of this key, or the service had a problem with it.
     other_key: bool,
+    /// This key is at its limit. Another one goes on, or this one later.
+    limited: bool,
 }
 
 impl Bad {
@@ -64,6 +65,7 @@ impl Bad {
             error: Error::Failed(text),
             unable: false,
             other_key: true,
+            limited: false,
         }
     }
 }
@@ -74,6 +76,7 @@ impl From<Error> for Bad {
             error,
             unable: false,
             other_key: false,
+            limited: false,
         }
     }
 }
@@ -188,8 +191,8 @@ impl Remote {
         Ok(())
     }
 
-    /// The keys take turns. If one does not work, the next one follows, each
-    /// at most once.
+    /// The keys take turns. If one does not work or is at its limit, the next
+    /// one follows. If all are at their limit, the one that is free first.
     fn request(
         &self,
         path: &str,
@@ -203,7 +206,10 @@ impl Remote {
         let numbers: Vec<u32> = self.keys.iter().map(|(number, _)| *number).collect();
         let mut tried = Vec::new();
         let mut last = None;
-        while let Some(number) = book.choose(&numbers, &tried) {
+        for _ in 0..numbers.len() + MAX_RETRIES as usize {
+            let Some(number) = book.choose(&numbers, &tried) else {
+                break;
+            };
             tried.push(number);
             let others = book.choose(&numbers, &tried).is_some();
             let Some(key) = self.keys.iter().find(|(known, _)| *known == number) else {
@@ -213,6 +219,11 @@ impl Remote {
                 log::network("the next key goes on");
             }
             match self.request_with(key, others, path, body, tell) {
+                Err(bad) if bad.limited => {
+                    // It works again later.
+                    tried.pop();
+                    last = Some(bad);
+                }
                 Err(bad) if bad.other_key => last = Some(bad),
                 result => return result,
             }
@@ -242,7 +253,7 @@ impl Remote {
         for tries in 0..=retries {
             if let Some(book) = &self.book {
                 // Better to wait than to be refused.
-                let pause = book.wait();
+                let pause = book.wait(*number);
                 if pause > longest {
                     return Err(Error::failed(too_many(name)).into());
                 }
@@ -268,10 +279,18 @@ impl Remote {
                 200 => return Ok(answer.body),
                 // Waiting does not help here.
                 429 if says(&["insufficient_quota"]) => {
-                    return fail(format!(
+                    return Err(Bad::key(format!(
                         "your account at {name} has no credit left. Add some there, or choose \
                          another service in Settings."
-                    ));
+                    )));
+                }
+                429 if self.keys.len() > 1 => {
+                    return Err(Bad {
+                        error: Error::failed(too_many(name)),
+                        unable: false,
+                        other_key: true,
+                        limited: true,
+                    });
                 }
                 429 => too_many(name),
                 // llama.cpp and Ollama say this for a model without eyes.
@@ -283,6 +302,7 @@ impl Remote {
                         )),
                         unable: true,
                         other_key: false,
+                        limited: false,
                     });
                 }
                 408 | 500..=599 => {
@@ -296,9 +316,9 @@ impl Remote {
                 }
                 401 => return Err(Bad::key(wrong_key(name))),
                 402 => {
-                    return fail(format!(
+                    return Err(Bad::key(format!(
                         "your account at {name} has no credit left, or cannot use this model."
-                    ));
+                    )));
                 }
                 403 => {
                     return Err(Bad::key(format!(
@@ -330,6 +350,7 @@ impl Remote {
                         )),
                         unable: true,
                         other_key: false,
+                        limited: false,
                     });
                 }
                 400 | 422 => {
@@ -341,6 +362,7 @@ impl Remote {
                         )),
                         unable: true,
                         other_key: false,
+                        limited: false,
                     });
                 }
                 _ => return Err(self.net.odd_answer().into()),
@@ -358,10 +380,11 @@ impl Remote {
                     error: Error::failed(error),
                     unable: false,
                     other_key: has_problem,
+                    limited: false,
                 });
             }
             wait *= 2;
-            // The book waits before the next try, and for all keys.
+            // The book waits before the next try.
             if self.book.is_some() && answer.status == 429 {
                 continue;
             }
@@ -1014,46 +1037,60 @@ mod tests {
     }
 
     #[test]
-    fn a_limit_is_waited_for_and_never_avoided() {
-        let limited = http(
-            "429 Slow",
-            "retry-after: 1\r\nx-ratelimit-limit: 10\r\n",
-            r#"{"error":{"code":"rate_limit_exceeded"}}"#,
-        );
-        let fake = fake(&[&limited, &good("{\"action\":\"wait\"}")]);
-        let mut remote = with_keys(&fake);
+    fn a_limit_hands_over_to_the_next_key() {
+        let limited = |seconds: u32| {
+            let head = format!("retry-after: {seconds}\r\nx-ratelimit-limit: 10\r\n");
+            http(
+                "429 Slow",
+                &head,
+                r#"{"error":{"code":"rate_limit_exceeded"}}"#,
+            )
+        };
+        let ok = good("{\"action\":\"wait\"}");
+        let first = fake(&[&limited(30), &ok, &ok, &ok]);
+        let mut remote = with_keys(&first);
+        for _ in 0..3 {
+            let (reply, waits) = ask(&mut remote);
+            assert!(reply.is_ok() && waits == 0, "another key is free");
+        }
+        assert_eq!(keys_used(&first), ["first", "second", "third", "second"]);
+        let book = remote.book.unwrap();
+        assert_eq!(book.health(1).state, "limited");
+        assert_eq!(book.health(1).per_minute, Some(10));
+
+        // All at their limit: it waits for the one that is free first.
+        let all = fake(&[&limited(30), &limited(1), &limited(30), &ok]);
         let start = Instant::now();
-        let (reply, waits) = ask(&mut remote);
+        let (reply, waits) = ask(&mut with_keys(&all));
         assert!(reply.is_ok() && waits == 1);
         assert!(start.elapsed() > Duration::from_millis(500));
-        assert_eq!(keys_used(&fake), ["first", "first"]);
-        assert_eq!(remote.book.as_ref().unwrap().health(1).per_minute, Some(10));
+        assert_eq!(keys_used(&all), ["first", "second", "third", "second"]);
 
-        // Too long to wait: then it says so, and no other key is asked.
-        let long = http("429 Slow", "retry-after: 600\r\n", "{}");
-        let fake = super::super::net::testing::fake(&[&long]);
-        let mut remote = with_keys(&fake);
+        // Too long to wait for any of them: then it says so.
+        let long = fake(&[&limited(600); 3]);
+        let mut remote = with_keys(&long);
         for _ in 0..2 {
             let error = ask(&mut remote).0.unwrap_err().to_string();
             assert!(error.contains("too many requests"), "{error}");
         }
         assert_eq!(
-            keys_used(&fake),
-            ["first"],
+            keys_used(&long),
+            ["first", "second", "third"],
             "the second time nothing is sent"
         );
     }
 
     #[test]
-    fn no_credit_is_no_reason_for_another_account() {
-        let fake = fake(&[http(
-            "402 Pay",
-            "",
-            r#"{"error":{"code":"insufficient_credit"}}"#,
-        )]);
-        let error = ask(&mut with_keys(&fake)).0.unwrap_err().to_string();
+    fn a_key_without_credit_hands_over() {
+        let pay = http("402 Pay", "", r#"{"error":{"code":"insufficient_credit"}}"#);
+        let ok = good("{\"action\":\"wait\"}");
+        let first = fake(&[&pay, &ok]);
+        assert!(ask(&mut with_keys(&first)).0.is_ok());
+        assert_eq!(keys_used(&first), ["first", "second"]);
+        let all = fake(&[&pay; 3]);
+        let error = ask(&mut with_keys(&all)).0.unwrap_err().to_string();
         assert!(error.contains("no credit"), "{error}");
-        assert_eq!(keys_used(&fake), ["first"]);
+        assert_eq!(keys_used(&all), ["first", "second", "third"]);
     }
 
     #[test]

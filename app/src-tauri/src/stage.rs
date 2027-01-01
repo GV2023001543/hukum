@@ -179,7 +179,7 @@ pub fn bring_front(page: &WebviewWindow) {
     let _ = page.set_focus();
 }
 
-/// Settings and Setup are normal windows, made only when needed.
+/// Settings is a normal window, made only when needed.
 pub fn open_page(app: &AppHandle, label: &'static str) {
     let app = app.clone();
     // Making a window from inside a page's request would hang.

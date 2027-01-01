@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -43,8 +44,9 @@ impl Permit {
     }
 }
 
-/// The choices that are kept between runs. A missing or damaged file
-/// means private.
+/// The choices that are kept between runs. A damaged file means private.
+/// Without a file, Private Mode is off, and still nothing is sent before the
+/// user agreed to a service.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choices {
     pub private_mode: bool,
@@ -62,7 +64,7 @@ pub struct Choices {
     /// the user wants it. The old name was on by default, so it is not read.
     #[serde(default, rename = "talk_back")]
     pub speak: bool,
-    /// The user saw the setup window and does not need it again.
+    /// The note after the installation was there. It comes only once.
     #[serde(default)]
     pub setup_seen: bool,
     /// Get missing model files without asking, until the user says no.
@@ -94,7 +96,7 @@ fn default_hotkey() -> String {
 impl Default for Choices {
     fn default() -> Self {
         Self {
-            private_mode: true,
+            private_mode: false,
             old_consent: false,
             services: Services::default(),
             hotkey: default_hotkey(),
@@ -126,10 +128,16 @@ impl Choices {
     }
 
     pub fn load(path: &Path) -> Self {
-        let read = std::fs::read_to_string(path).ok();
-        let mut choices: Self = read
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
+        let mut choices: Self = match std::fs::read_to_string(path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => Self::default(),
+            read => read
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_else(|| Self {
+                    private_mode: true,
+                    ..Self::default()
+                }),
+        };
         if std::mem::take(&mut choices.old_consent) {
             choices.services.agree(Id::Holo);
         }
@@ -208,7 +216,7 @@ impl Gate {
 }
 
 /// The models are public files. Getting them sends nothing about the user, so
-/// it is allowed in Private Mode, but only after they click Download.
+/// it is allowed in Private Mode.
 pub(crate) fn may_download(url: &Url) -> bool {
     let known = |host: &str| host == "huggingface.co" || host.ends_with(".hf.co");
     url.scheme() == "https"
@@ -236,6 +244,23 @@ mod tests {
         let gate = Gate::default();
         assert!(gate.private_mode());
         assert!(gate.permit(CLOUD).is_err());
+    }
+
+    #[test]
+    fn a_new_installation_has_the_wanted_settings() {
+        let new = Choices::default();
+        assert!(new.wake && new.look && new.get_models);
+        assert!(!new.speak && !new.private_mode && !new.never_ask && !new.setup_seen);
+        // Private Mode is off, and still nothing leaves before the consent.
+        for about in crate::brain::services::ALL.iter() {
+            let local = about.id == Id::Ollama;
+            assert_eq!(
+                new.gate().permit(about.base).is_ok(),
+                local,
+                "{}",
+                about.name
+            );
+        }
     }
 
     #[test]
@@ -289,6 +314,8 @@ mod tests {
             std::fs::write(&path, damaged).unwrap();
             assert!(Choices::load(&path).gate().permit(CLOUD).is_err());
         }
+        std::fs::write(&path, "{").unwrap();
+        assert!(Choices::load(&path).private_mode);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

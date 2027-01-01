@@ -259,7 +259,7 @@ fn list_services() -> Result<ExitCode> {
         println!("{} [{place}] {}: {state}{role}", about.name, all.model(id));
         if id == Id::Holo && !all.accounts.is_empty() {
             let more = all.accounts.iter().map(|a| (a.id, a.name.as_str()));
-            for (number, name) in std::iter::once((MAIN, "First key")).chain(more) {
+            for (number, name) in std::iter::once((MAIN, all.first_key_name())).chain(more) {
                 let health = Book::shared().health(number);
                 println!(
                     "  {name}: {} {} requests and {} tokens today",

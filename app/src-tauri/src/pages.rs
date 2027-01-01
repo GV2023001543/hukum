@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering::SeqCst;
 use hukum_core::brain::services::{Id, consent};
 use hukum_core::history::{History, Row};
 use hukum_core::types::{Error, Result};
-use hukum_core::{engine, stop};
+use hukum_core::{engine, keys, stop};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Modifiers, Shortcut};
@@ -38,6 +38,28 @@ pub fn bar_state(hukum: State<Hukum>) -> BarState {
         mic_denied: !hukum_core::voice::mic::is_allowed(),
         mic_problem,
     }
+}
+
+/// Once, after the installation: what Hukum does now, and the only thing that
+/// the user can do. `None` if it was there, or if there is a key already.
+#[tauri::command(async)]
+pub fn first_note(hukum: State<Hukum>) -> Option<String> {
+    let choices = lock(&hukum.choices).clone();
+    let has_key = || matches!(keys::load(Id::Holo), Ok(Some(_)));
+    (!choices.setup_seen && !has_key()).then(|| hukum.downloads.about(choices.get_models))
+}
+
+#[tauri::command(async)]
+pub fn first_note_done(hukum: State<Hukum>) -> Reply<()> {
+    hukum
+        .change(|choices| choices.setup_seen = true)
+        .map_err(said)
+}
+
+/// Settings, at the place for the keys of H Company.
+#[tauri::command]
+pub fn open_keys(app: AppHandle) {
+    crate::show_settings(&app, "keys");
 }
 
 #[tauri::command]

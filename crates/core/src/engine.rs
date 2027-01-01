@@ -994,7 +994,7 @@ pub fn card_memory() -> u64 {
         .unwrap_or(0)
 }
 
-/// Can this computer run the local AI at all? For the setup window.
+/// Can this computer run the local AI at all? Before the download.
 pub fn check_computer() -> Result<()> {
     if memory().is_some_and(|status| status.ullTotalPhys < 3500 * MB) {
         return Err(Error::failed(

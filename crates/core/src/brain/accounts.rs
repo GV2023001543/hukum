@@ -5,10 +5,12 @@
 //! What H Company's rules say (read on 1 January 2027):
 //! - "La création ou l'utilisation de plusieurs Comptes par un même
 //!   Utilisateur est strictement interdite" (Conditions Générales de Services,
-//!   June 2026): one person may not use several accounts. So a key of another
-//!   account needs the user's word that H Company allowed it.
-//! - Over the limit, wait for `retry-after` or buy a higher tier. So a limit
-//!   never leads to another key, and it counts for all keys together.
+//!   June 2026): one person may not use several accounts.
+//! - Over the limit, wait for `retry-after` or buy a higher tier.
+//!
+//! The owner of Hukum knows this and decided on 1 January 2027: Hukum asks for
+//! keys from different accounts, each key has its own limit, and the next key
+//! goes on for any reason that stops one.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -43,33 +45,34 @@ pub struct Account {
     /// What the user calls it.
     pub name: String,
     /// The day on which the user said that H Company allowed this other
-    /// account. `None`: it is another key of the same account.
-    #[serde(default)]
+    /// account. Only versions 0.3.3 to 0.3.5 asked. What was said is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permitted: Option<String>,
 }
 
-/// Checks the name and the permission of a new one.
-pub fn new_account(known: &[Account], name: &str, other: bool, allowed: bool) -> Result<Account> {
+/// What the user calls a key, tidied up.
+pub fn check_name(name: &str) -> Result<&str> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 40 || name.chars().any(char::is_control) {
         return Err(Error::failed("give it a name with at most 40 letters."));
     }
-    if known.iter().any(|a| a.name.eq_ignore_ascii_case(name)) {
+    Ok(name)
+}
+
+/// One more key next to the first one, which is called `first`.
+pub fn new_account(first: &str, known: &[Account], name: &str) -> Result<Account> {
+    let name = check_name(name)?;
+    let mut names = known.iter().map(|a| a.name.as_str()).chain([first]);
+    if names.any(|known| known.to_lowercase() == name.to_lowercase()) {
         return Err(Error::failed("there is a key with this name already."));
     }
     if known.len() + 1 >= MOST {
         return Err(Error::failed(format!("there can be at most {MOST} keys.")));
     }
-    if other && !allowed {
-        return Err(Error::refused(
-            "H Company allows each person only one account. Add another account only if H Company \
-             allowed it, and say so here.",
-        ));
-    }
     Ok(Account {
         id: known.iter().map(|a| a.id).max().unwrap_or(MAIN) + 1,
         name: name.into(),
-        permitted: other.then(today),
+        permitted: None,
     })
 }
 
@@ -115,12 +118,11 @@ impl Record {
         self
     }
 
-    /// May a request go to this key? A limit does not count here: then Hukum
-    /// waits, and does not take another key.
+    /// Does this key work? One at its limit does, but later.
     fn is_usable(&self, now: u64) -> bool {
         match self.problem {
             Some(Problem::KeyRefused) => false,
-            Some(Problem::NoAccess) => now >= self.problem_at + NO_ACCESS,
+            Some(Problem::NoAccess | Problem::NoCredit) => now >= self.problem_at + NO_ACCESS,
             _ => now >= self.rest_until,
         }
     }
@@ -141,13 +143,36 @@ pub struct Health {
 #[derive(Default)]
 struct Pages {
     records: BTreeMap<u32, Record>,
-    /// When the last requests went out, with any key.
-    recent: VecDeque<u64>,
+    /// When the last requests of each key went out.
+    recent: BTreeMap<u32, VecDeque<u64>>,
     /// The key of the last request. The next one begins after it.
     last: Option<u32>,
     /// Who waits, in order.
     waiting: VecDeque<u64>,
     next_ticket: u64,
+}
+
+impl Pages {
+    /// So many seconds until this key may be used again, by what the service
+    /// said and by its known limit.
+    fn wait(&self, id: u32, now: u64) -> u64 {
+        let Some(record) = self.records.get(&id) else {
+            return 0;
+        };
+        let fresh = now < record.limit_seen + LIMIT_COUNTS;
+        let limit = record.per_minute.filter(|_| fresh);
+        let full = limit.zip(self.recent.get(&id)).and_then(|(limit, sent)| {
+            let sent: Vec<u64> = sent
+                .iter()
+                .copied()
+                .filter(|at| at + MINUTE > now)
+                .collect();
+            let over = (sent.len() + 1).checked_sub(limit.max(1) as usize)?;
+            Some(sent.get(over.checked_sub(1)?)? + MINUTE)
+        });
+        let until = record.limited_until.max(full.unwrap_or_default());
+        until.saturating_sub(now)
+    }
 }
 
 pub struct Book {
@@ -228,8 +253,9 @@ impl Book {
         Ok(turn)
     }
 
-    /// The next key whose turn it is, without those in `tried` and those with
-    /// a problem. If all have one, the next one gets another chance.
+    /// Round robin: the next key after the last one, without those in `tried`
+    /// and those with a problem. If all are at their limit, the one that is
+    /// free first. If all have a problem, the next one gets another chance.
     pub fn choose(&self, keys: &[u32], tried: &[u32]) -> Option<u32> {
         let (pages, now) = (self.pages(), now());
         let usable = |id: &&u32| pages.records.get(id).is_none_or(|r| r.is_usable(now));
@@ -237,37 +263,22 @@ impl Book {
         let (before, after) = keys.split_at(last.map_or(0, |at| at + 1));
         let left = || after.iter().chain(before).filter(|id| !tried.contains(id));
         let first = || left().next().filter(|_| tried.is_empty());
-        left().find(usable).or_else(first).copied()
+        // The first one of several that are free.
+        let free = left().filter(usable).min_by_key(|id| pages.wait(**id, now));
+        free.or_else(first).copied()
     }
 
     /// How long to wait before the next request with this key, so that the
-    /// service does not have to refuse it. Counts for all keys together, so
-    /// taking turns is no way around a limit.
-    pub fn wait(&self) -> Duration {
-        self.wait_at(now())
-    }
-
-    fn wait_at(&self, now: u64) -> Duration {
-        let mut pages = self.pages();
-        while pages.recent.front().is_some_and(|at| at + MINUTE <= now) {
-            pages.recent.pop_front();
-        }
-        let told = pages.records.values().map(|r| r.limited_until).max();
-        let known = pages.records.values();
-        let known = known.filter(|record| now < record.limit_seen + LIMIT_COUNTS);
-        let limit = known.filter_map(|record| record.per_minute).min();
-        let full = limit.and_then(|limit| {
-            let over = (pages.recent.len() + 1).checked_sub(limit.max(1) as usize)?;
-            let at = over.checked_sub(1)?;
-            pages.recent.get(at).map(|at| at + MINUTE)
-        });
-        let until = told.into_iter().chain(full).max().unwrap_or_default();
-        Duration::from_secs(until.saturating_sub(now))
+    /// service does not have to refuse it.
+    pub fn wait(&self, id: u32) -> Duration {
+        Duration::from_secs(self.pages().wait(id, now()))
     }
 
     pub fn sent(&self, id: u32) {
-        let mut pages = self.pages();
-        pages.recent.push_back(now());
+        let (mut pages, now) = (self.pages(), now());
+        let recent = pages.recent.entry(id).or_default();
+        recent.retain(|at| at + MINUTE > now);
+        recent.push_back(now);
         pages.last = Some(id);
         let record = pages.records.entry(id).or_default().on(&today());
         record.requests += 1;
@@ -332,6 +343,17 @@ impl Book {
     pub fn remove(&self, id: u32) {
         let mut pages = self.pages();
         pages.records.remove(&id);
+        pages.recent.remove(&id);
+        self.save(&pages);
+    }
+
+    /// The key `from` takes the place of `to`, with its record.
+    pub fn replace(&self, to: u32, from: u32) {
+        let mut pages = self.pages();
+        let record = pages.records.remove(&from).unwrap_or_default();
+        pages.records.insert(to, record);
+        let recent = pages.recent.remove(&from).unwrap_or_default();
+        pages.recent.insert(to, recent);
         self.save(&pages);
     }
 
@@ -411,21 +433,13 @@ mod tests {
     }
 
     #[test]
-    fn another_account_needs_permission() {
-        let one = new_account(&[], " Spare ", false, false).unwrap();
-        assert_eq!(
-            (one.id, one.name.as_str(), &one.permitted),
-            (2, "Spare", &None)
-        );
+    fn a_new_key_needs_its_own_name() {
+        let one = new_account("Home", &[], " Spare ").unwrap();
+        assert_eq!((one.id, one.name.as_str()), (2, "Spare"));
         let known = [one];
-        assert!(matches!(
-            new_account(&known, "Work", true, false),
-            Err(Error::Refused(_))
-        ));
-        let work = new_account(&known, "Work", true, true).unwrap();
-        assert!(work.id == 3 && work.permitted.is_some());
-        for name in ["", "spare", "line\nbreak", &"x".repeat(41)] {
-            assert!(new_account(&known, name, false, false).is_err(), "{name}");
+        assert_eq!(new_account("Home", &known, "Work").unwrap().id, 3);
+        for name in ["", "spare", "HOME", "line\nbreak", &"x".repeat(41)] {
+            assert!(new_account("Home", &known, name).is_err(), "{name}");
         }
         let many: Vec<Account> = (2..=MOST as u32)
             .map(|id| Account {
@@ -434,20 +448,48 @@ mod tests {
                 permitted: None,
             })
             .collect();
-        assert!(new_account(&many, "one more", false, false).is_err());
+        assert!(new_account("Home", &many, "one more").is_err());
     }
 
     #[test]
-    fn a_bad_key_is_left_out_and_a_limited_one_is_not() {
+    fn what_was_said_before_is_kept() {
+        let old = r#"{"id":2,"name":"Spare","permitted":"2027-01-01"}"#;
+        let account: Account = serde_json::from_str(old).unwrap();
+        assert_eq!(serde_json::to_string(&account).unwrap(), old);
+        let new = new_account("Home", &[], "Spare").unwrap();
+        assert!(!serde_json::to_string(&new).unwrap().contains("permitted"));
+    }
+
+    #[test]
+    fn a_key_takes_the_place_of_a_deleted_one() {
+        let book = Book::at(None);
+        book.answered(1, &answer(401));
+        book.sent(2);
+        book.answered(2, &answer(200));
+        book.replace(1, 2);
+        assert_eq!(
+            (book.health(1).state, book.health(1).requests_today),
+            ("good", 1)
+        );
+        assert_eq!(book.health(2).state, "new");
+    }
+
+    #[test]
+    fn a_key_with_any_problem_is_left_out() {
         let book = Book::at(None);
         let keys = [1, 2, 3];
         assert_eq!(book.choose(&keys, &[]), Some(1));
         book.answered(1, &answer(429));
-        assert_eq!(book.choose(&keys, &[]), Some(1), "a limit means: wait");
-        book.answered(1, &answer(402));
-        assert_eq!(book.choose(&keys, &[]), Some(1), "no credit means: pay");
+        assert_eq!(book.choose(&keys, &[]), Some(2), "at its limit");
+        book.answered(1, &answer(200));
+        assert_eq!(book.choose(&keys, &[]), Some(2), "its time is not over");
+        for status in [402, 403, 401] {
+            let book = Book::at(None);
+            book.answered(1, &answer(status));
+            assert_eq!(book.choose(&keys, &[]), Some(2), "{status}");
+        }
+        let book = Book::at(None);
         book.answered(1, &answer(401));
-        assert_eq!(book.choose(&keys, &[]), Some(2));
         book.answered(2, &answer(503));
         assert_eq!(book.choose(&keys, &[]), Some(2), "it was only once");
         book.rest(2);
@@ -484,31 +526,39 @@ mod tests {
     }
 
     #[test]
-    fn a_limit_counts_for_all_keys_together() {
+    fn each_key_has_its_own_limit() {
         let book = Book::at(None);
-        assert_eq!(book.wait(), Duration::ZERO);
-        let limited = Answer {
-            retry_after: Some(20),
+        let limited = |seconds| Answer {
+            retry_after: Some(seconds),
             per_minute: Some(3),
             ..answer(429)
         };
-        book.answered(1, &limited);
-        assert!(book.wait() >= Duration::from_secs(19), "no way around it");
+        book.answered(1, &limited(40));
+        assert!(book.wait(1) >= Duration::from_secs(39));
+        assert_eq!(book.wait(2), Duration::ZERO);
+        book.answered(2, &limited(20));
+        assert_eq!(book.choose(&[1, 2, 3], &[]), Some(3));
+        assert_eq!(book.choose(&[1, 2], &[]), Some(2), "it is free first");
 
         // Later, with a known limit of 3, the fourth request waits.
         let later = now() + 100;
         for _ in 0..3 {
-            assert_eq!(book.wait_at(later), Duration::ZERO);
-            book.pages().recent.push_back(later);
+            assert_eq!(book.pages().wait(1, later), 0);
+            book.pages().recent.entry(1).or_default().push_back(later);
         }
-        assert_eq!(book.wait_at(later + 10), Duration::from_secs(50));
-        assert_eq!(book.wait_at(later + 60), Duration::ZERO);
+        assert_eq!(book.pages().wait(1, later + 10), 50);
+        assert_eq!(book.pages().wait(2, later + 10), 0);
+        assert_eq!(book.pages().wait(1, later + 60), 0);
         // The user may have a higher tier by now.
         let next_day = later + LIMIT_COUNTS;
         for _ in 0..9 {
-            book.pages().recent.push_back(next_day);
+            book.pages()
+                .recent
+                .entry(1)
+                .or_default()
+                .push_back(next_day);
         }
-        assert_eq!(book.wait_at(next_day), Duration::ZERO);
+        assert_eq!(book.pages().wait(1, next_day), 0);
     }
 
     #[test]

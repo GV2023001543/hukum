@@ -18,6 +18,9 @@
     "allow-bar-done",
     "allow-listen",
     "allow-stop-listening",
-    "allow-open-mic-settings"
+    "allow-open-mic-settings",
+    "allow-first-note",
+    "allow-first-note-done",
+    "allow-open-keys"
   ]
 }

@@ -4,7 +4,7 @@
 use std::sync::mpsc::{self, Sender};
 
 use hukum_core::apps;
-use hukum_core::brain::accounts::{Book, Health, MAIN, new_account};
+use hukum_core::brain::accounts::{Book, Health, MAIN, check_name, new_account};
 use hukum_core::brain::services::{ALL, Checked, Id, Services, consent};
 use hukum_core::keys::{self, Key};
 use hukum_core::types::{Error, Result};
@@ -43,8 +43,6 @@ pub struct Row {
 pub struct KeyRow {
     number: u32,
     name: String,
-    /// The day on which the user said that H Company allowed this account.
-    permitted: Option<String>,
     health: Health,
 }
 
@@ -94,18 +92,14 @@ fn key_rows(all: &Services) -> Vec<KeyRow> {
         return Vec::new();
     }
     let book = Book::shared();
-    let row = |number, name: &str, permitted: &Option<String>| KeyRow {
-        number,
-        name: name.into(),
-        permitted: permitted.clone(),
-        health: book.health(number),
-    };
-    let more = all
-        .accounts
-        .iter()
-        .map(|a| row(a.id, &a.name, &a.permitted));
-    std::iter::once(row(MAIN, "First key", &None))
+    let more = all.accounts.iter().map(|a| (a.id, a.name.as_str()));
+    std::iter::once((MAIN, all.first_key_name()))
         .chain(more)
+        .map(|(number, name)| KeyRow {
+            number,
+            name: name.into(),
+            health: book.health(number),
+        })
         .collect()
 }
 
@@ -158,22 +152,25 @@ pub fn save_key(id: Id, key: String) -> Reply<()> {
     Ok(())
 }
 
-/// Another key for H Company, which goes on if the first one does not work.
-/// `other`: it belongs to another account, and `allowed`: the user says that
-/// H Company allowed that.
+/// A key for H Company, the first one or one more. Returns its number.
 #[tauri::command(async)]
-pub fn add_key(
-    hukum: State<Hukum>,
-    name: String,
-    key: String,
-    other: bool,
-    allowed: bool,
-) -> Reply<()> {
+pub fn add_key(hukum: State<Hukum>, name: String, key: String) -> Reply<u32> {
     let key = Key::new(&key).map_err(said)?;
-    let known = lock(&hukum.choices).services.accounts.clone();
-    let account = new_account(&known, &name, other, allowed).map_err(said)?;
-    let first = keys::load(Id::Holo).map_err(said)?;
-    let first = first.ok_or("Save the first key before you add another one.")?;
+    let all = lock(&hukum.choices).services.clone();
+    let Some(first) = keys::load(Id::Holo).map_err(said)? else {
+        let name = check_name(&name).map_err(said)?;
+        if all.accounts.iter().any(|a| a.name == name) {
+            return Err("There is a key with this name already.".into());
+        }
+        Book::shared().remove(MAIN);
+        keys::save(Id::Holo, &key).map_err(said)?;
+        hukum
+            .change(|choices| choices.services.key_name = name.into())
+            .map_err(said)?;
+        return Ok(MAIN);
+    };
+    let known = all.accounts.clone();
+    let account = new_account(all.first_key_name(), &known, &name).map_err(said)?;
     let more = known.iter().filter_map(|a| keys::load_extra(a.id).ok()?);
     if std::iter::once(first).chain(more).any(|k| k.is_same(&key)) {
         return Err("This key is saved already.".into());
@@ -186,11 +183,15 @@ pub fn add_key(
         .map_err(|error| {
             let _ = keys::delete_extra(number);
             said(error)
-        })
+        })?;
+    Ok(number)
 }
 
 #[tauri::command(async)]
 pub fn remove_key(hukum: State<Hukum>, number: u32) -> Reply<()> {
+    if number == MAIN {
+        return remove_first_key(&hukum);
+    }
     // Even if the key stays, it is not used any more.
     hukum
         .change(|choices| choices.services.accounts.retain(|a| a.id != number))
@@ -198,6 +199,32 @@ pub fn remove_key(hukum: State<Hukum>, number: u32) -> Reply<()> {
     keys::delete_extra(number).map_err(said)?;
     Book::shared().remove(number);
     Ok(())
+}
+
+/// The next key takes its place, because there is always a first one.
+fn remove_first_key(hukum: &Hukum) -> Reply<()> {
+    let known = lock(&hukum.choices).services.accounts.clone();
+    for next in known {
+        let Some(key) = keys::load_extra(next.id).map_err(said)? else {
+            continue;
+        };
+        keys::save(Id::Holo, &key).map_err(said)?;
+        Book::shared().replace(MAIN, next.id);
+        hukum
+            .change(|choices| {
+                let all = &mut choices.services;
+                all.accounts.retain(|a| a.id != next.id);
+                all.key_name = next.name.clone();
+            })
+            .map_err(said)?;
+        keys::delete_extra(next.id).map_err(said)?;
+        return Ok(());
+    }
+    keys::delete(Id::Holo).map_err(said)?;
+    Book::shared().remove(MAIN);
+    hukum
+        .change(|choices| choices.services.key_name.clear())
+        .map_err(said)
 }
 
 #[tauri::command(async)]
