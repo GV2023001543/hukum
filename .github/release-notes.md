@@ -4,16 +4,21 @@ You say it. Your PC does it.
 
 Hukum is not signed yet, so Windows may show "Windows protected your PC". If you downloaded the file from this page, click **More info**, then **Run anyway**.
 
-After the installation Hukum downloads its local AI by itself (1.3 GB, or a smaller one on a PC with less than 11 GB of memory).
+After the installation Hukum downloads its local AI by itself (1.6 GB on most PCs, less with little memory, 3.1 GB with a large graphics card). If you had Hukum before, only the new file for pictures is downloaded.
 
-**In this version**
-- Say "Hukum" and what you want. No button is needed.
-- A local AI that works without internet and without an account.
-- Works in the page or app that is open: "open YouTube", then "play any Telugu comedy movie", "pause", "play another one".
-- Other AI services only if you set them up: Holo, Gemini, Groq, OpenAI, Claude, OpenRouter, Ollama.
-- Asks before risky actions. Never touches passwords, payments or terminals.
+**New in this version**
+- Hukum understands Telugu and Hindi, also mixed with English. Turn them on or off in Settings.
+- It can see. Ask "what is on this screen", or say "click the red circle". It also works in apps that do not tell Windows what their buttons are. The local AI looks at the picture, on your PC. A blue frame and an eye show when it looks.
+- The local AI is chosen for your memory and graphics card.
+- You choose who works first, the AI on your PC or your AI service.
+- Short requests such as "stop" are noticed at once. They could take up to 6 seconds before.
+- Long texts no longer stop in the middle while Hukum types them.
+- The local AI no longer repeats an action that worked.
+- Sending and deleting always ask, also with "Do everything without asking".
 
 **Good to know**
-- Voice understands English only.
-- The local AI is small, and its answers can be wrong.
+- The local AI is small, and its answers can be wrong. It answers in English.
+- Hukum speaks only the languages for which Windows has a voice.
+- It was tested on one PC, and Telugu and Hindi mostly with computer voices.
+- Passwords, payments and terminals stay blocked.
 - `SHA256.txt` has the checksum of the installer.

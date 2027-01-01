@@ -104,7 +104,7 @@ npx tauri build          # the app and its installer
 The installer is then in `target\release\bundle\nsis`. GitHub builds the
 releases in the same way, see
 [release.yml](.github/workflows/release.yml). To publish a version, change it in
-`app/src-tauri/tauri.conf.json`, commit, and push a tag such as `v0.2.1`.
+`app/src-tauri/tauri.conf.json`, commit, and push a tag such as `v0.3.1`.
 
 The command line tool alone needs only Rust and the C++ Build Tools:
 
@@ -136,7 +136,7 @@ If you click or type in another window while Hukum works, it pauses and asks.
 
 Everything here runs on this computer, also in Private Mode. Hukum starts the
 local AI in the background, on the graphics card if there is one, and starts it
-again if it crashes. It uses about 1.7 GB of memory, and 2.4 GB of the graphics
+again if it crashes. It uses about 1.7 GB of memory, and up to 2.6 GB of the graphics
 card. On battery it leaves the
 graphics card after twenty minutes without work, and comes back as soon as you
 say "Hukum". With the battery saver on, it uses the processor.
@@ -154,6 +154,10 @@ not enough, the local AI looks at the picture. After a click it looks whether
 something changed. A blue frame and an eye show when Hukum looks. Pictures are
 never saved, and a picture of the whole screen never leaves your PC. You can
 turn this off in Settings.
+
+On the test PC with an RTX 3050 a new picture takes about 1 to 2 seconds. Without
+a graphics card it took about 9 seconds, and short requests about 1 second.
+In 51 of 60 pictures of real apps and websites the 2B model found the right place.
 
 **The voice.** Listening costs about 3 % of one processor core. Sound is never
 saved and never leaves your PC. Telugu and Hindi can be turned on and off in

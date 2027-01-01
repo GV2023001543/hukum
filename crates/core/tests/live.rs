@@ -2327,6 +2327,11 @@ fn page_of(t: &Live) -> Page {
     }
 }
 
+fn browser_windows() -> usize {
+    let is_chrome = |id: &WindowId| window::describe(*id).is_ok_and(|w| w.exe == "chrome.exe");
+    window::list().iter().filter(|id| is_chrome(id)).count()
+}
+
 /// The user's own example: YouTube is open, "play any Telugu comedy movie".
 #[test]
 #[ignore = "plays videos in its own Chrome, needs the internet"]
@@ -2334,7 +2339,7 @@ fn youtube() {
     use hukum_core::agent::Brains;
     let mut t = chrome_at("https://www.youtube.com/");
     std::thread::sleep(Duration::from_secs(3));
-    let windows = window::list().len();
+    let windows = browser_windows();
     let say = |t: &mut Live, text: &str| {
         let start = Instant::now();
         let result = t.agent.handle(text, Some(t.id), Brains::default());
@@ -2362,7 +2367,7 @@ fn youtube() {
     );
     t.check(
         "in the same tab",
-        first.tabs == 1 && window::list().len() == windows,
+        first.tabs == 1 && browser_windows() == windows,
     );
 
     let r = say(&mut t, "pause the video");
@@ -2415,7 +2420,7 @@ fn youtube() {
     );
     t.check(
         "still one tab",
-        page_of(&t).tabs == 1 && window::list().len() == windows,
+        page_of(&t).tabs == 1 && browser_windows() == windows,
     );
     t.finish();
 }
@@ -2467,8 +2472,8 @@ fn context() {
         "the poem is in that Notepad",
         done(&r) && window::foreground() == Some(pad) && text.to_lowercase().contains("rain"),
     );
-    // Only what this test wrote goes away.
-    if before.is_empty() && window::foreground() == Some(pad) {
+    // Hukum writes into a new tab if there was a text. Only that goes away.
+    if before != text && window::foreground() == Some(pad) {
         for keys in ["ctrl+a", "delete"] {
             let keys = hukum_core::commands::parse_keys(keys).unwrap();
             hukum_core::input::press(&keys.keys).unwrap();
