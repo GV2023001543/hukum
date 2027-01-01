@@ -3,7 +3,7 @@ import { showModels, type Local } from "./models.js";
 import { showServices } from "./services.js";
 
 interface Settings {
-  hotkey: string; private: boolean; never_ask: boolean; look: boolean; wake: boolean; speak: boolean; languages: string[]; mic_problem: string; note: string;
+  hotkey: string; private: boolean; never_ask: boolean; look: boolean; wake: boolean; speak: boolean; mic_problem: string; note: string;
 }
 interface Row { id: number; time: number; level: string; actions: string; count: number; result: string }
 
@@ -11,7 +11,6 @@ const privateBox = find<HTMLInputElement>("private");
 const neverAsk = find<HTMLInputElement>("never-ask");
 const look = find<HTMLInputElement>("look");
 const hotkey = find<HTMLInputElement>("hotkey");
-const languages = ["hindi", "telugu"].map((name) => find<HTMLInputElement>(name));
 
 /** Run a command and say how it went, next to its button. */
 async function attempt(place: string, waiting: string, done: string, job: () => Promise<unknown>): Promise<boolean> {
@@ -43,7 +42,6 @@ function showNow(now: Settings): void {
   look.checked = now.look;
   find<HTMLInputElement>("wake").checked = now.wake;
   find<HTMLInputElement>("speak").checked = now.speak;
-  for (const box of languages) box.checked = now.languages.includes(box.id);
   find("mic-line").hidden = !now.mic_problem;
   find("mic-why").textContent = now.mic_problem;
   if (now.note === "consent") void askConsent();
@@ -125,14 +123,6 @@ for (const name of ["wake", "speak"] as const) {
     const on = box.checked;
     void attempt("voice-result", "", "", () => invoke(`set_${name}`, { on })).then((ok) => {
       if (!ok) box.checked = !on;
-    });
-  });
-}
-for (const box of languages) {
-  box.addEventListener("change", () => {
-    const on = languages.filter((other) => other.checked).map((other) => other.id);
-    void attempt("voice-result", "", "", () => invoke("set_languages", { languages: on })).then((ok) => {
-      if (!ok) box.checked = !box.checked;
     });
   });
 }

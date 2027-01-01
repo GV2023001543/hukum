@@ -37,7 +37,6 @@ fn main() {
         "stop_listening",
         "set_wake",
         "set_speak",
-        "set_languages",
         "open_mic_settings",
         "models_state",
         "model_get",

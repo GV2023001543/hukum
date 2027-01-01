@@ -6,7 +6,6 @@ use std::sync::atomic::Ordering::SeqCst;
 
 use hukum_core::brain::services::{Id, consent};
 use hukum_core::history::{History, Row};
-use hukum_core::tongue::Tongue;
 use hukum_core::types::{Error, Result};
 use hukum_core::{engine, stop};
 use serde::Serialize;
@@ -167,7 +166,6 @@ pub struct Settings {
     look: bool,
     wake: bool,
     speak: bool,
-    languages: Vec<Tongue>,
     mic_problem: String,
     note: String,
 }
@@ -176,7 +174,6 @@ pub struct Settings {
 pub fn settings(hukum: State<Hukum>) -> Settings {
     let choices = lock(&hukum.choices).clone();
     Settings {
-        languages: choices.tongues(),
         hotkey: choices.hotkey,
         private: hukum.gate.private_mode(),
         never_ask: choices.never_ask,

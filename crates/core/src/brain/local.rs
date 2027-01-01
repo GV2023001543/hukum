@@ -17,7 +17,7 @@ use crate::engine::{Connection, Engine, Eyes};
 use crate::intent::{LABELS, Sorted};
 use crate::privacy::Gate;
 use crate::prompt::{Status, Who};
-use crate::tongue::of_this_pc;
+use crate::tongue::{self, of_this_pc};
 use crate::types::{Error, Result};
 
 /// A longer answer than this means something is wrong with it.
@@ -472,7 +472,8 @@ pub fn warm_up(connection: &Connection) -> bool {
     // moment later. Nobody has to wait for that.
     let connection = connection.clone();
     std::thread::spawn(move || {
-        if works && send(&connection, &plan_body("open notepad")) && !of_this_pc().is_empty() {
+        let translates = tongue::OFFERED && !of_this_pc().is_empty();
+        if works && send(&connection, &plan_body("open notepad")) && translates {
             send(&connection, &translate_body("నోట్‌ప్యాడ్ తెరువు"));
         }
     });

@@ -56,7 +56,12 @@ impl Agent {
         self.said = None;
         let mut text = intent::clean(text);
         let english;
-        if let Some(language) = Tongue::of(text) {
+        if !tongue::OFFERED && Tongue::of_most(text).is_some() {
+            return Err(Error::failed(
+                "Hukum understands only English for now. Please say it in English.",
+            ));
+        }
+        if let Some(language) = Tongue::of(text).filter(|_| tongue::OFFERED) {
             match self.in_english(text, language, &mut brains)? {
                 Some(found) => english = found,
                 None => {

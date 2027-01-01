@@ -1484,6 +1484,10 @@ fn drawn_buttons() {
 #[test]
 #[ignore = "takes over the screen and needs the downloaded local AI"]
 fn telugu_and_hindi() {
+    if !hukum_core::tongue::OFFERED {
+        println!("  not offered now");
+        return;
+    }
     use hukum_core::agent::Brains;
     let (_engine, mut local) = local_model();
     let mut t = chrome_window();

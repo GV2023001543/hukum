@@ -18,6 +18,11 @@ use windows::System::UserProfile::GlobalizationPreferences;
 use crate::intent::{self, Sounded, is_edge};
 use words::{HINDI_AND, HINDI_ORDER, Kind, TALK, TELUGU_NOT, TELUGU_ORDER, VERBS, WORDS};
 
+/// Telugu and Hindi wait until English is more accurate (decided by the user
+/// on 1 January 2027). To bring them back, undo the commit that added this:
+/// it also took out their speech models and the switches in Settings.
+pub const OFFERED: bool = false;
+
 /// A language besides English.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

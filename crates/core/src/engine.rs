@@ -27,6 +27,7 @@ use crate::log;
 use crate::models::Set;
 use crate::privacy::Gate;
 use crate::stop;
+use crate::tongue;
 use crate::types::{Error, Result};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -583,7 +584,12 @@ impl Supervisor {
             .args(["--host", "127.0.0.1", "--port", &port.to_string()])
             // Sorting requests, pictures, and the rest. Each kind keeps its
             // own beginning in memory.
-            .args(["--parallel", "4", "--ctx-size", "32768"])
+            // Translating is the fourth.
+            .args(if tongue::OFFERED {
+                ["--parallel", "4", "--ctx-size", "32768"]
+            } else {
+                ["--parallel", "3", "--ctx-size", "24576"]
+            })
             .args(["--reasoning", "off", "--cache-ram", "0"])
             .args(["--no-ui", "--no-slots", "--offline", "--log-disable"]);
         let cores = std::thread::available_parallelism().map_or(4, usize::from);

@@ -68,12 +68,20 @@ fn voice_files() -> PathBuf {
 
 const APPS: [&str; 4] = ["Notepad", "Calculator", "Google Chrome", "Settings"];
 
-/// Reads all three languages, as on a PC in India.
+/// Reads what Hukum offers.
 struct Reader(Ear);
+
+fn offered() -> &'static [Tongue] {
+    if hukum_core::tongue::OFFERED {
+        &Tongue::ALL
+    } else {
+        &[]
+    }
+}
 
 impl Reader {
     fn new() -> Self {
-        Self(Ear::new(&voice_files(), &Tongue::ALL).unwrap())
+        Self(Ear::new(&voice_files(), offered()).unwrap())
     }
 
     fn read(&self, sound: &[f32], start: Start) -> String {

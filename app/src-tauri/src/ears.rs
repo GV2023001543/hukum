@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hukum_core::intent::Sounded;
-use hukum_core::tongue::Tongue;
 use hukum_core::voice::chime::{self, Chime};
 use hukum_core::voice::{self, Ear, Event, Listener, Mic, Mouth, Start};
 use hukum_core::{apps, log, window};
@@ -410,14 +409,6 @@ pub fn set_wake(app: AppHandle, hukum: State<Hukum>, on: bool) -> Reply<()> {
     stage::tell(&app, "changed", ());
     let _ = app.emit_to("settings", "changed", ());
     Ok(())
-}
-
-/// The languages besides English that Hukum listens for.
-#[tauri::command]
-pub fn set_languages(hukum: State<Hukum>, languages: Vec<Tongue>) -> Reply<()> {
-    hukum
-        .change(|choices| choices.languages = Some(languages))
-        .map_err(said)
 }
 
 #[tauri::command]

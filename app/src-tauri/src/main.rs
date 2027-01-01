@@ -472,7 +472,6 @@ fn main() {
             ears::stop_listening,
             ears::set_wake,
             ears::set_speak,
-            ears::set_languages,
             ears::open_mic_settings,
             downloads::models_state,
             downloads::model_get,

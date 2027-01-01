@@ -113,6 +113,9 @@ impl Default for Choices {
 impl Choices {
     /// What the user speaks besides English.
     pub fn tongues(&self) -> Vec<Tongue> {
+        if !tongue::OFFERED {
+            return Vec::new();
+        }
         self.languages.clone().unwrap_or_else(tongue::of_this_pc)
     }
 

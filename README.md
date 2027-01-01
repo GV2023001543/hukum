@@ -1,9 +1,8 @@
 # Hukum
 
 **You say it. Your PC does it.** Hukum is a voice assistant for Windows 11. Say
-"Hukum, open Notepad" and it happens. No button, no Enter, no account. It
-understands English, Telugu and Hindi, sees what is on the screen, and its AI
-runs on your own PC.
+"Hukum, open Notepad" and it happens. No button, no Enter, no account. It sees
+what is on the screen, and its AI runs on your own PC.
 
 **[Download Hukum for Windows](https://github.com/GV2023001543/hukum/releases/latest)**
 
@@ -70,7 +69,6 @@ them too, first use the Remove and Delete buttons in Settings.
 | Then "pause", "play another one", "play the second one" | The same page goes on |
 | "Hukum, search for running shoes" | It searches in the open website if that has a search (YouTube, Amazon, Wikipedia ...), or in the app that Hukum just opened. Otherwise on Google |
 | "Hukum, search the web for running shoes" | It always uses Google |
-| "హుకుం, నోట్‌ప్యాడ్ తెరువు", "हुकुम, कैलकुलेटर खोलो" | The same as in English. You can also mix the languages |
 | "Hukum, what is on this screen?" | It looks at the screen and tells you |
 | "Hukum, click the red circle" | It also finds what has no name, and shows you the place before it clicks |
 | Long questions, tasks with several steps | The AI on your PC tries. If it cannot do it, the service you chose goes on, if you chose one |
@@ -160,11 +158,8 @@ a graphics card it took about 9 seconds, and short requests about 1 second.
 In 51 of 60 pictures of real apps and websites the 2B model found the right place.
 
 **The voice.** Listening costs about 3 % of one processor core. Sound is never
-saved and never leaves your PC. Telugu and Hindi can be turned on and off in
-Settings. In India they are on at first. Hukum knows the usual requests in these
-languages by itself, and the local AI translates the others. It shows you what
-it understood. The local AI answers in English, and an AI service answers in
-your language. Hukum can only speak languages for which Windows has a voice.
+saved and never leaves your PC. Hukum understands English. Other languages may
+come later.
 
 ## AI services
 
@@ -243,12 +238,12 @@ cargo test --workspace
 The live tests take over the screen for a few seconds each, so do not touch
 the mouse or keyboard. Names: calculator, settings, explorer, notepad, chrome,
 esc, frozen, opening, approval, takeover, goal_calculator, goal_notepad,
-goal_safety, goal_picture, drawn_buttons, telugu_and_hindi, youtube (plays videos without sound in its own
+goal_safety, goal_picture, drawn_buttons, youtube (plays videos without sound in its own
 Chrome), vscode (opens VS Code and runs a small project).
 None of them uses the cloud.
 
-These use the real local AI: `local_ai`, `context`, `drawn_buttons` and
-`telugu_and_hindi` (take over the screen), `requests`
+These use the real local AI: `local_ai`, `context` and
+`drawn_buttons` (take over the screen), `requests`
 (sorts 156 requests, runs none), `engine_life` (start, crash, restart) and
 `engine_rests_on_battery`.
 

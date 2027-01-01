@@ -464,7 +464,6 @@ privacy) stay as they are.
 | Models by hand | The local AI is downloaded by itself after the installation, with progress, cancel, continue and repair |
 | Holo or the local AI | The local AI always first. Holo only if the local AI gives up or the user asks for it |
 | A question before every High action | The same, but the user can turn it off: Settings, "Do everything without asking" |
-| English | English, Telugu and Hindi, also mixed |
 | Pictures only for Holo | The local AI sees too |
 | The local AI always first | The same, but the user can let the service work first |
 | One cloud AI, Holo | One of eight services, which the user chooses: Holo, Gemini, Groq, OpenAI, Anthropic, OpenRouter, Ollama, or an own address that works like OpenAI's |
@@ -548,8 +547,10 @@ questions), `frame.rs` (the blue frame).
 - Pictures stay in memory. One of the whole screen never leaves the PC. The
   user can turn all of this off.
 
-### Telugu and Hindi
-Asked for by the user on 31 December 2026. Code: `tongue.rs`, `tongue/words.rs`.
+### Telugu and Hindi (later)
+Asked for by the user on 31 December 2026, and put off on 1 January 2027: first
+English has to become more accurate. They were in version 0.3.0. The code is
+`tongue.rs` and `tongue/words.rs`, switched off with `tongue::OFFERED`.
 - Fixed rules turn the usual requests into English ones, which then take the
   same way. The local AI translates the others, and Hukum shows the result.
 - If the user said "not" and the translation does not, nothing is done.
@@ -572,6 +573,6 @@ Asked for by the user on 31 December 2026. Code: `tongue.rs`, `tongue/words.rs`.
 | Words in pictures | Text recognition of Windows |
 | Speech or not | Silero VAD |
 | Name | openWakeWord's general parts and an own last part, see voice-training |
-| Speech to text | TinyASR, packs with English, Hindi and Telugu, inside the installer |
+| Speech to text | TinyASR, English pack, inside the installer |
 | Speaking | Voices of Windows. Off until the user turns it on |
 | Glass | Windows composition behind the page |

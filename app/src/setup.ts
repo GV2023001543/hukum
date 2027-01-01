@@ -2,7 +2,7 @@ import { find, invoke, words } from "./common.js";
 import { Orb } from "./orb.js";
 import { showModels, type Local, type Model } from "./models.js";
 
-interface Settings { wake: boolean; speak: boolean; languages: string[] }
+interface Settings { wake: boolean; speak: boolean }
 
 const get = find<HTMLButtonElement>("get");
 const later = find<HTMLButtonElement>("later");
@@ -75,8 +75,4 @@ for (const name of ["wake", "speak"] as const) {
 void invoke<Settings>("settings").then((now) => {
   find<HTMLInputElement>("wake").checked = now.wake;
   find<HTMLInputElement>("speak").checked = now.speak;
-  const more = ["Telugu", "Hindi"].filter((name) => now.languages.includes(name.toLowerCase()));
-  find("spoken").textContent = more.length === 0
-    ? "You can speak English. Telugu and Hindi are in the settings."
-    : `You can speak English${more.length > 1 ? "," : " or"} ${more.join(" or ")}.`;
 });

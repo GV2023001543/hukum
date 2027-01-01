@@ -39,23 +39,13 @@ try {
     Copy-Item (Get-Part "$words/embedding_model.onnx" '70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f') (Join-Path $voice 'describe.onnx')
     Copy-Item (Join-Path $PSScriptRoot '..\voice-training\hukum.onnx') $voice
 
-    # TinyASR turns speech into text. These are its packs with English, with
-    # Hindi and with Telugu, and the part that finds the language.
-    $tiny = 'https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models'
-    $packs = @(
-        @('en-ru-uk.tzf.gz', '5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53', 'speech.tzf', '78ab8bfdf294829dcc804ec9403283bb9ce4e69483ea59812c49ea5934b7ee69'),
-        @('hi-mr-ur.tzf.gz', 'e3e961db0dfb0fc7508b70015280a1e7aae97d5a458840ca08b7d475e59a94ed', 'hindi.tzf', '8b936c34c4aa1857425c016e5e304db87419129d3509835fd539ade5ddd4a133'),
-        @('ta-te-kn-ml.tzf.gz', '650a602c38c3472f0edc7aed79419fa059dc1b8887dc2e49e2333503add04853', 'telugu.tzf', 'f00f25e36f8c93b2fa5dc013551082da6084efc23154eab9f60aaf35500659e4'),
-        @('tinylid.bin.gz', '40237963d6012b31ac8a62a3efe887f0a1a1a07ed6dd99bf0b3e48b739029876', 'languages.bin', 'fd4535843d26625a3267b5ca269e145007c62188da718672930bb409653e64bc')
-    )
-    foreach ($pack in $packs) {
-        $packed = Get-Part "$tiny/$($pack[0])" $pack[1]
-        $file = Join-Path $voice $pack[2]
-        $from = New-Object IO.Compression.GZipStream ([IO.File]::OpenRead($packed)), ([IO.Compression.CompressionMode]::Decompress)
-        $to = [IO.File]::Create($file)
-        try { $from.CopyTo($to) } finally { $to.Dispose(); $from.Dispose() }
-        Assert-Sum $file $pack[3]
-    }
+    # TinyASR turns speech into text. This is its pack with English.
+    $packed = Get-Part 'https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/en-ru-uk.tzf.gz' '5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53'
+    $speech = Join-Path $voice 'speech.tzf'
+    $from = New-Object IO.Compression.GZipStream ([IO.File]::OpenRead($packed)), ([IO.Compression.CompressionMode]::Decompress)
+    $to = [IO.File]::Create($speech)
+    try { $from.CopyTo($to) } finally { $to.Dispose(); $from.Dispose() }
+    Assert-Sum $speech '78ab8bfdf294829dcc804ec9403283bb9ce4e69483ea59812c49ea5934b7ee69'
     'All parts are here.'
 } finally {
     Remove-Item $work -Recurse -Force
