@@ -1541,6 +1541,47 @@ fn local_first() {
     t.finish();
 }
 
+/// Without the local AI the service goes on at once, and as soon as the local
+/// one works, it does the work again.
+#[test]
+#[ignore = "takes over the screen and needs the downloaded local AI"]
+fn cloud_only_as_a_fallback() {
+    use hukum_core::agent::Brains;
+    use hukum_core::brain::local::Local;
+    use hukum_core::engine::Engine;
+    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../app/src-tauri/engine");
+    let missing = Engine::start(folder, || None, Box::new(|_| true));
+    let mut missing = Local::new(Arc::new(missing)).unwrap();
+    let (_engine, mut working) = local_model();
+    let mut t = chrome_window();
+    t.user(|u| u.yes_to = vec!["Alpha", "Tick me"]);
+    for (name, local, expected) in [
+        ("missing", &mut missing, true),
+        ("working", &mut working, false),
+    ] {
+        let mut cloud = Fake::new(vec![click_on("Tick me"), say(r#"{"action":"done"}"#)]);
+        let brains = Brains {
+            local: Some(local),
+            cloud: Some(&mut cloud),
+            ..Brains::default()
+        };
+        window::activate(t.id).unwrap();
+        let start = Instant::now();
+        let result = t
+            .agent
+            .handle("tick the checkbox please", Some(t.id), brains);
+        let took = start.elapsed();
+        println!(
+            "  local AI {name}: cloud asked {} times, {took:.1?}, {result:?}",
+            cloud.views.len()
+        );
+        t.check(name, result.is_ok() && expected != cloud.views.is_empty());
+        t.check("quickly", took < Duration::from_secs(8));
+        t.rearm();
+    }
+    t.finish();
+}
+
 /// Requests in Telugu and Hindi. The usual ones need no AI, the others are
 /// translated by the local one.
 #[test]
