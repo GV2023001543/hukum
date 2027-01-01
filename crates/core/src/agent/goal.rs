@@ -44,6 +44,8 @@ const LOCAL_TRIES: u32 = 2;
 const FEW_CONTROLS: usize = 5;
 /// For one step, if the screen changes while a model on this PC thinks.
 const MOST_LOOKS_AGAIN: u32 = 2;
+/// Going back to the window of the task without asking, in a row.
+const MOST_RETURNS: u32 = 2;
 /// A dialog that is closing stays in front for a moment, without its controls.
 const CLOSING: Duration = Duration::from_millis(2000);
 /// A page may need this long before Hukum says that it cannot see the result.
@@ -81,6 +83,8 @@ impl Brains<'_> {
 struct Home {
     info: WindowInfo,
     app_id: Option<String>,
+    /// What was open already. That can be other work of the user.
+    others: Vec<WindowId>,
 }
 
 struct Goal {
@@ -129,6 +133,8 @@ struct Goal {
     /// How often in a row an action came too late, because its control had
     /// moved. Nothing was done then.
     late: u32,
+    /// How often in a row Hukum went back to its window by itself.
+    returned: u32,
 }
 
 impl Goal {
@@ -265,6 +271,7 @@ impl Agent {
             seen: None,
             again: 0,
             late: 0,
+            returned: 0,
         };
         if let Some(home) = &goal.home
             && self.may_look.load(SeqCst)
@@ -1012,6 +1019,7 @@ impl Agent {
                 goal.trouble = None;
                 goal.blocked = false;
                 goal.late = 0;
+                goal.returned = 0;
                 goal.note(format!("{what}: {text}"));
                 goal.last = Some((what, confirmed));
                 goal.done += 1;
@@ -1022,6 +1030,29 @@ impl Agent {
             Err(error) => {
                 if acted {
                     goal.last = Some((what.clone(), false));
+                }
+                // The window closed before or because of this step.
+                let gone = |t: &WindowInfo| !window::is_open(t.id);
+                if matches!(error, Error::Paused(_)) && look.target.as_ref().is_some_and(gone) {
+                    log::seeing("the window closed during a step, going on");
+                    goal.done += u32::from(acted);
+                    goal.note(if acted {
+                        format!("{what}: done, and the window closed.")
+                    } else {
+                        format!("{what}: not done, because its window had closed already.")
+                    });
+                    return Ok(());
+                }
+                let covered = |t: &WindowInfo| !window::in_front(t.id);
+                if !acted
+                    && matches!(error, Error::Paused(_))
+                    && look.target.as_ref().is_some_and(covered)
+                {
+                    // The next look goes back to the window, or asks.
+                    goal.note(format!(
+                        "{what}: not done, because another window came to the front."
+                    ));
+                    return Ok(());
                 }
                 if !acted && goal.late < MOST_LOOKS_AGAIN && is_too_late(&error) {
                     goal.late += 1;
@@ -1057,6 +1088,7 @@ impl Agent {
     // ----- Looking -----
 
     /// Which window to work in now (PRD section 10, target window changes).
+    /// `None`: there is none, so the next step has to open something.
     fn follow(&mut self, goal: &mut Goal) -> Result<Option<WindowInfo>> {
         let Some(home) = &goal.home else {
             return Ok(None);
@@ -1078,19 +1110,17 @@ impl Agent {
                 let dialog = info.class_name == "#32770";
                 return Ok(Some((if dialog { front } else { id }, false)));
             }
-            // A new window of the same app, opened by our action.
-            let same_app = info.pid == home.info.pid
-                && info.class_name == home.info.class_name
+            // A new window of the same app, opened by our action. If the old
+            // one closed, such as a start picture, it can look different. But
+            // another document that was open before is not part of the task.
+            let alike = info.pid == home.info.pid && info.class_name == home.info.class_name;
+            let same_app = (alike || (!window::is_open(id) && !home.others.contains(&front)))
                 && window::app_id(front) == home.app_id
                 && !safety::is_launcher(&info);
             Ok(same_app.then_some((front, true)))
         })?;
         let Some((target, is_new)) = found else {
-            return Err(Error::paused(if window::is_open(id) {
-                "another window came to the front."
-            } else {
-                "the window I was working in closed."
-            }));
+            return self.find_back(goal, id);
         };
         let info = window::describe(target)?;
         safety::check_window(&info)?;
@@ -1098,6 +1128,34 @@ impl Agent {
             goal.home = usable(target);
         }
         Ok(Some(info))
+    }
+
+    /// The window `id` of the task is not in front any more. That is mostly
+    /// what the last step did, so it is no reason to ask the user. If the user
+    /// did it, the mouse or the keyboard was used, and that stops the task.
+    fn find_back(&mut self, goal: &mut Goal, id: WindowId) -> Result<Option<WindowInfo>> {
+        stop::check()?;
+        if !window::is_open(id) || window::is_minimized(id) {
+            goal.home = None;
+            goal.note(WINDOW_GONE.into());
+            log::seeing("the window of the task is gone, going on without it");
+            return Ok(None);
+        }
+        let is_harmless = |front| {
+            window::is_ours(front)
+                || window::describe(front).is_ok_and(|info| safety::check_window(&info).is_ok())
+        };
+        if goal.returned < MOST_RETURNS
+            && window::foreground().is_none_or(is_harmless)
+            && window::activate(id).is_ok()
+        {
+            goal.returned += 1;
+            log::seeing("another window came to the front, going back");
+            let info = window::describe(id)?;
+            safety::check_window(&info)?;
+            return Ok(Some(info));
+        }
+        Err(Error::paused("another window came to the front."))
     }
 
     /// A dialog that closes right now is no place to work in. Its window is.
@@ -1533,6 +1591,10 @@ impl Agent {
     }
 }
 
+/// For the model, if the window of the task is not there any more.
+const WINDOW_GONE: &str = "The window closed or was minimized. If the goal is complete, say so. \
+                           Otherwise open what is needed.";
+
 const NOT_OPENED: &str = "Hukum does not open files with a click, because that can start a \
                           program. Press Enter to open it.";
 
@@ -1672,6 +1734,7 @@ fn usable(id: WindowId) -> Option<Home> {
         safety::check_window(&info).is_ok() && !safety::is_launcher(&info) && !window::is_ours(id);
     ok.then(|| Home {
         app_id: window::app_id(id),
+        others: window::list(),
         info,
     })
 }

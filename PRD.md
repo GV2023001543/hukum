@@ -184,10 +184,16 @@ Continue with a new target when:
 - Hukum opened or switched to that app as part of the task, or
 - the target app opened its own dialog because of Hukum's action, such as
   Save As.
+- the target window closed or was minimized: in a window of the same app that
+  opened since then, or else without a window, until something is opened.
+  Changed on 1 January 2027, because the user does not want to be asked after
+  Hukum's own action.
+- another app took focus and the user touched nothing: Hukum goes back to its
+  window, at most twice in a row.
 
 Pause and ask when:
-- another app takes focus unexpectedly,
-- the target window closes unexpectedly, or
+- the user used the mouse or the keyboard,
+- another app takes focus again and again, or its window is a blocked one, or
 - an unexpected warning or security prompt appears.
 
 ## 11. Opening apps

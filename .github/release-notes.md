@@ -6,6 +6,9 @@ Hukum is not signed yet, so Windows may show "Windows protected your PC". If you
 
 After the installation Hukum downloads its local AI by itself (3.1 GB on most PCs, less with little memory, more with a large graphics card). If you had Hukum before, only what is new is downloaded.
 
+**New in 0.3.7**
+- No more "Hukum paused. Continue?" after its own action. If a step closes the window, Hukum goes on or finishes. If another window comes to the front, it goes back to its own. It still asks if you use the mouse or keyboard meanwhile.
+
 **New in 0.3.6**
 - Hukum listens to the end. It sometimes stopped listening in the middle of a request, if it was not sure at once that it heard its name.
 - If the quick listener is in doubt, the words of the better one decide.

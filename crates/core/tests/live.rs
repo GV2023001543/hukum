@@ -1209,6 +1209,82 @@ fn goal_calculator() {
     live.finish();
 }
 
+/// A small window that nothing depends on. The process ends with the test.
+fn small_window() -> (Live, std::process::Child) {
+    let mut child = None;
+    let open = || child = Some(Process::new("charmap.exe").spawn().unwrap());
+    let live = Live::open(open, |w| w.exe == "charmap.exe");
+    (live, child.unwrap())
+}
+
+/// Reported by a user: "the target window closed" after Hukum's own action.
+#[test]
+#[ignore = "takes over the screen"]
+fn goal_goes_on_without_its_window() {
+    let press = |keys: &str| format!(r#"{{"action":"press","keys":"{keys}"}}"#);
+    // The window closes while the model thinks about the next step.
+    let (mut live, mut child) = small_window();
+    let id = live.id;
+    let closes = move |_: &View| {
+        window::request(id, WindowChange::Close).unwrap();
+        let _ = stop::wait_for(Duration::from_secs(3), || {
+            Ok((!window::exists(id)).then_some(()))
+        });
+        press("esc")
+    };
+    let (result, views) = live.goal("look at the characters", vec![Box::new(closes)]);
+    live.check("it was closed", !window::exists(id));
+    live.check("nobody was asked", live.asked().is_empty());
+    live.check("it ended by itself", result.is_ok());
+    let told = views.last().unwrap().history.join("|");
+    live.check(
+        "the model knows",
+        told.contains("window had closed already"),
+    );
+    live.check(
+        "it works in no other window",
+        views.last().unwrap().app.is_empty(),
+    );
+    let _ = child.kill();
+
+    // Another window comes to the front, and Hukum goes back.
+    let (mut back, mut second) = small_window();
+    let id = back.id;
+    let (other, mut third) = small_window();
+    let other_id = other.id;
+    let covers = move |_: &View| {
+        window::activate(other_id).unwrap();
+        press("esc")
+    };
+    let sees = move |view: &View| {
+        assert!(window::in_front(id) && view.app == "charmap.exe");
+        r#"{"action":"done"}"#.to_string()
+    };
+    let steps: Vec<Say> = vec![Box::new(covers), Box::new(sees)];
+    let (result, _) = back.goal("look at the characters", steps);
+    back.check(
+        "nobody was asked about the other window",
+        back.asked().is_empty(),
+    );
+    back.check("it ended in its own window", result.is_ok());
+    // A window that comes again and again is a reason to ask.
+    let covers = || -> Say {
+        Box::new(move |_: &View| {
+            window::activate(other_id).unwrap();
+            press("esc")
+        })
+    };
+    let (result, _) = back.goal("look at the characters", (0..6).map(|_| covers()).collect());
+    back.check("then it asks once", back.asked() == ["resume"]);
+    back.check("no answer ends it", matches!(result, Err(Error::Paused(_))));
+    live.failed.append(&mut back.failed);
+    live.passed += back.passed;
+    for child in [&mut second, &mut third] {
+        let _ = child.kill();
+    }
+    live.finish();
+}
+
 #[test]
 #[ignore = "takes over the screen"]
 fn goal_notepad() {
