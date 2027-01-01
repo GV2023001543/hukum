@@ -6,6 +6,34 @@ what is on the screen, and its AI runs on your own PC.
 
 **[Download Hukum for Windows](https://github.com/GV2023001543/hukum/releases/latest)**
 
+## Get started in 4 steps
+
+> [!IMPORTANT]
+> **Do all four steps. Hukum works best with its local AI and a Holo key together.**
+>
+> **Step 1. Install the latest version.** Open
+> [Releases](https://github.com/GV2023001543/hukum/releases/latest), download the
+> file that ends with `x64-setup.exe`, and open it. If Windows warns you, see
+> [More about installing](#more-about-installing).
+>
+> **Step 2. Open Settings.** Right-click the Hukum icon and click **Settings**.
+>
+> **Step 3. Add your Holo keys.** Under **AI services**, open H Company Holo and
+> agree. [Get a key from H Company](https://platform.hcompany.ai/?product=modelsapi),
+> save it and press **Test**. Then choose Holo under **Service**. You can add up
+> to five keys, and 3 or 4 are a good number: if one stops working, the next one
+> goes on. Make them in your own account, because H Company allows
+> [one account per person](https://www.hcompany.ai/cgv).
+>
+> **Step 4. Download all the Qwen models and turn off Private Mode.** Under
+> **On this PC**, press **Download** for every model that is not there yet. Then
+> check that **Private Mode** is off, so that Holo can help when the AI on your
+> PC cannot do something.
+
+With Private Mode off, Hukum may send your request and what it needs from the
+window, such as its texts or a picture of it, to the service you chose. Before you agree, Settings shows what is sent.
+With Private Mode on, Hukum still works, but only with the AI on your PC.
+
 [![Hukum answers a question, opens an app, asks before it deletes, and plays a film on YouTube](docs/demo.gif)](docs/demo.mp4)
 
 [Watch the video](docs/demo.mp4) (49 seconds, no sound). It shows the real app.
@@ -16,7 +44,7 @@ Waiting between the scenes was cut.
 |---|---|
 | ![Hukum explains how rainbows form](docs/answer.png) | ![Hukum asks before it clicks Delete](docs/ask.png) |
 
-## Install
+## More about installing
 
 You need Windows 11 on a 64-bit Intel or AMD PC, about 3 GB of free space, a
 microphone for speaking, and the internet for the first start.
