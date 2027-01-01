@@ -505,6 +505,13 @@ the service that the user chose.
   the user chose it for that. Any other one needs a click each time, also with
   "Do everything without asking". Private Mode stops every service in the cloud.
 - An answer from one company is never sent to another.
+- H Company can have several keys (`brain/accounts.rs`, asked for on 1 January
+  2027). Requests wait in one queue. A refused key or a server problem leads to
+  the next key. A rate limit or missing credit never does, and a limit counts for
+  all keys together. H Company's conditions of June 2026 forbid several accounts
+  for one person, so a key of another account needs the user's word that H
+  Company allowed it. Health, use and limits are kept for each key in
+  `accounts.json`, without keys and without anything that was sent.
 - If a model declines a request, Hukum says so. It does not try another one.
 - A service named in the request ("ask Gemini ...") gets it, or nobody.
 

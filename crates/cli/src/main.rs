@@ -8,6 +8,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use hukum_core::brain::{
     Brain,
+    accounts::{Book, MAIN},
     local::{self, Local},
     remote::{Chain, Remote},
     services::{self, ALL, Id},
@@ -250,6 +251,16 @@ fn list_services() -> Result<ExitCode> {
         };
         let place = if all.is_local(id) { "this PC" } else { "cloud" };
         println!("{} [{place}] {}: {state}{role}", about.name, all.model(id));
+        if id == Id::Holo && !all.accounts.is_empty() {
+            let more = all.accounts.iter().map(|a| (a.id, a.name.as_str()));
+            for (number, name) in std::iter::once((MAIN, "First key")).chain(more) {
+                let health = Book::shared().health(number);
+                println!(
+                    "  {name}: {} {} requests and {} tokens today",
+                    health.text, health.requests_today, health.tokens_today
+                );
+            }
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

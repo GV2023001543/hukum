@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
+use super::accounts::Account;
 use crate::types::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -198,6 +199,8 @@ pub struct Services {
     pub first: Option<Id>,
     /// Who goes on, without a question, if the first one does not answer.
     pub then: Option<Id>,
+    /// Further keys for H Company, in the order in which they help.
+    pub accounts: Vec<Account>,
 }
 
 impl Default for Services {
@@ -206,6 +209,7 @@ impl Default for Services {
             setups: BTreeMap::new(),
             first: Some(Id::Holo),
             then: None,
+            accounts: Vec::new(),
         }
     }
 }
@@ -344,6 +348,9 @@ impl Services {
     /// Forgets the model, the address and the consent. Nobody asks it any more.
     pub fn remove(&mut self, id: Id) {
         self.setups.remove(&id);
+        if id == Id::Holo {
+            self.accounts.clear();
+        }
         self.first = self.first.filter(|first| *first != id);
         self.then = self.then.filter(|then| self.first.is_some() && *then != id);
     }

@@ -42,6 +42,8 @@ pub fn bearer(key: &Key) -> Result<(HeaderName, HeaderValue)> {
 pub struct Answer {
     pub status: u16,
     pub retry_after: Option<u64>,
+    /// How many requests a minute are allowed, if the service says so.
+    pub per_minute: Option<u32>,
     pub body: String,
 }
 
@@ -144,6 +146,10 @@ impl Net {
                 .headers()
                 .get(RETRY_AFTER)
                 .and_then(|v| v.to_str().ok()?.trim().parse().ok());
+            let per_minute = response
+                .headers()
+                .get("x-ratelimit-limit")
+                .and_then(|v| v.to_str().ok()?.trim().parse().ok());
             let mut bytes = Vec::new();
             while let Some(part) = response.chunk().await.map_err(failed)? {
                 if bytes.len() + part.len() > MAX_REPLY_BYTES {
@@ -154,6 +160,7 @@ impl Net {
             Ok(Answer {
                 status,
                 retry_after,
+                per_minute,
                 body: String::from_utf8_lossy(&bytes).into_owned(),
             })
         };

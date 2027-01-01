@@ -10,6 +10,7 @@ After the installation Hukum downloads its local AI by itself (2.3 GB on most PC
 - Hukum understands English much better. A second speech model reads what you say after "Hukum". In the tests, commands without any wrong word went from 63 % to 84 %, and requests by real people from 39 % to 52 %.
 - Telugu and Hindi are out again for now. English comes first, and they will return later.
 - Newly downloaded parts of the AI are used after a few seconds.
+- H Company can have several keys. If one does not work, the next one goes on. Settings shows the health, use and limit of each key.
 
 **New since 0.2**
 - It can see. Ask "what is on this screen", or say "click the red circle". The local AI looks at the picture, on your PC. A blue frame and an eye show when it looks.

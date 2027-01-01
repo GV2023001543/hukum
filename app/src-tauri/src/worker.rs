@@ -36,6 +36,8 @@ pub enum Job {
     Test(Id, Sender<Result<Checked>>),
     /// Which models does it have?
     Models(Id, Sender<Result<Vec<String>>>),
+    /// Does this key of H Company work? By its number.
+    TestKey(u32, Sender<Result<()>>),
 }
 
 #[derive(Clone, Serialize)]
@@ -108,6 +110,16 @@ pub fn start(
                         let tested =
                             with_service(&app, id, &gate, |service| service.check(&mut |_| {}));
                         let _ = tx.send(tested);
+                        flag.store(false, SeqCst);
+                        continue;
+                    }
+                    Job::TestKey(number, tx) => {
+                        let done = with_service(&app, Id::Holo, &gate, |service| {
+                            service.use_key(number)?;
+                            // Nothing about the user, and it costs nothing.
+                            service.models(&mut |_| {}).map(drop)
+                        });
+                        let _ = tx.send(done);
                         flag.store(false, SeqCst);
                         continue;
                     }
@@ -217,7 +229,7 @@ fn work(
     let (text, target) = match job {
         Job::Run { text, target, .. } => (text, target),
         Job::Pick { number, .. } => return pick(agent, number, list),
-        Job::Test(..) | Job::Models(..) | Job::Forget => {
+        Job::Test(..) | Job::Models(..) | Job::TestKey(..) | Job::Forget => {
             return Err(Error::failed("that is not a task."));
         }
     };

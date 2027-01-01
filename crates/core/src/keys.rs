@@ -21,6 +21,10 @@ impl Key {
     pub(crate) fn expose(&self) -> &str {
         &self.0
     }
+
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
 }
 
 fn entry(name: &str) -> Result<Entry> {
@@ -65,6 +69,23 @@ pub fn load(id: Id) -> Result<Option<Key>> {
 
 pub fn delete(id: Id) -> Result<bool> {
     delete_from(id.about().key_name)
+}
+
+/// Further keys for H Company have a number behind the name.
+fn extra(number: u32) -> String {
+    format!("{} {number}", Id::Holo.about().key_name)
+}
+
+pub fn save_extra(number: u32, key: &Key) -> Result<()> {
+    save_as(&extra(number), key)
+}
+
+pub fn load_extra(number: u32) -> Result<Option<Key>> {
+    load_from(&extra(number))
+}
+
+pub fn delete_extra(number: u32) -> Result<bool> {
+    delete_from(&extra(number))
 }
 
 #[cfg(test)]

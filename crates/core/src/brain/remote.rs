@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
+use super::accounts::{Book, MAIN};
 use super::adapters::{AIProvider, Ask, Form, Said, adapter, runs_here};
 use super::net::Net;
 use super::services::{ALL, Checked, Id, Places, Services};
@@ -26,6 +27,8 @@ const MAX_RETRIES: u32 = 3;
 const MAX_WAIT: Duration = Duration::from_secs(60);
 /// Somebody else can answer, so do not wait long for this one.
 const SHORT_WAIT: Duration = Duration::from_secs(5);
+/// Another key may work, so do not try this one for long.
+const FEW_RETRIES: u32 = 1;
 
 /// For questions. The screen is never part of them.
 const ANSWER_PROMPT: &str = "\
@@ -50,6 +53,19 @@ struct Bad {
     error: Error,
     /// The service answered, but this model cannot do what was asked.
     unable: bool,
+    /// It was because of this key, or the service had a problem with it. A
+    /// limit is no such problem: that would be a way around the limit.
+    other_key: bool,
+}
+
+impl Bad {
+    fn key(text: String) -> Self {
+        Self {
+            error: Error::Failed(text),
+            unable: false,
+            other_key: true,
+        }
+    }
 }
 
 impl From<Error> for Bad {
@@ -57,6 +73,7 @@ impl From<Error> for Bad {
         Self {
             error,
             unable: false,
+            other_key: false,
         }
     }
 }
@@ -65,7 +82,10 @@ pub struct Remote {
     id: Id,
     net: Net,
     adapter: Box<dyn AIProvider>,
-    key: Option<Key>,
+    /// Usually one. H Company can have more, in the order in which they help.
+    keys: Vec<(u32, Option<Key>)>,
+    /// How each key is doing. Only for H Company.
+    book: Option<Arc<Book>>,
     base: String,
     model: String,
     checked: Option<Checked>,
@@ -92,6 +112,14 @@ impl Remote {
         let mut remote = Self::at(id, all.base(id), gate, key)?;
         remote.model = all.model(id).into();
         remote.checked = all.checked(id);
+        if id == Id::Holo {
+            for account in &all.accounts {
+                if let Some(key) = keys::load_extra(account.id)? {
+                    remote.keys.push((account.id, Some(key)));
+                }
+            }
+            remote.book = Some(Book::shared());
+        }
         Ok(Some(remote))
     }
 
@@ -119,7 +147,8 @@ impl Remote {
             id,
             net: Net::new(gate, limit, service_name(id), unreachable)?,
             adapter: adapter(id),
-            key,
+            keys: vec![(MAIN, key)],
+            book: None,
             base: base.into(),
             model: about.model.into(),
             checked: None,
@@ -147,15 +176,62 @@ impl Remote {
         Ok(self.adapter.names(&list))
     }
 
-    /// One request with its retries. Every try passes the gate again.
+    /// Only this key, for a test of it.
+    pub fn use_key(&mut self, number: u32) -> Result<()> {
+        self.keys.retain(|(known, _)| *known == number);
+        if self.keys.is_empty() {
+            return Err(Error::failed("this key is not saved any more."));
+        }
+        if let Some(book) = &self.book {
+            book.forgive(number);
+        }
+        Ok(())
+    }
+
+    /// With the first key that works. If one does not, the next one follows,
+    /// each at most once.
     fn request(
         &self,
         path: &str,
         body: Option<&Value>,
         tell: &mut dyn FnMut(Status),
     ) -> std::result::Result<String, Bad> {
+        let Some(book) = &self.book else {
+            return self.request_with(&self.keys[0], false, path, body, tell);
+        };
+        let _turn = book.turn()?;
+        let numbers: Vec<u32> = self.keys.iter().map(|(number, _)| *number).collect();
+        let mut tried = Vec::new();
+        let mut last = None;
+        while let Some(number) = book.choose(&numbers, &tried) {
+            tried.push(number);
+            let others = book.choose(&numbers, &tried).is_some();
+            let Some(key) = self.keys.iter().find(|(known, _)| *known == number) else {
+                break;
+            };
+            if last.is_some() {
+                log::network("the next key goes on");
+            }
+            match self.request_with(key, others, path, body, tell) {
+                Err(bad) if bad.other_key => last = Some(bad),
+                result => return result,
+            }
+        }
+        Err(last.unwrap_or_else(|| self.net.odd_answer().into()))
+    }
+
+    /// One request with its retries. Every try passes the gate again.
+    /// `others`: another key could go on.
+    fn request_with(
+        &self,
+        (number, key): &(u32, Option<Key>),
+        others: bool,
+        path: &str,
+        body: Option<&Value>,
+        tell: &mut dyn FnMut(Status),
+    ) -> std::result::Result<String, Bad> {
         let address = format!("{}{path}", self.base);
-        let headers = self.adapter.headers(self.key.as_ref())?;
+        let headers = self.adapter.headers(key.as_ref())?;
         let (retries, longest) = if self.hurry {
             (1, SHORT_WAIT)
         } else {
@@ -164,11 +240,30 @@ impl Remote {
         let name = service_name(self.id);
         let mut wait = self.first_wait;
         for tries in 0..=retries {
+            if let Some(book) = &self.book {
+                // Better to wait than to be refused.
+                let pause = book.wait(*number);
+                if pause > longest {
+                    return Err(Error::failed(too_many(name)).into());
+                }
+                if !pause.is_zero() {
+                    log::network("waiting");
+                    tell(Status::Waiting(pause));
+                    stop::sleep(pause)?;
+                }
+                // Nothing is counted that the gate does not let out.
+                self.net.is_allowed(&address)?;
+                book.sent(*number);
+            }
             let mut asking = || tell(Status::Asking(self.who()));
             let answer = self.net.send(&address, body, &headers, &mut asking)?;
             log::status(answer.status, &reason(&answer.body));
+            if let Some(book) = &self.book {
+                book.answered(*number, &answer);
+            }
             let says = |words: &[&str]| words.iter().any(|word| answer.body.contains(word));
             let fail = |text: String| Err(Bad::from(Error::failed(text)));
+            let has_problem = matches!(answer.status, 408 | 500..=599);
             let error = match answer.status {
                 200 => return Ok(answer.body),
                 // Waiting does not help here.
@@ -178,9 +273,7 @@ impl Remote {
                          another service in Settings."
                     ));
                 }
-                429 => format!(
-                    "{name} says there were too many requests. Wait a minute and try again."
-                ),
+                429 => too_many(name),
                 // llama.cpp and Ollama say this for a model without eyes.
                 500 | 501 if says(&["image input", "mmproj"]) => {
                     return Err(Bad {
@@ -189,6 +282,7 @@ impl Remote {
                             self.model
                         )),
                         unable: true,
+                        other_key: false,
                     });
                 }
                 408 | 500..=599 => {
@@ -200,17 +294,17 @@ impl Remote {
                 400 if says(&["API_KEY_INVALID", "API key not valid"]) => {
                     return fail(wrong_key(name));
                 }
-                401 => return fail(wrong_key(name)),
+                401 => return Err(Bad::key(wrong_key(name))),
                 402 => {
                     return fail(format!(
                         "your account at {name} has no credit left, or cannot use this model."
                     ));
                 }
                 403 => {
-                    return fail(format!(
+                    return Err(Bad::key(format!(
                         "your account at {name} cannot use the model {}. Check your account.",
                         self.model
-                    ));
+                    )));
                 }
                 413 => {
                     return fail(format!(
@@ -235,6 +329,7 @@ impl Remote {
                             self.model
                         )),
                         unable: true,
+                        other_key: false,
                     });
                 }
                 400 | 422 => {
@@ -245,6 +340,7 @@ impl Remote {
                             self.model
                         )),
                         unable: true,
+                        other_key: false,
                     });
                 }
                 _ => return Err(self.net.odd_answer().into()),
@@ -253,10 +349,22 @@ impl Remote {
                 .retry_after
                 .or_else(|| delay_in(&answer.body))
                 .map_or(wait, Duration::from_secs);
-            if tries == retries || pause > longest {
-                return Err(Error::failed(error).into());
+            let enough = has_problem && others && tries >= FEW_RETRIES;
+            if tries == retries || enough || pause > longest {
+                if let (Some(book), true) = (&self.book, has_problem) {
+                    book.rest(*number);
+                }
+                return Err(Bad {
+                    error: Error::failed(error),
+                    unable: false,
+                    other_key: has_problem,
+                });
             }
             wait *= 2;
+            // The book waits before the next try, and for all keys.
+            if self.book.is_some() && answer.status == 429 {
+                continue;
+            }
             log::network("waiting");
             tell(Status::Waiting(pause));
             stop::sleep(pause)?;
@@ -460,6 +568,10 @@ fn service_name(id: Id) -> &'static str {
         Id::Custom => "the other AI service",
         _ => id.about().name,
     }
+}
+
+fn too_many(name: &str) -> String {
+    format!("{name} says there were too many requests. Wait a minute and try again.")
 }
 
 fn wrong_key(name: &str) -> String {
@@ -830,6 +942,129 @@ mod tests {
                 .to_lowercase()
                 .contains("authorization: bearer not-a-real-key")
         );
+    }
+
+    /// H Company with three keys: first-key, second-key and third-key.
+    fn with_keys(fake: &Fake) -> Remote {
+        let mut remote = holo(fake);
+        let key = |text: &str| Some(Key::new(text).unwrap());
+        remote.keys = vec![
+            (1, key("first-key")),
+            (2, key("second-key")),
+            (3, key("third-key")),
+        ];
+        remote.book = Some(Arc::new(Book::at(None)));
+        remote
+    }
+
+    /// Which key each request had.
+    fn keys_used(fake: &Fake) -> Vec<String> {
+        let requests = fake.requests.lock().unwrap();
+        let key = |request: &String| {
+            let (_, rest) = request.split_once("Bearer ").expect("a key");
+            rest.split("-key").next().unwrap().to_string()
+        };
+        requests.iter().map(key).collect()
+    }
+
+    #[test]
+    fn a_refused_key_hands_over_and_is_left_alone() {
+        let ok = good("{\"action\":\"wait\"}");
+        let fake = fake(&[&http("401 No", "", "Unauthorized"), &ok, &ok]);
+        let mut remote = with_keys(&fake);
+        assert_eq!(ask(&mut remote).1, 0, "no waiting for a wrong key");
+        assert!(ask(&mut remote).0.is_ok());
+        assert_eq!(keys_used(&fake), ["first", "second", "second"]);
+        let book = remote.book.unwrap();
+        assert_eq!(
+            (book.health(1).state, book.health(2).state),
+            ("bad", "good")
+        );
+        assert_eq!(book.health(2).requests_today, 2);
+    }
+
+    #[test]
+    fn a_server_problem_hands_over_after_one_retry() {
+        let down = http("503 Down", "", "x");
+        let ok = good("{\"action\":\"wait\"}");
+        let fake = fake(&[&down, &down, &ok, &ok]);
+        let mut remote = with_keys(&fake);
+        assert!(ask(&mut remote).0.is_ok());
+        assert!(ask(&mut remote).0.is_ok());
+        assert_eq!(keys_used(&fake), ["first", "first", "second", "second"]);
+        assert_eq!(remote.book.unwrap().health(1).state, "resting");
+    }
+
+    #[test]
+    fn a_limit_is_waited_for_and_never_avoided() {
+        let limited = http(
+            "429 Slow",
+            "retry-after: 1\r\nx-ratelimit-limit: 10\r\n",
+            r#"{"error":{"code":"rate_limit_exceeded"}}"#,
+        );
+        let fake = fake(&[&limited, &good("{\"action\":\"wait\"}")]);
+        let mut remote = with_keys(&fake);
+        let start = Instant::now();
+        let (reply, waits) = ask(&mut remote);
+        assert!(reply.is_ok() && waits == 1);
+        assert!(start.elapsed() > Duration::from_millis(500));
+        assert_eq!(keys_used(&fake), ["first", "first"]);
+        assert_eq!(remote.book.as_ref().unwrap().health(1).per_minute, Some(10));
+
+        // Too long to wait: then it says so, and no other key is asked.
+        let long = http("429 Slow", "retry-after: 600\r\n", "{}");
+        let fake = super::super::net::testing::fake(&[&long]);
+        let mut remote = with_keys(&fake);
+        for _ in 0..2 {
+            let error = ask(&mut remote).0.unwrap_err().to_string();
+            assert!(error.contains("too many requests"), "{error}");
+        }
+        assert_eq!(
+            keys_used(&fake),
+            ["first"],
+            "the second time nothing is sent"
+        );
+    }
+
+    #[test]
+    fn no_credit_is_no_reason_for_another_account() {
+        let fake = fake(&[http(
+            "402 Pay",
+            "",
+            r#"{"error":{"code":"insufficient_credit"}}"#,
+        )]);
+        let error = ask(&mut with_keys(&fake)).0.unwrap_err().to_string();
+        assert!(error.contains("no credit"), "{error}");
+        assert_eq!(keys_used(&fake), ["first"]);
+    }
+
+    #[test]
+    fn if_no_key_works_each_was_asked_once() {
+        let no = http("401 No", "", "Unauthorized");
+        let fake = fake(&[&no, &no, &no]);
+        let error = ask(&mut with_keys(&fake)).0.unwrap_err().to_string();
+        assert!(error.contains("did not accept"), "{error}");
+        assert!(!error.contains("-key"), "a key is never shown");
+        assert_eq!(keys_used(&fake), ["first", "second", "third"]);
+    }
+
+    #[test]
+    fn private_mode_counts_for_every_key() {
+        let mut remote = with_keys(&fake(&[""; 0]));
+        remote.base = Id::Holo.about().base.into();
+        assert!(matches!(ask(&mut remote).0, Err(Error::Refused(_))));
+        let book = remote.book.unwrap();
+        assert!((1..=3).all(|id| book.health(id).requests_today == 0));
+    }
+
+    #[test]
+    fn a_test_uses_only_its_own_key() {
+        let fake = fake(&[http("401 No", "", "x")]);
+        let mut remote = with_keys(&fake);
+        remote.use_key(3).unwrap();
+        assert!(ask(&mut remote).0.is_err());
+        assert_eq!(keys_used(&fake), ["third"]);
+        assert!(remote.use_key(9).is_err());
     }
 
     #[test]

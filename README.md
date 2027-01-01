@@ -102,7 +102,7 @@ npx tauri build          # the app and its installer
 The installer is then in `target\release\bundle\nsis`. GitHub builds the
 releases in the same way, see
 [release.yml](.github/workflows/release.yml). To publish a version, change it in
-`app/src-tauri/tauri.conf.json`, commit, and push a tag such as `v0.3.2`.
+`app/src-tauri/tauri.conf.json`, commit, and push a tag such as `v0.3.3`.
 
 The command line tool alone needs only Rust and the C++ Build Tools:
 
@@ -202,6 +202,14 @@ Hukum shows whom it asks while it waits, with a cloud if data leaves the PC,
 and names the service and the model under the answer. In Private Mode nothing
 goes to a cloud service. One on this PC still works. Models that Ollama runs in
 its own cloud are refused. "Remove" deletes the key and takes the consent back.
+
+H Company can have up to five keys. Settings shows for each one whether it works,
+its requests and tokens today, and its limit. If a key is refused or H Company
+has a problem, the next key goes on. At a rate limit Hukum waits as long as H
+Company says, and never takes another key instead. H Company's
+[conditions](https://www.hcompany.ai/cgv) allow each person only one account. So
+use further keys of the same account, and one of another account only if H Company
+allowed you that.
 
 The same without the app:
 

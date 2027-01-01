@@ -3,6 +3,7 @@
 
 use std::sync::mpsc::{self, Sender};
 
+use hukum_core::brain::accounts::{Book, Health, MAIN, new_account};
 use hukum_core::brain::services::{ALL, Checked, Id, Services, consent};
 use hukum_core::keys::{self, Key};
 use hukum_core::types::{Error, Result};
@@ -32,6 +33,18 @@ pub struct Row {
     /// Empty if nothing leaves this PC.
     consent: String,
     checked: Option<Checked>,
+    /// Only for H Company, and only with a first key.
+    keys: Vec<KeyRow>,
+}
+
+/// One of several keys. Never the key itself.
+#[derive(Serialize)]
+pub struct KeyRow {
+    number: u32,
+    name: String,
+    /// The day on which the user said that H Company allowed this account.
+    permitted: Option<String>,
+    health: Health,
 }
 
 #[derive(Serialize)]
@@ -67,7 +80,32 @@ fn row(all: &Services, id: Id) -> Row {
             consent(id, base)
         },
         checked: all.checked(id),
+        keys: if id == Id::Holo {
+            key_rows(all)
+        } else {
+            Vec::new()
+        },
     }
+}
+
+fn key_rows(all: &Services) -> Vec<KeyRow> {
+    if !matches!(keys::load(Id::Holo), Ok(Some(_))) {
+        return Vec::new();
+    }
+    let book = Book::shared();
+    let row = |number, name: &str, permitted: &Option<String>| KeyRow {
+        number,
+        name: name.into(),
+        permitted: permitted.clone(),
+        health: book.health(number),
+    };
+    let more = all
+        .accounts
+        .iter()
+        .map(|a| row(a.id, &a.name, &a.permitted));
+    std::iter::once(row(MAIN, "First key", &None))
+        .chain(more)
+        .collect()
 }
 
 #[tauri::command(async)]
@@ -105,18 +143,77 @@ pub fn save_key(id: Id, key: String) -> Reply<()> {
     }
     Key::new(&key)
         .and_then(|key| keys::save(id, &key))
-        .map_err(said)
+        .map_err(said)?;
+    if id == Id::Holo {
+        Book::shared().forgive(MAIN);
+    }
+    Ok(())
+}
+
+/// Another key for H Company, which goes on if the first one does not work.
+/// `other`: it belongs to another account, and `allowed`: the user says that
+/// H Company allowed that.
+#[tauri::command(async)]
+pub fn add_key(
+    hukum: State<Hukum>,
+    name: String,
+    key: String,
+    other: bool,
+    allowed: bool,
+) -> Reply<()> {
+    let key = Key::new(&key).map_err(said)?;
+    let known = lock(&hukum.choices).services.accounts.clone();
+    let account = new_account(&known, &name, other, allowed).map_err(said)?;
+    let first = keys::load(Id::Holo).map_err(said)?;
+    let first = first.ok_or("Save the first key before you add another one.")?;
+    let more = known.iter().filter_map(|a| keys::load_extra(a.id).ok()?);
+    if std::iter::once(first).chain(more).any(|k| k.is_same(&key)) {
+        return Err("This key is saved already.".into());
+    }
+    let number = account.id;
+    Book::shared().remove(number);
+    keys::save_extra(number, &key).map_err(said)?;
+    hukum
+        .change(|choices| choices.services.accounts.push(account))
+        .map_err(|error| {
+            let _ = keys::delete_extra(number);
+            said(error)
+        })
+}
+
+#[tauri::command(async)]
+pub fn remove_key(hukum: State<Hukum>, number: u32) -> Reply<()> {
+    // Even if the key stays, it is not used any more.
+    hukum
+        .change(|choices| choices.services.accounts.retain(|a| a.id != number))
+        .map_err(said)?;
+    keys::delete_extra(number).map_err(said)?;
+    Book::shared().remove(number);
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn test_key(hukum: State<Hukum>, number: u32) -> Reply<()> {
+    wait_for(&hukum, |tx| Job::TestKey(number, tx))
 }
 
 /// Deletes the key and takes the consent back.
 #[tauri::command(async)]
 pub fn remove_service(hukum: State<Hukum>, id: Id) -> Reply<()> {
+    let more = lock(&hukum.choices).services.accounts.clone();
     // Even if the key stays, nothing is sent any more.
     hukum
         .change(|choices| choices.services.remove(id))
         .map_err(said)?;
     if id.takes_key() {
         keys::delete(id).map_err(said)?;
+    }
+    if id == Id::Holo {
+        for account in &more {
+            keys::delete_extra(account.id).map_err(said)?;
+            Book::shared().remove(account.id);
+        }
+        Book::shared().remove(MAIN);
     }
     Ok(())
 }

@@ -50,6 +50,13 @@ select option { background: #24262b; color: #fff; }
 .service.ready summary .soft { color: var(--mint); }
 .service > :not(summary) { margin: 0 0 12px 24px; }
 .service .result:empty { display: none; }
+.key { margin: 10px 0 14px; }
+.key .line { display: flex; align-items: baseline; gap: 12px; }
+.key .line b { flex: 1; font-weight: 600; }
+.key p { margin: 4px 0 8px; }
+.key.good .line span { color: var(--mint); }
+.permit { display: flex; align-items: flex-start; gap: 10px; margin-top: 10px; }
+.permit input { margin-top: 4px; }
 .able { padding: 0; list-style: none; }
 table { width: 100%; border-collapse: collapse; margin-top: 12px; }
 th { text-align: left; font-weight: 400; color: var(--soft); }

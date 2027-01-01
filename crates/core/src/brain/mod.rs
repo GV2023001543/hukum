@@ -1,6 +1,7 @@
 //! The AI contract (PRD section 12). A brain only suggests one action as
 //! text. Everything it says is checked here before Hukum looks at it.
 
+pub mod accounts;
 pub mod adapters;
 pub mod local;
 pub(crate) mod net;
