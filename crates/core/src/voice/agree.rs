@@ -38,6 +38,19 @@ pub fn agree(quick: &str, better: &str, is_clear: &dyn Fn(&str) -> bool) -> Stri
     better
 }
 
+/// The same, if no request begins with the first word of `quick`: "in will it
+/// rain". Then that word of the better model counts: "When will it rain?"
+pub fn first_word_of_better(quick: &str, better: &str) -> Option<String> {
+    let (_, rest) = quick.trim().split_once(' ')?;
+    let same = request_in(rest, better);
+    if same.is_empty() || difference(rest, same) >= TOO_DIFFERENT {
+        return None;
+    }
+    let before = better.trim().strip_suffix(same)?;
+    let word = before.split_whitespace().next_back()?;
+    Some(format!("{word} {same}"))
+}
+
 /// "Hukum, what is" can become "Hukumot is". If the better model lost the first
 /// word that way, the quick one knows it.
 fn with_first_word(quick: &str, better: &str) -> String {
@@ -155,6 +168,19 @@ mod tests {
             let clear = |text: &str| text.to_lowercase().starts_with("close this");
             assert_eq!(agree(quick, better, &clear), both, "{quick}");
         }
+    }
+
+    #[test]
+    fn a_wrong_first_word_is_taken_from_the_better_words() {
+        let word = first_word_of_better;
+        let both = word("in will it rain", "Come, when will it rain?");
+        assert_eq!(both.as_deref(), Some("when will it rain?"));
+        // Never without a word before: "I told him to open the door."
+        let both = word("to open the door", "I told him to open the door.");
+        assert_eq!(both.as_deref(), Some("to open the door."));
+        assert_eq!(word("and open the door", "Open the door."), None);
+        assert_eq!(word("but", "But."), None);
+        assert_eq!(word("in will it rain", "Thank you very much."), None);
     }
 
     #[test]

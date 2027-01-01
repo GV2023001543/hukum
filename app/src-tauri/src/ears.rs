@@ -41,6 +41,8 @@ pub struct Text {
     start: Start,
     /// It was the name.
     named: bool,
+    /// It may still turn out to be the name.
+    unclear: bool,
     /// There is a whole request behind it.
     whole: bool,
 }
@@ -254,6 +256,10 @@ impl Service {
                     if !text.named && text.start != self.start {
                         return;
                     }
+                    if !text.named && text.unclear && !window::is_locked() {
+                        // The user is still talking. The next look shows more.
+                        return;
+                    }
                     if !text.named || window::is_locked() {
                         // Somebody said something similar, or the PC is locked.
                         log::voice("not the name");
@@ -369,10 +375,6 @@ fn recognize(app: &AppHandle, sounds: &Receiver<Sound>, valid: &AtomicU64, order
         if next.request < valid.load(SeqCst) {
             continue;
         }
-        let is_clear = |text: &str| voice::is_clear(text, &names);
-        // "Stop" and "volume up" are certain already, and should be quick.
-        let is_done =
-            |rest: &str| rest.is_empty() || rest.split_whitespace().count() <= 2 && is_clear(rest);
         let hearing = &app.state::<Hukum>().hearing;
         let better = |said: &Said, rest: &str| {
             (
@@ -388,28 +390,27 @@ fn recognize(app: &AppHandle, sounds: &Receiver<Sound>, valid: &AtomicU64, order
                     request: next.request,
                     start: next.start,
                     named: rest.is_some(),
+                    unclear: next.start.may_clear_up(&said.text),
                     whole: rest.is_some_and(|rest| voice::is_whole(rest, &names)),
                 }));
                 // The user may have finished, so this saves time.
                 coming = rest
-                    .filter(|rest| !is_done(rest))
+                    .filter(|rest| !voice::is_done(rest, &names))
                     .map(|rest| better(&said, rest));
                 ready = Some((next.request, length, said));
             }
             Ok(said) => {
-                let rest = next.start.rest(&said.text);
-                let text = rest.filter(|rest| !is_done(rest)).and_then(|rest| {
+                let text = next.start.request(&said.text, &names, |rest| {
                     let (.., reading) = coming
                         .take()
                         .filter(|(request, size, _)| *request == next.request && *size == length)
                         .unwrap_or_else(|| better(&said, rest));
-                    let text = reading.text(BETTER)?;
-                    Some(voice::agree(rest, &text, &is_clear))
+                    reading.text(BETTER)
                 });
                 if next.request < valid.load(SeqCst) {
                     continue;
                 }
-                crate::heard(app, text.as_deref().or(rest));
+                crate::heard(app, text.as_deref());
             }
             Err(_) if next.early || next.start.is_open() => {
                 if !next.early {

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use hukum_core::intent::{Sounded, after_name, clean, without_name, without_others};
 use hukum_core::tongue::Tongue;
-use hukum_core::voice::{Ear, Event, Listener, Mouth, RATE, Start, is_whole};
+use hukum_core::voice::{Ear, Event, Listener, Mouth, RATE, Start, better, is_whole};
 
 /// What to say: an SSML text for each file name.
 fn speak(name: &str, texts: &[(String, String)]) -> BTreeMap<String, Vec<f32>> {
@@ -70,6 +70,28 @@ const APPS: [&str; 4] = ["Notepad", "Calculator", "Google Chrome", "Settings"];
 
 /// Reads what Hukum offers.
 struct Reader(Ear);
+
+/// The engine of the better speech model, for HUKUM_BETTER.
+type Hearing = std::sync::Arc<hukum_core::engine::Engine>;
+
+fn hearing() -> Hearing {
+    use hukum_core::engine::{Engine, State};
+    use hukum_core::voice::better;
+    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../app/src-tauri/engine");
+    let engine = Engine::start_hearing(
+        folder,
+        hukum_core::models::hearing,
+        Box::new(better::warm_up),
+    );
+    let start = Instant::now();
+    while engine.status().state != State::Ready {
+        let status = engine.status();
+        assert!(start.elapsed() < Duration::from_secs(40), "{status:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    println!("  ready after {:.1} s", start.elapsed().as_secs_f32());
+    std::sync::Arc::new(engine)
+}
 
 fn offered() -> &'static [Tongue] {
     if hukum_core::tongue::OFFERED {
@@ -626,23 +648,23 @@ struct Heard {
     requests: Vec<(String, usize)>,
 }
 
-fn in_the_app(ear: &Reader, sound: &[f32]) -> Heard {
+fn in_the_app(ear: &Reader, sound: &[f32], hearing: Option<&Hearing>) -> Heard {
     let mut listener = listener();
     let mut heard = Heard::default();
     let mut start = Start::Name(Sounded::Perhaps);
     // The first text comes a moment later: was it the name, and is there a
     // whole request? Then it goes on or is forgotten.
-    let mut decision: Option<(usize, usize, Start, bool, bool)> = None;
+    let mut decision: Option<(usize, usize, Start, Option<bool>, bool)> = None;
     for (at, piece) in sound.chunks(480).enumerate() {
         if let Some((when, which, was, named, whole)) = decision
             && at * 480 >= when
         {
             decision = None;
             if which == heard.woke && listener.is_hearing() {
-                if start.is_open() && named {
+                if start.is_open() && named == Some(true) {
                     listener.confirm();
                     start = Start::Confirmed;
-                } else if start.is_open() && was == start {
+                } else if start.is_open() && was == start && named.is_some() {
                     let _ = listener.finish(false);
                 }
                 if whole {
@@ -661,7 +683,10 @@ fn in_the_app(ear: &Reader, sound: &[f32]) -> Heard {
                     let when = at * 480 + RATE as usize * 2 / 10;
                     let rest = start.rest(&text);
                     let whole = rest.is_some_and(|rest| is_whole(rest, &APPS));
-                    decision = Some((when, heard.woke, start, rest.is_some(), whole));
+                    // Not known yet: "Hukum, and".
+                    let named =
+                        (rest.is_some() || !start.may_clear_up(&text)).then_some(rest.is_some());
+                    decision = Some((when, heard.woke, start, named, whole));
                     heard.texts.push(format!("{start:?} maybe: {text}"));
                 }
                 Event::Name(now) => {
@@ -669,11 +694,15 @@ fn in_the_app(ear: &Reader, sound: &[f32]) -> Heard {
                     heard.sure += usize::from(now == Sounded::Surely);
                 }
                 Event::Heard(request) => {
-                    let text = ear.read(&request, start);
-                    if let Some(rest) = start.rest(&text) {
-                        heard.requests.push((rest.to_string(), at * 480));
-                    }
-                    heard.texts.push(format!("{start:?}: {text}"));
+                    let said = ear.0.recognize(&request, start, &APPS).unwrap_or_default();
+                    let text = start.request(&said.text, &APPS, |rest| {
+                        let reading = better::read(hearing?, &request, &said, rest);
+                        reading.text(Duration::from_secs(20))
+                    });
+                    heard
+                        .texts
+                        .push(format!("{start:?}: {} = {text:?}", said.text));
+                    heard.requests.extend(text.map(|text| (text, at * 480)));
                 }
                 Event::Quiet => {}
             }
@@ -731,7 +760,7 @@ fn scenes() {
             let number: usize = parts[parts.len() - 2].parse().unwrap();
             REQUESTS[number]
         });
-        let heard = in_the_app(ear, &wav(&path));
+        let heard = in_the_app(ear, &wav(&path), None);
         let right = heard.requests.iter().any(|(rest, _)| {
             let rest = simple(without_others(rest, &|_| true));
             wanted.is_some_and(|w| rest == simple(w))
@@ -776,6 +805,8 @@ fn recordings() {
     let list = std::fs::read_to_string(std::env::var("HUKUM_LIST").expect("HUKUM_LIST"));
     let list = list.unwrap();
     let files: Vec<Vec<&str>> = list.lines().map(|l| l.split('\t').collect()).collect();
+    // With both speech models, as in the app. It needs the downloaded one.
+    let better = std::env::var("HUKUM_BETTER").is_ok().then(hearing);
     // For each language: recordings, seconds, woke, sure, got through.
     let rows: Mutex<BTreeMap<String, [f32; 5]>> = Mutex::default();
     let (out, ends) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
@@ -788,7 +819,7 @@ fn recordings() {
         sound.extend(hiss.over(&speech, 0.6, 0.002));
         let end = sound.len();
         sound.extend(hiss.room(2.0, 0.002));
-        let heard = in_the_app(ear, &sound);
+        let heard = in_the_app(ear, &sound, better.as_ref());
         let is_talk = request == "talk";
         let row = &mut rows.lock().unwrap();
         let row = row.entry(language.to_string()).or_default();
@@ -980,25 +1011,8 @@ fn two_models() {
 #[test]
 #[ignore = "needs the downloaded speech model and a list of recordings"]
 fn better_words() {
-    use hukum_core::engine::{Engine, State};
-    use hukum_core::voice::{agree, better};
-    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../app/src-tauri/engine");
-    let engine = Engine::start_hearing(
-        folder,
-        hukum_core::models::hearing,
-        Box::new(better::warm_up),
-    );
-    let engine = std::sync::Arc::new(engine);
-    let start = Instant::now();
-    while engine.status().state != State::Ready {
-        assert!(
-            start.elapsed() < Duration::from_secs(40),
-            "{:?}",
-            engine.status()
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    println!("  ready after {:.1} s", start.elapsed().as_secs_f32());
+    use hukum_core::voice::agree;
+    let engine = hearing();
     let list = std::fs::read_to_string(std::env::var("HUKUM_LIST").expect("HUKUM_LIST"));
     let list = list.unwrap();
     let ear = Reader::new();

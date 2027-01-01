@@ -6,7 +6,15 @@ Hukum is not signed yet, so Windows may show "Windows protected your PC". If you
 
 After the installation Hukum downloads its local AI by itself (3.1 GB on most PCs, less with little memory, more with a large graphics card). If you had Hukum before, only what is new is downloaded.
 
-**New in this version**
+**New in 0.3.6**
+- Hukum listens to the end. It sometimes stopped listening in the middle of a request, if it was not sure at once that it heard its name.
+- If the quick listener is in doubt, the words of the better one decide.
+- Adding an H Company key is simple: a name, the key, and below it which keys work.
+- The keys take turns, and if one fails, the next one goes on at once.
+- New installations: it listens for "Hukum", looks at the screen and does not answer with a voice. Private Mode is off, but nothing is sent before you agree for a service. Updates keep your settings.
+- After the first installation a note shows once how to add keys. Every message has an X.
+
+**New in 0.3.5**
 - A second local model, Holo3.1 0.8B by H Company, finds and clicks things on the screen. Hukum checks every step, and it runs on your PC.
 - Hukum follows your window while it works. It waits for pages that are still loading, and looks again if something changed.
 - It says "done" only if it did every part that it can check. Otherwise it tells you what is missing.
@@ -17,7 +25,7 @@ After the installation Hukum downloads its local AI by itself (3.1 GB on most PC
 **New since 0.3.0**
 - A second speech model reads what you say after "Hukum". In the tests, commands without any wrong word went from 63 % to 84 %.
 - Telugu and Hindi are out for now. English comes first, and they will return later.
-- H Company can have several keys of the same account.
+- H Company can have several keys. They take turns, and if one fails, the next one goes on.
 
 **New since 0.2**
 - It can see. Ask "what is on this screen", or say "click the red circle". The local AI looks at the picture, on your PC. A blue frame and an eye show when it looks.

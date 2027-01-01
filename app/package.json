@@ -1,7 +1,7 @@
 {
   "name": "hukum-app",
   "private": true,
-  "version": "0.3.5",
+  "version": "0.3.6",
   "scripts": {
     "build": "tsc && node copy.mjs",
     "tauri": "tauri"

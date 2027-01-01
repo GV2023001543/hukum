@@ -309,6 +309,12 @@ pub fn without_name(text: &str) -> Option<&str> {
         .map(|rest| rest.trim_matches(is_edge))
 }
 
+/// Does the text begin with the name, or with a part of it such as "Hukumu"?
+pub fn begins_with_name(text: &str) -> bool {
+    let start = text.trim_start_matches(is_edge).get(..4);
+    without_name(text).is_some() || start.is_some_and(|start| start.eq_ignore_ascii_case("huku"))
+}
+
 /// What the user wants, for speech in which the sound of the name was found.
 /// `None`: the text says that it was not the name.
 pub fn after_name(text: &str, sounded: Sounded) -> Option<&str> {

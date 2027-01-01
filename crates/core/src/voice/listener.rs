@@ -45,7 +45,8 @@ const THINKING: usize = steps(6000);
 const LONGEST: usize = steps(16_000);
 /// A pause after only the name.
 const ONLY_NAME: usize = steps(300);
-/// If there is no pause, the text is looked at after this time.
+/// If there is no pause, the text is looked at after this time, and again
+/// until it shows whether it was the name.
 const LOOK: usize = steps(1000);
 /// This much speech after the name counts as a request.
 const REQUEST: usize = steps(200);
@@ -403,7 +404,8 @@ impl Listener {
         }
         // Perhaps it was not the name. Do not wait for a pause to find out.
         let sure = self.sounded == Some(Sounded::Surely);
-        if named && !sure && !self.offered && self.request_steps == LOOK {
+        // The first look can come in the middle of a word, so look again.
+        if named && !sure && !self.offered && self.request_steps.is_multiple_of(LOOK) {
             events.push(Event::Maybe(self.said()));
             return;
         }
