@@ -464,6 +464,7 @@ fn main() {
             services::services,
             services::set_service,
             services::save_key,
+            services::open_key_page,
             services::add_key,
             services::remove_key,
             services::test_key,

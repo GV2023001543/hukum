@@ -3,6 +3,7 @@
 
 use std::sync::mpsc::{self, Sender};
 
+use hukum_core::apps;
 use hukum_core::brain::accounts::{Book, Health, MAIN, new_account};
 use hukum_core::brain::services::{ALL, Checked, Id, Services, consent};
 use hukum_core::keys::{self, Key};
@@ -119,6 +120,13 @@ pub fn services(hukum: State<Hukum>) -> List {
         then: all.then,
         services: ALL.iter().map(|about| row(all, about.id)).collect(),
     }
+}
+
+/// In the browser. The page only names the service, never an address.
+#[tauri::command]
+pub fn open_key_page(id: Id) -> Reply<()> {
+    let link = id.key_link().ok_or("This service needs no key.")?;
+    apps::launch_url(&link).map_err(said)
 }
 
 /// Returns true if the old key was deleted, because it was for another address.

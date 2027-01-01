@@ -102,7 +102,7 @@ npx tauri build          # the app and its installer
 The installer is then in `target\release\bundle\nsis`. GitHub builds the
 releases in the same way, see
 [release.yml](.github/workflows/release.yml). To publish a version, change it in
-`app/src-tauri/tauri.conf.json`, commit, and push a tag such as `v0.3.3`.
+`app/src-tauri/tauri.conf.json`, commit, and push a tag such as `v0.3.4`.
 
 The command line tool alone needs only Rust and the C++ Build Tools:
 
@@ -178,18 +178,18 @@ first, change "Who works first".
 
 | Service | Usual model | Needs |
 |---|---|---|
-| H Company Holo | holo3-1-35b-a3b | a key |
-| Google Gemini | gemini-3.5-flash-lite | a key |
-| Groq | qwen/qwen3.8-27b | a key |
-| OpenAI | gpt-6.2-sol | a key |
-| Anthropic Claude | claude-opus-5-6 | a key |
-| OpenRouter | you choose | a key |
+| H Company Holo | holo3-1-35b-a3b | [a key](https://platform.hcompany.ai/?product=modelsapi) |
+| Google Gemini | gemini-3.5-flash-lite | [a key](https://aistudio.google.com/apikey) |
+| Groq | qwen/qwen3.8-27b | [a key](https://console.groq.com/keys) |
+| OpenAI | gpt-6.2-sol | [a key](https://platform.openai.com/api-keys) |
+| Anthropic Claude | claude-opus-5-6 | [a key](https://platform.claude.com/settings/keys) |
+| OpenRouter | you choose | [a key](https://openrouter.ai/settings/keys) |
 | Ollama | you choose | Ollama on this PC |
 | Other service | you choose | an address that works like OpenAI's |
 
 1. Open the service in Settings. Read what is sent to that company and agree.
    The consent is for this company only.
-2. Save your key. Windows Credential Manager keeps it. Hukum never shows it
+2. Click "Get a key", make one on that page, and save it here. Windows Credential Manager keeps it. Hukum never shows it
    again and never writes it anywhere else.
 3. Change the model if you want, and press Test. The test sends a made-up
    window and a made-up picture. It finds out whether the model answers in the

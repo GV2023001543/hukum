@@ -11,6 +11,7 @@
     "allow-services",
     "allow-set-service",
     "allow-save-key",
+    "allow-open-key-page",
     "allow-add-key",
     "allow-remove-key",
     "allow-test-key",

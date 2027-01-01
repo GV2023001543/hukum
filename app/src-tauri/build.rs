@@ -21,6 +21,7 @@ fn main() {
         "services",
         "set_service",
         "save_key",
+        "open_key_page",
         "add_key",
         "remove_key",
         "test_key",

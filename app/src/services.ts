@@ -114,6 +114,12 @@ function build(start: Service): HTMLElement {
   // Key
   const key = field(`API key of ${name}`, "password");
   const keyNote = make("p", "", "soft");
+  const getKey = button(`Get a key from ${start.company}`, () =>
+    void attempt("", () => invoke("open_key_page", { id }), () => "The page is open in your browser. Make a key there, copy it, and paste it here."),
+  );
+  getKey.className = "link";
+  getKey.setAttribute("role", "link");
+  getKey.title = `https://${start.key_page}`;
   const keyForm = form(() => {
     const value = key.value;
     key.value = "";
@@ -232,8 +238,9 @@ function build(start: Service): HTMLElement {
     agree.textContent = all.private ? "Agree and turn off Private Mode" : "Agree";
     keyForm.hidden = keyNote.hidden = !service.takes_key || !known;
     key.placeholder = service.has_key ? "A key is saved" : service.needs_key ? "Paste your key" : "Paste a key, if it needs one";
-    keyNote.textContent =
-      (service.key_page ? `Get a key at ${service.key_page}. ` : "") + "Windows Credential Manager keeps it, and Hukum never shows it again.";
+    const kept = "Windows Credential Manager keeps it, and Hukum never shows it again.";
+    const host = service.key_page.split("/")[0];
+    keyNote.replaceChildren(...(service.key_page ? [getKey, ` (${host}). `] : []), kept);
     more.hidden = service.keys.length === 0;
     keyList.replaceChildren(...service.keys.map((row) => keyLine(row, service.agreed && !all.private)));
     modelForm.hidden = last.hidden = testNote.hidden = !known;

@@ -34,7 +34,7 @@ pub struct About {
     pub base: &'static str,
     /// Empty: the user chooses.
     pub model: &'static str,
-    /// Where to get a key. Empty: it needs none.
+    /// Where to get a key, without https://. Empty: it needs none.
     pub key_page: &'static str,
     /// The name of the key in Windows Credential Manager.
     pub key_name: &'static str,
@@ -49,7 +49,7 @@ pub static ALL: [About; 8] = [
         company: "H Company",
         base: "https://api.hcompany.ai/v1/",
         model: "holo3-1-35b-a3b",
-        key_page: "platform.hcompany.ai",
+        key_page: "platform.hcompany.ai/?product=modelsapi",
         // Keys of earlier versions have this name.
         key_name: "H Company API key",
         data: "H Company says it does not store it.",
@@ -146,6 +146,12 @@ impl Id {
         ALL.iter()
             .find(|about| about.id == self)
             .expect("every service is in the list")
+    }
+
+    /// The page where the user makes a key.
+    pub fn key_link(self) -> Option<String> {
+        let page = self.about().key_page;
+        (!page.is_empty()).then(|| format!("https://{page}"))
     }
 
     /// Its key can be left out only here.
@@ -418,6 +424,9 @@ mod tests {
                 about.name
             );
             assert_eq!(about.id.needs_key(), !about.key_page.is_empty());
+            if let Some(link) = about.id.key_link() {
+                assert!(crate::commands::check_url(&link).is_ok(), "{link}");
+            }
         }
     }
 
