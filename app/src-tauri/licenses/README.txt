@@ -14,7 +14,7 @@ In the program:
   ONNX Runtime                MIT License             onnxruntime.txt
 
 Downloaded after the installation, from huggingface.co:
-  Qwen3.5                     Apache License 2.0      the text is in sherpa-onnx.txt
+  Qwen3.5 and Qwen3-ASR       Apache License 2.0      the text is in sherpa-onnx.txt
 
 The Rust and Tauri libraries are under the MIT License or the Apache
 License 2.0.

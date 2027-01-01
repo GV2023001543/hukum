@@ -18,7 +18,7 @@ Waiting between the scenes was cut.
 
 ## Install
 
-You need Windows 11 on a 64-bit Intel or AMD PC, about 2 GB of free space, a
+You need Windows 11 on a 64-bit Intel or AMD PC, about 3 GB of free space, a
 microphone for speaking, and the internet for the first start.
 
 1. Open the [latest release](https://github.com/GV2023001543/hukum/releases/latest)
@@ -40,9 +40,9 @@ Get-FileHash "$HOME\Downloads\Hukum_*_x64-setup.exe"
 
 To update, install the new version over the old one. Your settings stay.
 
-The local AI has two files, one for words and one for pictures. Hukum chooses
+The local AI has parts for words, for listening and for pictures. Hukum chooses
 them for your memory and graphics card, see [Local AI](#local-ai-screen-and-voice).
-On most PCs that is 1.6 GB. The window shows how much space they need and how
+On most PCs that is 2.3 GB. The window shows how much space they need and how
 much is free. Hukum checks the files and starts the AI, and from then on it starts together with Hukum. A lost
 connection or a restart does not matter, the download goes on. You can cancel
 it, and repair or delete the files in Settings. Hukum was tested on one PC, with
@@ -102,7 +102,7 @@ npx tauri build          # the app and its installer
 The installer is then in `target\release\bundle\nsis`. GitHub builds the
 releases in the same way, see
 [release.yml](.github/workflows/release.yml). To publish a version, change it in
-`app/src-tauri/tauri.conf.json`, commit, and push a tag such as `v0.3.1`.
+`app/src-tauri/tauri.conf.json`, commit, and push a tag such as `v0.3.2`.
 
 The command line tool alone needs only Rust and the C++ Build Tools:
 
@@ -159,7 +159,15 @@ In 51 of 60 pictures of real apps and websites the 2B model found the right plac
 
 **The voice.** Listening costs about 3 % of one processor core. Sound is never
 saved and never leaves your PC. Hukum understands English. Other languages may
-come later.
+come later. Two speech models work together: a quick one finds the name, and a
+better one (Qwen3-ASR, on the processor, about 1.3 GB of memory) reads what comes
+after it. It needs about half a second. PCs with less than 7 GB of memory only
+use the quick one.
+
+| Requests without any wrong word | Quick one alone | Both |
+|---|---|---|
+| 180 commands for Hukum, computer voices, British and Indian | 63 % | 84 % |
+| 300 requests by real people, with the name put before them | 39 % | 52 % |
 
 ## AI services
 

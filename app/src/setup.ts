@@ -1,6 +1,6 @@
 import { find, invoke, words } from "./common.js";
 import { Orb } from "./orb.js";
-import { showModels, type Local, type Model } from "./models.js";
+import { room, showModels, type Local, type Model } from "./models.js";
 
 interface Settings { wake: boolean; speak: boolean }
 
@@ -14,19 +14,19 @@ const left = (): Model[] => models.filter((model) => !model.ready);
 const busy = (): boolean => models.some((model) => model.busy);
 const done = (): boolean => models.length > 0 && left().length === 0 && !busy();
 
-/** Hukum works with the first file. The second one gives it eyes. */
+/** Hukum works with the first file. The others give it better ears, and eyes. */
 const works = (): boolean => models[0]?.ready === true;
 
 function shown(): void {
   orb.set(busy() ? "working" : "idle");
-  find("title").textContent = done() ? (local?.ready ? "Hukum is ready" : local?.problem ? "The AI did not start" : "Almost ready") : works() ? "Hukum works already" : busy() ? "Hukum is getting its AI" : "Hukum needs two files, once";
+  find("title").textContent = done() ? (local?.ready ? "Hukum is ready" : local?.problem ? "The AI did not start" : "Almost ready") : works() ? "Hukum works already" : busy() ? "Hukum is getting its AI" : "Hukum needs its AI, once";
   find("about").textContent = done() && !local?.ready
     ? local?.text ?? "The AI starts now. That takes a few seconds."
     : done()
     ? "Say “Hukum” and then what you want, such as: Hukum, open Notepad."
     : works()
-    ? "Say “Hukum” and then what you want. With the second file it can also see the screen."
-    : "They stay on this PC and come from huggingface.co. The download sends nothing about you.";
+    ? "Say “Hukum” and then what you want. With the other files it hears better and can see the screen."
+    : `It stays on this PC and comes from huggingface.co. The download sends nothing about you. ${room(models)}`;
   find("hint").textContent = busy()
     ? "You can close this window. The download goes on, also after a restart."
     : left().some((model) => model.problem) ? "Hukum tries again by itself." : "";

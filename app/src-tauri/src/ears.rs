@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hukum_core::intent::Sounded;
+use hukum_core::voice::better::{self, Reading};
 use hukum_core::voice::chime::{self, Chime};
-use hukum_core::voice::{self, Ear, Event, Listener, Mic, Mouth, Start};
+use hukum_core::voice::{self, Ear, Event, Listener, Mic, Mouth, Said, Start};
 use hukum_core::{apps, log, window};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -19,6 +20,8 @@ use crate::{Hukum, Reply, lock, said, stage};
 const PAUSE: Duration = Duration::from_secs(3);
 /// The picture of the voice does not need more.
 const FRAME: Duration = Duration::from_millis(50);
+/// For the better text of a request. Then the quick one has to do.
+const BETTER: Duration = Duration::from_millis(2500);
 
 pub enum Order {
     /// Listen for the name.
@@ -335,7 +338,9 @@ fn recognize(app: &AppHandle, sounds: &Receiver<Sound>, valid: &AtomicU64, order
     let mut tongues = spoken();
     let mut ear = Ear::new(&voice::folder(), &tongues);
     // The text of an early piece, and how long that piece was.
-    let mut ready: Option<(u64, usize, String)> = None;
+    let mut ready: Option<(u64, usize, Said)> = None;
+    // The better text of a piece that may be the last one.
+    let mut coming: Option<(u64, usize, Reading)> = None;
     while let Ok(next) = sounds.recv() {
         if next.request < valid.load(SeqCst) {
             continue;
@@ -344,7 +349,7 @@ fn recognize(app: &AppHandle, sounds: &Receiver<Sound>, valid: &AtomicU64, order
         let apps = apps::known().unwrap_or_default();
         let names: Vec<&str> = apps.iter().map(|app| app.name.as_str()).collect();
         // The user said nothing more since then.
-        let same = |ready: &(u64, usize, String)| ready.0 == next.request && ready.1 == length;
+        let same = |ready: &(u64, usize, Said)| ready.0 == next.request && ready.1 == length;
         let text = match ready.take_if(|ready| same(ready)) {
             Some((_, _, text)) if !next.early => Ok(text),
             _ => {
@@ -363,18 +368,48 @@ fn recognize(app: &AppHandle, sounds: &Receiver<Sound>, valid: &AtomicU64, order
         if next.request < valid.load(SeqCst) {
             continue;
         }
+        let is_clear = |text: &str| voice::is_clear(text, &names);
+        // "Stop" and "volume up" are certain already, and should be quick.
+        let is_done =
+            |rest: &str| rest.is_empty() || rest.split_whitespace().count() <= 2 && is_clear(rest);
+        let hearing = &app.state::<Hukum>().hearing;
+        let better = |said: &Said, rest: &str| {
+            (
+                next.request,
+                length,
+                better::read(hearing, &next.sound, said, rest),
+            )
+        };
         match text {
-            Ok(text) if next.early => {
-                let rest = next.start.rest(&text);
+            Ok(said) if next.early => {
+                let rest = next.start.rest(&said.text);
                 let _ = orders.send(Order::Text(Text {
                     request: next.request,
                     start: next.start,
                     named: rest.is_some(),
                     whole: rest.is_some_and(|rest| voice::is_whole(rest, &names)),
                 }));
-                ready = Some((next.request, length, text));
+                // The user may have finished, so this saves time.
+                coming = rest
+                    .filter(|rest| !is_done(rest))
+                    .map(|rest| better(&said, rest));
+                ready = Some((next.request, length, said));
             }
-            Ok(text) => crate::heard(app, next.start.rest(&text)),
+            Ok(said) => {
+                let rest = next.start.rest(&said.text);
+                let text = rest.filter(|rest| !is_done(rest)).and_then(|rest| {
+                    let (.., reading) = coming
+                        .take()
+                        .filter(|(request, size, _)| *request == next.request && *size == length)
+                        .unwrap_or_else(|| better(&said, rest));
+                    let text = reading.text(BETTER)?;
+                    Some(voice::agree(rest, &text, &is_clear))
+                });
+                if next.request < valid.load(SeqCst) {
+                    continue;
+                }
+                crate::heard(app, text.as_deref().or(rest));
+            }
             Err(_) if next.early || next.start.is_open() => {
                 if !next.early {
                     crate::calm(app, "");

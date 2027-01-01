@@ -1,4 +1,4 @@
-//! The two files of the local AI, its words and its eyes: get them, check
+//! The files of the local AI, its words, its eyes and its ears: get them, check
 //! them, repair them, delete them. They come by themselves right after the
 //! installation, and a lost connection is tried again, until the user says no.
 
@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use hukum_core::engine;
-use hukum_core::models::{self, Model};
+use hukum_core::engine::{self, Engine};
+use hukum_core::models::{self, HEARING, Model};
 use hukum_core::types::Result;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -15,7 +15,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::{Hukum, Reply, lock, said, stage};
 
 pub struct Item {
-    model: &'static Model,
+    /// The ears have two files, but that is nothing the user has to know.
+    files: Vec<&'static Model>,
     busy: AtomicBool,
     checking: AtomicBool,
     cancel: AtomicBool,
@@ -23,31 +24,57 @@ pub struct Item {
     problem: Mutex<String>,
 }
 
-/// First the words, because Hukum already works with them, then the eyes.
+impl Item {
+    fn is_ready(&self) -> bool {
+        self.files.iter().all(|file| file.is_ready())
+    }
+
+    fn size(&self) -> u64 {
+        self.files.iter().map(|file| file.size).sum()
+    }
+
+    fn here(&self) -> u64 {
+        self.files.iter().map(|file| file.received()).sum()
+    }
+}
+
+/// First the words, because Hukum already works with them, then the ears and
+/// the eyes.
 #[derive(Clone)]
-pub struct Downloads(Arc<[Item; 2]>);
+pub struct Downloads(Arc<[Item]>);
 
 /// Before a failed download is tried again.
 const AGAIN: Duration = Duration::from_secs(45);
 
 impl Default for Downloads {
     fn default() -> Self {
-        let item = |model: &'static Model| Item {
-            model,
-            busy: AtomicBool::new(false),
-            checking: AtomicBool::new(false),
-            cancel: AtomicBool::new(false),
-            received: AtomicU64::new(model.received()),
-            problem: Mutex::default(),
+        let item = |files: Vec<&'static Model>| {
+            let item = Item {
+                files,
+                busy: AtomicBool::new(false),
+                checking: AtomicBool::new(false),
+                cancel: AtomicBool::new(false),
+                received: AtomicU64::new(0),
+                problem: Mutex::default(),
+            };
+            item.received.store(item.here(), SeqCst);
+            item
         };
         let wanted = models::wanted();
-        Self(Arc::new([item(&wanted.ai), item(&wanted.eyes)]))
+        let mut all = vec![item(vec![&wanted.ai])];
+        if models::wants_hearing() {
+            all.push(item(vec![&HEARING.ai, &HEARING.eyes]));
+        }
+        all.push(item(vec![&wanted.eyes]));
+        Self(all.into())
     }
 }
 
 #[derive(Clone, Serialize)]
 pub struct Shown {
     id: usize,
+    /// What it is for: "ai", "ears" or "eyes".
+    part: &'static str,
     /// Which model fits this computer.
     title: &'static str,
     /// Where it goes, and the free space there.
@@ -65,7 +92,7 @@ pub struct Shown {
 
 impl Downloads {
     pub fn is_complete(&self) -> bool {
-        self.0.iter().all(|item| item.model.is_ready())
+        self.0.iter().all(|item| item.is_ready())
     }
 
     fn shown(&self) -> Vec<Shown> {
@@ -74,7 +101,7 @@ impl Downloads {
             .iter()
             .enumerate()
             .map(|(id, item)| {
-                let ready = item.model.is_ready();
+                let ready = item.is_ready();
                 let cannot = match engine::check_computer() {
                     Err(error) if !ready => said(error),
                     _ => String::new(),
@@ -82,11 +109,16 @@ impl Downloads {
                 let problem = lock(&item.problem).clone();
                 Shown {
                     id,
-                    title: item.model.title,
+                    part: match item.files[0].name {
+                        "local AI" => "ai",
+                        "ears" => "ears",
+                        _ => "eyes",
+                    },
+                    title: item.files[0].title,
                     drive: drive.clone(),
                     free,
-                    needs: item.model.needs(),
-                    size: item.model.size,
+                    needs: item.files.iter().map(|file| file.needs()).sum(),
+                    size: item.size(),
                     received: item.received.load(SeqCst),
                     ready,
                     busy: item.busy.load(SeqCst),
@@ -117,7 +149,7 @@ impl Downloads {
                 }
                 // One after the other, or both would be slow.
                 let busy = all.0.iter().any(|item| item.busy.load(SeqCst));
-                let missing = all.0.iter().position(|item| !item.model.is_ready());
+                let missing = all.0.iter().position(|item| !item.is_ready());
                 if let Some(id) = missing
                     && wanted
                     && !busy
@@ -129,7 +161,7 @@ impl Downloads {
                 while Instant::now() < next {
                     std::thread::sleep(Duration::from_secs(1));
                     // The next file does not have to wait.
-                    if missing.is_some_and(|id| all.0[id].model.is_ready()) {
+                    if missing.is_some_and(|id| all.0[id].is_ready()) {
                         break;
                     }
                 }
@@ -161,11 +193,12 @@ impl Downloads {
             {
                 *lock(&item.problem) = said(error);
             }
-            item.received.store(item.model.received(), SeqCst);
+            item.received.store(item.here(), SeqCst);
             item.checking.store(false, SeqCst);
             item.busy.store(false, SeqCst);
             all.tell(&app);
             app.state::<Hukum>().engine.try_again();
+            app.state::<Hukum>().hearing.try_again();
             stage::tell(&app, "changed", ());
         });
         Ok(())
@@ -175,17 +208,22 @@ impl Downloads {
 fn get(item: &Item, tell: &dyn Fn()) -> Result<()> {
     engine::check_computer()?;
     let mut last = Instant::now();
-    item.model.download(&item.cancel, &mut |bytes| {
-        item.received.store(bytes, SeqCst);
-        // At the end comes the check, which takes a few seconds.
-        let checking = bytes >= item.model.size;
-        if checking != item.checking.swap(checking, SeqCst)
-            || last.elapsed() > Duration::from_millis(200)
-        {
-            last = Instant::now();
-            tell();
-        }
-    })
+    let mut before = 0;
+    for file in &item.files {
+        file.download(&item.cancel, &mut |bytes| {
+            item.received.store(before + bytes, SeqCst);
+            // At the end comes the check, which takes a few seconds.
+            let checking = bytes >= file.size;
+            if checking != item.checking.swap(checking, SeqCst)
+                || last.elapsed() > Duration::from_millis(200)
+            {
+                last = Instant::now();
+                tell();
+            }
+        })?;
+        before += file.size;
+    }
+    Ok(())
 }
 
 // ----- What the pages ask for -----
@@ -212,32 +250,41 @@ pub fn model_cancel(hukum: State<Hukum>, id: usize) {
 /// Check the whole file, and get it again if it is damaged.
 #[tauri::command]
 pub fn model_repair(app: AppHandle, hukum: State<Hukum>, id: usize) -> Reply<()> {
-    let engine = Arc::clone(&hukum.engine);
+    let engines = [Arc::clone(&hukum.engine), Arc::clone(&hukum.hearing)];
     hukum.downloads.work(&app, id, move |item, tell| {
         item.checking.store(true, SeqCst);
         tell();
-        if item.model.is_intact() {
+        let broken: Vec<_> = item.files.iter().filter(|f| !f.is_intact()).collect();
+        if broken.is_empty() {
             return Ok(());
         }
-        engine.set_wanted(false);
-        let result = item.model.delete().and_then(|()| get(item, tell));
-        engine.set_wanted(true);
-        result
+        rest(&engines, || {
+            broken.iter().try_for_each(|file| file.delete())?;
+            get(item, tell)
+        })
     })
 }
 
 #[tauri::command]
 pub fn model_delete(app: AppHandle, hukum: State<Hukum>, id: usize) -> Reply<()> {
     let _ = hukum.change(|choices| choices.get_models = false);
-    let engine = Arc::clone(&hukum.engine);
+    let engines = [Arc::clone(&hukum.engine), Arc::clone(&hukum.hearing)];
     hukum.downloads.work(&app, id, move |item, _| {
-        engine.set_wanted(false);
-        let result = item.model.delete();
-        // Not an older one instead. The user wants the room.
-        models::remove_others();
-        engine.set_wanted(true);
-        result
+        rest(&engines, || {
+            let result = item.files.iter().try_for_each(|file| file.delete());
+            // Not an older one instead. The user wants the room.
+            models::remove_others();
+            result
+        })
     })
+}
+
+/// While the engines are off, their files can be changed.
+fn rest<T>(engines: &[Arc<Engine>], work: impl FnOnce() -> T) -> T {
+    engines.iter().for_each(|engine| engine.set_wanted(false));
+    let result = work();
+    engines.iter().for_each(|engine| engine.set_wanted(true));
+    result
 }
 
 /// The setup window was closed with its button.

@@ -85,7 +85,10 @@ impl Reader {
     }
 
     fn read(&self, sound: &[f32], start: Start) -> String {
-        self.0.recognize(sound, start, &APPS).unwrap_or_default()
+        self.0
+            .recognize(sound, start, &APPS)
+            .unwrap_or_default()
+            .text
     }
 }
 
@@ -780,7 +783,8 @@ fn recordings() {
         let (language, request) = (line[1], line[2]);
         let speech = wav(line[0].as_ref());
         let mut hiss = Hiss(17, [0.0; 3]);
-        let mut sound = hiss.room(1.0, 0.002);
+        // Hukum listens all the time. The name finder needs 2 seconds to begin.
+        let mut sound = hiss.room(3.0, 0.002);
         sound.extend(hiss.over(&speech, 0.6, 0.002));
         let end = sound.len();
         sound.extend(hiss.room(2.0, 0.002));
@@ -894,5 +898,144 @@ fn scores() {
                 listener.levels_now()
             );
         }
+    }
+}
+
+/// Where requests get lost: the best score of the name finder, and what the
+/// speech model reads in the whole recording. Same list as `recordings`.
+#[test]
+#[ignore = "needs a list of recordings"]
+fn where_it_breaks() {
+    use hukum_core::voice::name::NameFinder;
+    let list = std::fs::read_to_string(std::env::var("HUKUM_LIST").expect("HUKUM_LIST"));
+    let list = list.unwrap();
+    let files: Vec<Vec<&str>> = list.lines().map(|l| l.split('\t').collect()).collect();
+    let out = std::sync::Mutex::new(Vec::new());
+    with_all(files, |ear, line| {
+        let speech = wav(line[0].as_ref());
+        let mut hiss = Hiss(17, [0.0; 3]);
+        let mut sound = hiss.room(2.0, 0.002);
+        sound.extend(hiss.over(&speech, 0.6, 0.002));
+        sound.extend(hiss.room(0.6, 0.002));
+        let mut finder = NameFinder::new(&voice_files()).unwrap();
+        let scores = sound.chunks(1280).filter_map(|p| finder.feed(p));
+        let best = scores.fold(0.0, f32::max);
+        let text = ear.read(
+            &sound[RATE as usize * 3 / 2..],
+            Start::Name(Sounded::Perhaps),
+        );
+        let plain = ear.read(&sound[RATE as usize * 3 / 2..], Start::Button);
+        let row = format!(
+            "{}\t{}\t{best:.3}\t{text}\t{plain}\t{}",
+            line[1], line[2], line[0]
+        );
+        // HUKUM_CUTS: what comes after the name, for another speech model.
+        if let Ok(folder) = std::env::var("HUKUM_CUTS") {
+            let from = &sound[RATE as usize * 3 / 2..];
+            let early = std::env::var("HUKUM_EARLY").map_or(0.3, |n| n.parse().unwrap());
+            let start = Start::Name(Sounded::Surely);
+            let said = ear.0.recognize(from, start, &APPS).unwrap_or_default();
+            let begin = start.rest(&said.text).and_then(|rest| said.start_of(rest));
+            let begin = begin.map_or(0, |at| ((at - early).max(0.0) * RATE as f32) as usize);
+            let name = line[0].rsplit(['/', '\\']).next().unwrap();
+            let data = from[begin.min(from.len())..]
+                .iter()
+                .flat_map(|s| ((s * 32767.0) as i16).to_le_bytes());
+            let data: Vec<u8> = data.collect();
+            let size = data.len() as u32;
+            let mut file = Vec::from(*b"RIFF");
+            file.extend((size + 36).to_le_bytes());
+            file.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data");
+            file.extend(size.to_le_bytes());
+            file.extend(data);
+            std::fs::write(PathBuf::from(folder).join(name), file).unwrap();
+        }
+        out.lock().unwrap().push(row);
+    });
+    let out = out.into_inner().unwrap().join("\n");
+    std::fs::write(std::env::var("HUKUM_OUT").unwrap(), out).unwrap();
+}
+
+/// Joins the texts of both speech models. HUKUM_BOTH has lines of file, kind,
+/// request, text of the quick model with the name, text of the better one.
+#[test]
+#[ignore = "needs a file with texts"]
+fn two_models() {
+    let all = std::fs::read_to_string(std::env::var("HUKUM_BOTH").unwrap()).unwrap();
+    let rows = all.lines().map(|line| {
+        let part: Vec<&str> = line.split('\t').collect();
+        let quick = Start::Name(Sounded::Surely)
+            .rest(part[3])
+            .unwrap_or(part[3]);
+        let clear = |text: &str| hukum_core::tongue::is_clear(text, &APPS);
+        let text = hukum_core::voice::agree(quick, part[4], &clear);
+        format!("{}\t{}\t{text}", part[1], part[2])
+    });
+    let rows: Vec<String> = rows.collect();
+    std::fs::write(std::env::var("HUKUM_OUT").unwrap(), rows.join("\n")).unwrap();
+}
+
+/// Both speech models together, as in the app. Same list as `recordings`,
+/// where the requests begin with the name.
+#[test]
+#[ignore = "needs the downloaded speech model and a list of recordings"]
+fn better_words() {
+    use hukum_core::engine::{Engine, State};
+    use hukum_core::voice::{agree, better};
+    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../app/src-tauri/engine");
+    let engine = Engine::start_hearing(
+        folder,
+        hukum_core::models::hearing,
+        Box::new(better::warm_up),
+    );
+    let engine = std::sync::Arc::new(engine);
+    let start = Instant::now();
+    while engine.status().state != State::Ready {
+        assert!(
+            start.elapsed() < Duration::from_secs(40),
+            "{:?}",
+            engine.status()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    println!("  ready after {:.1} s", start.elapsed().as_secs_f32());
+    let list = std::fs::read_to_string(std::env::var("HUKUM_LIST").expect("HUKUM_LIST"));
+    let list = list.unwrap();
+    let ear = Reader::new();
+    let (mut rows, mut times, mut pairs) = (Vec::new(), Vec::new(), Vec::new());
+    for line in list.lines() {
+        let line: Vec<&str> = line.split('\t').collect();
+        let mut hiss = Hiss(17, [0.0; 3]);
+        let mut sound = hiss.room(0.5, 0.002);
+        sound.extend(hiss.over(&wav(line[0].as_ref()), 0.6, 0.002));
+        sound.extend(hiss.room(0.5, 0.002));
+        let begin = Start::Name(Sounded::Surely);
+        let said = ear.0.recognize(&sound, begin, &APPS).unwrap_or_default();
+        let clear = |text: &str| hukum_core::voice::is_clear(text, &APPS);
+        let Some(rest) = begin.rest(&said.text) else {
+            rows.push(format!("{}\t{}\t", line[1], line[2]));
+            continue;
+        };
+        let start = Instant::now();
+        let text = better::read(&engine, &sound, &said, rest).text(Duration::from_secs(5));
+        times.push(start.elapsed());
+        let heard = text.as_deref().unwrap_or_default();
+        let (kind, wanted) = (line[1], line[2]);
+        pairs.push(format!("x\t{kind}\t{wanted}\tHukum, {rest}\t{heard}"));
+        let text = text.map_or(rest.to_string(), |text| agree(rest, &text, &clear));
+        rows.push(format!("{}\t{}\t{text}", line[1], line[2]));
+    }
+    times.sort();
+    println!(
+        "  median {:.0?}, 95 % {:.0?}, slowest {:.0?}, memory {} MB",
+        times[times.len() / 2],
+        times[times.len() * 95 / 100],
+        times.last().unwrap(),
+        engine.status().memory
+    );
+    std::fs::write(std::env::var("HUKUM_OUT").unwrap(), rows.join("\n")).unwrap();
+    // For `two_models`, which is much quicker.
+    if let Ok(file) = std::env::var("HUKUM_PAIRS") {
+        std::fs::write(file, pairs.join("\n")).unwrap();
     }
 }

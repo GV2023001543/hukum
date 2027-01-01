@@ -101,6 +101,39 @@ pub static SMALL: Set = Set {
     },
 };
 
+/// Hears more words right than the speech model inside the installer. Measured
+/// with 300 real requests: 52 % without any mistake instead of 39 %. The name
+/// "Hukum" is the work of the other one.
+pub static HEARING: Set = Set {
+    ai: Model {
+        name: "ears",
+        title: "Qwen3-ASR 0.6B",
+        file: "Qwen3-ASR-0.6B-Q4_K_M.gguf",
+        url: "https://huggingface.co/mradermacher/Qwen3-ASR-0.6B-GGUF/resolve/39c0af5b4099296b922e9b61db2fce4317fe2d35/Qwen3-ASR-0.6B.Q4_K_M.gguf",
+        size: 484_216_288,
+        sha256: "40d27969c614b4492f330baa41fcc8d00e25264aebbe3f16eaf5e4bd5af35cd5",
+    },
+    eyes: Model {
+        name: "ears",
+        title: "Qwen3-ASR 0.6B",
+        file: "Qwen3-ASR-0.6B-sound-Q8_0.gguf",
+        url: "https://huggingface.co/mradermacher/Qwen3-ASR-0.6B-GGUF/resolve/39c0af5b4099296b922e9b61db2fce4317fe2d35/Qwen3-ASR-0.6B.mmproj-Q8_0.gguf",
+        size: 214_392_608,
+        sha256: "0138afe958883431cffc177cbb24b2ec2f2f56c2766d2cf7f02157d707b684ad",
+    },
+};
+
+/// It needs about 1 GB besides everything else.
+pub fn wants_hearing() -> bool {
+    engine::total_memory() >= 7_000_000_000
+}
+
+/// For the engine that hears: both files or nothing.
+pub fn hearing() -> Option<&'static Set> {
+    let ready = HEARING.ai.is_ready() && HEARING.eyes.is_ready();
+    (ready && wants_hearing()).then_some(&HEARING)
+}
+
 /// The best one first.
 static ALL: [&Set; 3] = [&LARGE, &NORMAL, &SMALL];
 

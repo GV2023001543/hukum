@@ -21,7 +21,7 @@ use hukum_core::brain::local;
 use hukum_core::engine::Engine;
 use hukum_core::privacy::{Choices, Gate};
 use hukum_core::types::{Error, Result};
-use hukum_core::voice::Mouth;
+use hukum_core::voice::{Mouth, better};
 use hukum_core::{intent, log, models, stop, tongue, window};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -46,6 +46,8 @@ struct Hukum {
     never_ask: Arc<AtomicBool>,
     may_look: Arc<AtomicBool>,
     engine: Arc<Engine>,
+    /// For the words after the name.
+    hearing: Arc<Engine>,
     waiting: Arc<Waiting>,
     worker: Worker,
     ears: Ears,
@@ -355,6 +357,11 @@ fn set_up(app: &AppHandle) -> tauri::Result<()> {
         models::usable,
         Box::new(local::warm_up),
     ));
+    let hearing = Arc::new(Engine::start_hearing(
+        Engine::folder(),
+        models::hearing,
+        Box::new(better::warm_up),
+    ));
     let downloads = Downloads::default();
     let needs_setup = !downloads.is_complete() && !choices.setup_seen;
     let (hotkey, wake) = (choices.hotkey.clone(), choices.wake);
@@ -375,6 +382,7 @@ fn set_up(app: &AppHandle) -> tauri::Result<()> {
         never_ask,
         may_look,
         engine,
+        hearing,
         waiting,
         mouth,
         downloads,

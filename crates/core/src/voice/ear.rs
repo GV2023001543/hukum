@@ -64,6 +64,23 @@ const TELUGU: (&[&str], f32) = (
     1.0,
 );
 
+/// What was said, and when each word began.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Said {
+    pub text: String,
+    /// In seconds. Empty if it is not known.
+    starts: Vec<f32>,
+}
+
+impl Said {
+    /// When did the last part of the text begin?
+    pub fn start_of(&self, rest: &str) -> Option<f32> {
+        let count = rest.split_whitespace().count();
+        let first = self.starts.len().checked_sub(count)?;
+        self.starts.get(first).copied()
+    }
+}
+
 /// The speech model of one language. `None` is English.
 struct Pack(Option<Tongue>, Models);
 
@@ -79,7 +96,7 @@ impl Pack {
         Some(Self(tongue, models))
     }
 
-    fn read(&self, sound: &[f32], start: Start) -> Option<String> {
+    fn read(&self, sound: &[f32], start: Start) -> Option<Said> {
         let (names, (words, more)): (&[&str], _) = match self.0 {
             None => (&["Hukum", "Hukum,"], ENGLISH),
             Some(Tongue::Hindi) => (&["हुकुम"], HINDI),
@@ -100,8 +117,16 @@ impl Pack {
         };
         let code = self.0.map_or("en", Tongue::code);
         let done = self.1.decode(sound, code, DEFAULT_BEAM, &expected).ok()?;
-        let words: Vec<String> = done.into_iter().map(|word| word.text).collect();
-        Some(tidy(&words.join(" ")))
+        let words: Vec<&str> = done.iter().map(|word| word.text.as_str()).collect();
+        let text = tidy(&words.join(" "));
+        // Notes and repeated sentences were taken out: then the times are of
+        // other words.
+        let same = text.split_whitespace().count() == words.len();
+        let starts = done.iter().filter(|_| same).map(|word| word.start);
+        Some(Said {
+            starts: starts.collect(),
+            text,
+        })
     }
 }
 
@@ -145,12 +170,15 @@ impl Ear {
 
     /// 16 kHz mono sound to text, in the letters of its language. `apps` are
     /// the names in the Start menu.
-    pub fn recognize(&self, sound: &[f32], start: Start, apps: &[&str]) -> Result<String> {
+    pub fn recognize(&self, sound: &[f32], start: Start, apps: &[&str]) -> Result<Said> {
         let sound = &sound[..sound.len().min(LONGEST)];
-        let read = |tongue: Option<Tongue>| {
+        let mut all_read = Vec::new();
+        let mut read = |tongue: Option<Tongue>| {
             let pack = self.others.iter().find(|pack| pack.0 == tongue);
-            let text = pack.unwrap_or(&self.english).read(sound, start);
-            text.unwrap_or_default()
+            let said = pack.unwrap_or(&self.english).read(sound, start);
+            let said = said.unwrap_or_default();
+            all_read.push(said.clone());
+            said.text
         };
         let text = match &self.finder {
             Some(finder) if !self.others.is_empty() => {
@@ -170,7 +198,11 @@ impl Ear {
         if text.is_empty() {
             return Err(Error::failed("I did not understand that. Say it again."));
         }
-        Ok(text)
+        let known = all_read.into_iter().find(|said| said.text == text);
+        Ok(known.unwrap_or(Said {
+            text,
+            starts: Vec::new(),
+        }))
     }
 }
 
@@ -203,6 +235,18 @@ fn tidy(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_request_begins_after_the_name() {
+        let said = Said {
+            text: "Hukum, open my notes".into(),
+            starts: vec![0.5, 1.1, 1.4, 1.6],
+        };
+        assert_eq!(said.start_of("open my notes"), Some(1.1));
+        assert_eq!(said.start_of(""), None);
+        assert_eq!(said.start_of("more words than that, much more"), None);
+        assert_eq!(Said::default().start_of("open"), None);
+    }
 
     #[test]
     fn sentences_become_commands() {

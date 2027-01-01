@@ -79,6 +79,11 @@ pub fn engine(what: &'static str) {
     tracing::info!(target: TARGET, what, "local AI");
 }
 
+/// The engine for speech.
+pub fn hearing(what: &'static str) {
+    tracing::info!(target: TARGET, what, "ears");
+}
+
 pub fn voice(what: &'static str) {
     tracing::info!(target: TARGET, what, "voice");
 }

@@ -573,6 +573,6 @@ English has to become more accurate. They were in version 0.3.0. The code is
 | Words in pictures | Text recognition of Windows |
 | Speech or not | Silero VAD |
 | Name | openWakeWord's general parts and an own last part, see voice-training |
-| Speech to text | TinyASR, English pack, inside the installer |
+| Speech to text | TinyASR, English pack, inside the installer: the name, and a first text. Qwen3-ASR 0.6B in an own llama.cpp engine on the processor: the words after the name. `voice/agree.rs` joins them |
 | Speaking | Voices of Windows. Off until the user turns it on |
 | Glass | Windows composition behind the page |

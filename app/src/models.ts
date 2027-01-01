@@ -1,17 +1,18 @@
 import { find, invoke, listen, make } from "./common.js";
 
 export interface Model {
-  id: number; title: string; drive: string; free: number; needs: number; size: number; received: number; ready: boolean; busy: boolean; checking: boolean; problem: string;
+  id: number; part: string; title: string; drive: string; free: number; needs: number; size: number; received: number; ready: boolean; busy: boolean; checking: boolean; problem: string;
 }
 /** The program that runs the file. */
 export interface Local {
   text: string; ready: boolean; title: string; sees: boolean; memory: number; on_graphics_card: boolean; restarts: number; problem: boolean;
 }
 
-const ABOUT: [name: string, text: string][] = [
-  ["AI on this PC", "Understands you and answers simple questions, also without internet."],
-  ["Its eyes", "Let it see what is on the screen, also in apps that do not say what they show."],
-];
+const ABOUT: Record<string, [name: string, text: string]> = {
+  ai: ["AI on this PC", "Understands you and answers simple questions, also without internet."],
+  ears: ["Its ears", "Let it understand more of what you say."],
+  eyes: ["Its eyes", "Let it see what is on the screen, also in apps that do not say what they show."],
+};
 const mb = (bytes: number): string =>
   bytes >= 1e10 ? `${Math.round(bytes / 1e9)} GB` : bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${Math.round(bytes / 1e6)} MB`;
 
@@ -20,6 +21,15 @@ function state(model: Model): string {
   if (model.busy) return `${mb(model.received)} of ${mb(model.size)}`;
   if (model.ready) return "Ready";
   return model.received > 0 ? `${mb(model.received)} of ${mb(model.size)} is here` : mb(model.size);
+}
+
+/** For all files that are not here yet. */
+export function room(models: Model[]): string {
+  const left = models.filter((model) => !model.ready);
+  const [first] = left;
+  if (!first) return "";
+  const size = left.reduce((sum, model) => sum + model.size - model.received, 0);
+  return `${mb(size)} to go. Drive ${first.drive.replace(":", "")} has ${mb(first.free)} free.`;
 }
 
 /** How much room it takes, before and after. */
@@ -43,11 +53,14 @@ export function showModels(place: string, full: boolean, changed: (models: Model
 }
 
 function one(model: Model, full: boolean): HTMLElement {
-  const [name, about] = ABOUT[model.id] ?? ["", ""];
+  const [name, about] = ABOUT[model.part] ?? ["", ""];
   const box = make("div", "", model.ready ? "model ready" : "model");
   const line = make("div", "", "line");
   line.append(make("b", `${name} (${model.title})`), make("span", state(model), "soft state"));
-  box.append(line, make("p", about, "soft"), make("p", space(model), model.needs > model.free ? "bad" : "soft"));
+  box.append(line, make("p", about, "soft"));
+  // The setup window shows the room for all files together.
+  const tight = !model.ready && model.needs > model.free;
+  if (full || tight) box.append(make("p", space(model), tight ? "bad" : "soft"));
   if (!model.ready || model.busy) {
     const progress = make("progress") as HTMLProgressElement;
     progress.max = model.size;

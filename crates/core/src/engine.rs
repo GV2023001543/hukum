@@ -171,6 +171,17 @@ impl Inner {
 struct Shared {
     inner: Mutex<Inner>,
     changed: Condvar,
+    work: Work,
+}
+
+/// What an engine is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Work {
+    /// Requests, answers and pictures.
+    Think,
+    /// Speech to text, always on the processor. Seen on a card with 4 GB: if
+    /// both are on it, the engine stops.
+    Hear,
 }
 
 impl Shared {
@@ -183,7 +194,7 @@ impl Shared {
     fn set(&self, state: State) {
         let mut inner = self.lock();
         if inner.status.state != state {
-            log::engine(match state {
+            let word = match state {
                 State::Off => "off",
                 State::Missing => "model missing",
                 State::Starting => "starting",
@@ -192,7 +203,11 @@ impl Shared {
                 State::LowMemory => "low memory",
                 State::Damaged => "model damaged",
                 State::Failed(_) => "failed",
-            });
+            };
+            match self.work {
+                Work::Think => log::engine(word),
+                Work::Hear => log::hearing(word),
+            }
             inner.status.state = state;
             self.changed.notify_all();
         }
@@ -226,6 +241,11 @@ impl Engine {
         Self::start_with(folder, pick, warm_up, IDLE, power)
     }
 
+    /// The engine for speech. `pick` gives a model that hears.
+    pub fn start_hearing(folder: PathBuf, pick: Pick, warm_up: WarmUp) -> Self {
+        Self::launch(folder, pick, warm_up, IDLE, power, Work::Hear)
+    }
+
     /// Tests use another time and pretend to be on battery.
     pub fn start_with(
         folder: PathBuf,
@@ -234,7 +254,19 @@ impl Engine {
         idle: Duration,
         power: fn() -> Power,
     ) -> Self {
+        Self::launch(folder, pick, warm_up, idle, power, Work::Think)
+    }
+
+    fn launch(
+        folder: PathBuf,
+        pick: Pick,
+        warm_up: WarmUp,
+        idle: Duration,
+        power: fn() -> Power,
+        work: Work,
+    ) -> Self {
         let shared = Arc::new(Shared {
+            work,
             inner: Mutex::new(Inner {
                 status: Status {
                     state: State::Off,
@@ -452,7 +484,8 @@ impl Supervisor {
     /// Works until something ends it. Returns how long to wait then.
     fn start(&mut self, files: Files) -> Duration {
         let saving = (self.power)().saving;
-        let place = if self.card_crashes >= 2 || saving {
+        let hears = self.shared.work == Work::Hear;
+        let place = if self.card_crashes >= 2 || saving || hears {
             place("", files)
         } else {
             place(&cards(&self.exe), files)
@@ -585,10 +618,10 @@ impl Supervisor {
             // Sorting requests, pictures, and the rest. Each kind keeps its
             // own beginning in memory.
             // Translating is the fourth.
-            .args(if tongue::OFFERED {
-                ["--parallel", "4", "--ctx-size", "32768"]
-            } else {
-                ["--parallel", "3", "--ctx-size", "24576"]
+            .args(match self.shared.work {
+                Work::Hear => ["--parallel", "1", "--ctx-size", "2048"],
+                Work::Think if tongue::OFFERED => ["--parallel", "4", "--ctx-size", "32768"],
+                Work::Think => ["--parallel", "3", "--ctx-size", "24576"],
             })
             .args(["--reasoning", "off", "--cache-ram", "0"])
             .args(["--no-ui", "--no-slots", "--offline", "--log-disable"]);
@@ -612,7 +645,11 @@ impl Supervisor {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY)
+            .creation_flags(match self.shared.work {
+                // The user waits for it.
+                Work::Hear => CREATE_NO_WINDOW,
+                Work::Think => CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY,
+            })
             .spawn()
             .ok()?;
         let job = Job::with(&child);

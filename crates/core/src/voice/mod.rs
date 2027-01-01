@@ -6,6 +6,8 @@
 //! the last few seconds are kept. They only become text if they sounded like
 //! the name, to find out whether it really was the name.
 
+mod agree;
+pub mod better;
 pub mod chime;
 pub mod ear;
 pub mod listener;
@@ -16,7 +18,8 @@ mod net;
 
 use std::path::{Path, PathBuf};
 
-pub use ear::Ear;
+pub use agree::agree;
+pub use ear::{Ear, Said};
 pub use listener::{Event, Listener};
 pub use mic::Mic;
 pub use mouth::Mouth;
@@ -59,6 +62,11 @@ impl Start {
     pub fn is_open(self) -> bool {
         matches!(self, Self::Name(sounded) if sounded < Sounded::Surely)
     }
+}
+
+/// Is this certainly a whole command?
+pub fn is_clear(text: &str, apps: &[&str]) -> bool {
+    tongue::is_clear(text, apps)
 }
 
 /// Does the first text already show a whole request behind the name? After
