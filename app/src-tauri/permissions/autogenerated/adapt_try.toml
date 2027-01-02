@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-adapt-try"
+description = "Enables the adapt_try command without any pre-configured scope."
+commands.allow = ["adapt_try"]
+
+[[permission]]
+identifier = "deny-adapt-try"
+description = "Denies the adapt_try command without any pre-configured scope."
+commands.deny = ["adapt_try"]

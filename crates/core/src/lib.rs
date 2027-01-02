@@ -4,6 +4,7 @@
 #[cfg(not(windows))]
 compile_error!("Hukum only supports Windows 11 x64.");
 
+pub mod adapt;
 pub mod agent;
 pub mod apps;
 pub mod brain;
@@ -20,6 +21,7 @@ pub mod keys;
 pub mod limits;
 pub mod log;
 pub mod media;
+pub mod memory;
 pub mod models;
 pub mod ocr;
 pub mod privacy;

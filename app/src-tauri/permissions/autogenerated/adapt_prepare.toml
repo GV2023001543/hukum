@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-adapt-prepare"
+description = "Enables the adapt_prepare command without any pre-configured scope."
+commands.allow = ["adapt_prepare"]
+
+[[permission]]
+identifier = "deny-adapt-prepare"
+description = "Denies the adapt_prepare command without any pre-configured scope."
+commands.deny = ["adapt_prepare"]

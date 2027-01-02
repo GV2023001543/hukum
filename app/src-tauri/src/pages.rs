@@ -63,7 +63,7 @@ pub fn open_keys(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn run(app: AppHandle, hukum: State<Hukum>, text: String) -> Reply<()> {
+pub fn run(app: AppHandle, hukum: State<Hukum>, text: String, heard: Option<String>) -> Reply<()> {
     if text.trim().is_empty() {
         return Err("Type what you want, such as: open notepad".into());
     }
@@ -73,6 +73,7 @@ pub fn run(app: AppHandle, hukum: State<Hukum>, text: String) -> Reply<()> {
         text,
         target: stage::target(),
         by_voice: false,
+        heard,
     })?;
     crate::phase(&app, "working", "");
     Ok(())

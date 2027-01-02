@@ -167,6 +167,7 @@ pub fn appear(app: &AppHandle) {
 /// Nothing on the screen. Hukum is in the tray and still hears its name.
 pub fn hide(app: &AppHandle) {
     HIDDEN.store(true, SeqCst);
+    crate::frame::hide(app);
     rest(app);
     show(app, "bar", false);
 }

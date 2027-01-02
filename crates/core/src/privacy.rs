@@ -79,6 +79,16 @@ pub struct Choices {
     /// The AI service works first, and the AI on this PC only without it.
     #[serde(default)]
     pub cloud_first: bool,
+    /// Remember things about the user, on this computer only.
+    #[serde(default = "yes")]
+    pub memory: bool,
+    /// Also notice things, and not only keep what the user says.
+    #[serde(default = "yes")]
+    pub learning: bool,
+    /// Keep approved examples, to train a model on this computer with them.
+    /// Only the user turns this on.
+    #[serde(default)]
+    pub adapt: bool,
     /// What the user speaks besides English. `None` until they choose: then
     /// Windows knows it.
     #[serde(default)]
@@ -107,6 +117,9 @@ impl Default for Choices {
             never_ask: false,
             look: true,
             cloud_first: false,
+            memory: true,
+            learning: true,
+            adapt: false,
             languages: None,
         }
     }
@@ -146,10 +159,8 @@ impl Choices {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         let write = || -> std::io::Result<()> {
-            if let Some(folder) = path.parent() {
-                std::fs::create_dir_all(folder)?;
-            }
-            std::fs::write(path, serde_json::to_string(self)?)
+            let text = serde_json::to_string(self)?;
+            write_atomic(path, text.as_bytes())
         };
         write().map_err(|_| Error::failed("the setting could not be saved. Try again."))
     }
@@ -215,6 +226,30 @@ impl Gate {
     }
 }
 
+/// Write beside `path` and swap it in, so a crash never leaves half a file.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(folder) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(folder)?;
+    }
+    let mut name = path
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "missing file name"))?;
+    name.push(".tmp");
+    let temp = path.with_file_name(name);
+    let write = || -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+    })
+}
+
 /// The models are public files. Getting them sends nothing about the user, so
 /// it is allowed in Private Mode.
 pub(crate) fn may_download(url: &Url) -> bool {
@@ -249,7 +284,8 @@ mod tests {
     #[test]
     fn a_new_installation_has_the_wanted_settings() {
         let new = Choices::default();
-        assert!(new.wake && new.look && new.get_models);
+        assert!(new.wake && new.look && new.get_models && new.memory && new.learning);
+        assert!(!new.adapt, "training is only for who wants it");
         assert!(!new.speak && !new.private_mode && !new.never_ask && !new.setup_seen);
         // Private Mode is off, and still nothing leaves before the consent.
         for about in crate::brain::services::ALL.iter() {

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-adapt-use"
+description = "Enables the adapt_use command without any pre-configured scope."
+commands.allow = ["adapt_use"]
+
+[[permission]]
+identifier = "deny-adapt-use"
+description = "Denies the adapt_use command without any pre-configured scope."
+commands.deny = ["adapt_use"]

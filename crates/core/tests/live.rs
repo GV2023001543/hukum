@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use hukum_core::brain::{Brain, View};
 use hukum_core::commands::{WindowChange, parse};
 use hukum_core::prompt::{Prompt, Question, Status};
-use hukum_core::types::{Outcome, Snapshot, TaskState, WindowId, WindowInfo};
+use hukum_core::types::{Bounds, Outcome, Snapshot, TaskState, WindowId, WindowInfo};
 use hukum_core::{Agent, Error, Result, stop, window};
 
 /// Stands in for the user. Says yes only to the listed actions.
@@ -34,6 +34,8 @@ struct Script {
     answer: Option<String>,
     /// Also yes to actions that contain one of these.
     yes_to: Vec<&'static str>,
+    /// What Hukum marked for the user.
+    shown: Vec<Bounds>,
 }
 
 #[derive(Clone, Default)]
@@ -52,6 +54,9 @@ impl Prompt for Scripted {
 
     fn tell(&mut self, status: &Status) {
         println!("    {status:?}");
+        if let Status::Showing { place, .. } = status {
+            self.0.lock().unwrap().shown.push(*place);
+        }
     }
 
     fn ask(&mut self, question: &Question) -> Receiver<bool> {
@@ -1209,6 +1214,64 @@ fn goal_calculator() {
     live.finish();
 }
 
+/// What the user approved is done without the model the next time, and looked up
+/// again in the window each time.
+#[test]
+#[ignore = "takes over the screen"]
+fn known_ways() {
+    use hukum_core::memory::{Memories, seal::Seal, store::Kind, store::Store};
+    let mut live = calculator_window();
+    let store = Store::in_memory(Seal::of(b"live")).unwrap();
+    let memories = Memories::with(store);
+    live.agent.memories = memories.clone();
+    // A sentence with a longer number or "that" in it is never kept.
+    let goal = "work out 25 x 4 with these buttons";
+    let steps = ["Two", "Five", "Multiply by", "Four", "Equals"];
+    // Nothing in this sentence can be checked at the end, so Hukum says so.
+    let ended =
+        |result: &Result<Outcome>| matches!(result, Ok(Outcome::Done(_) | Outcome::Unconfirmed(_)));
+    for _ in 0..2 {
+        let (result, views) = live.goal(goal, steps.into_iter().map(click_on).collect());
+        live.check("the model does it", ended(&result));
+        live.check("one look per action", views.len() == steps.len() + 1);
+    }
+    live.check(
+        "without a proof it is not used",
+        memories.active(Kind::Way).is_empty(),
+    );
+    let way = memories.all().into_iter().find(|i| i.kind == Kind::Way);
+    live.check("the way is kept", way.is_some());
+    if let Some(way) = &way {
+        memories.accept(way.id).unwrap(); // "That's right."
+    }
+    live.done("click Clear");
+    let start = Instant::now();
+    let (result, views) = live.goal(goal, Vec::new());
+    println!(
+        "  again: {:?}, {} questions to the model",
+        start.elapsed(),
+        views.len()
+    );
+    live.check("it works again", ended(&result));
+    live.check("the steps need no model", views.len() <= 1);
+    live.sees("100");
+    // A button has another name now, as after an update of the app.
+    let Some(way) = way else {
+        return live.finish();
+    };
+    let mut old = way.steps.clone();
+    old[2] = "click Times sign".into();
+    memories.edit(way.id, &way.text, Some(old)).unwrap();
+    live.done("click Clear");
+    let rest = ["Multiply by", "Four", "Equals"];
+    let (result, views) = live.goal(goal, rest.into_iter().map(click_on).collect());
+    live.check("the model goes on", ended(&result));
+    live.check("only from there", (3..=5).contains(&views.len()));
+    live.sees("100");
+    live.check("nobody was asked", live.asked().is_empty());
+    live.finish();
+}
+
 /// A small window that nothing depends on. The process ends with the test.
 fn small_window() -> (Live, std::process::Child) {
     let mut child = None;
@@ -1601,6 +1664,92 @@ fn drawn_buttons() {
         let r = say(&mut t, question, true);
         let right = matches!(&r, Ok(Outcome::Answer(a)) if wanted.iter().any(|w| a.to_lowercase().contains(w)));
         t.check(question, right);
+    }
+    t.finish();
+}
+
+/// "Where is the Save button?" The place is marked, and nothing is clicked.
+#[test]
+#[ignore = "takes over the screen and needs the downloaded local AI"]
+fn guide() {
+    use hukum_core::agent::Brains;
+    let (_engine, mut local) = local_model();
+    let mut say = |t: &mut Live, text: &str, with_ai: bool| {
+        window::activate(t.id).unwrap();
+        t.user(|_| {});
+        let start = Instant::now();
+        let brains = Brains {
+            local: with_ai.then_some(&mut local as &mut dyn Brain),
+            ..Brains::default()
+        };
+        let result = t.agent.handle(text, Some(t.id), brains);
+        println!(
+            "  {text}  ({:.2} s)\n    => {result:?}",
+            start.elapsed().as_secs_f32()
+        );
+        t.rearm();
+        let shown = t.script.0.lock().unwrap().shown.clone();
+        (result, shown)
+    };
+    let mut t = calculator_window();
+    t.done("click Clear");
+    for (text, name) in [
+        ("where is the equals button?", "Equals"),
+        ("point to seven", "Seven"),
+        ("show me where the multiply by button is", "Multiply by"),
+        ("where do I click for memory store?", "Memory store"),
+    ] {
+        let before = t.snapshot();
+        let control = before.controls.iter().find(|c| c.name == name).unwrap();
+        let (x, y) = control.bounds.center();
+        let (r, shown) = say(&mut t, text, false);
+        let right = matches!(&r, Ok(Outcome::Answer(a)) if a.contains(name));
+        t.check(text, right && shown.len() == 1);
+        let exact = shown.iter().all(|place| {
+            place.contains(x, y) && place.area() < 2 * control.bounds.larger(4).area()
+        });
+        t.check("the mark is on it", exact);
+    }
+    t.sees("Display is 0");
+    let (r, shown) = say(&mut t, "where is the banana button?", false);
+    t.check(
+        "what is not there is not invented",
+        r.is_err() && shown.is_empty(),
+    );
+    t.finish();
+
+    let mut t = chrome_page("drawn.html");
+    let page = t.snapshot();
+    let page = page.controls.iter().find(|c| c.kind == "Document").unwrap();
+    let page = page.bounds;
+    let zoom = f64::from(window::dpi(t.id)) / 96.0;
+    let at = |x: f64, y: f64| (page.left + (x * zoom) as i32, page.top + (y * zoom) as i32);
+    let circle = at(f64::from(page.right - page.left) / zoom - 90.0, 60.0);
+    for (text, with_ai, (x, y)) in [
+        ("where is the Pay now button?", false, at(790.0, 424.0)),
+        ("where is the next song button", false, at(450.0, 424.0)),
+        (
+            "where do I click to stop the music?",
+            true,
+            at(290.0, 424.0),
+        ),
+        ("point to the red circle", true, circle),
+    ] {
+        let (r, shown) = say(&mut t, text, with_ai);
+        t.check(text, matches!(r, Ok(Outcome::Answer(_))));
+        let near = shown.iter().any(|place| place.larger(20).contains(x, y));
+        t.check("the mark is there", near && shown.len() == 1);
+    }
+    std::thread::sleep(Duration::from_millis(3300));
+    let title = window::title(t.id);
+    t.check("nothing was clicked", title.starts_with("Hukum drawn page"));
+    for text in [
+        "where is the banana button?",
+        "point to the green triangle",
+        "where do I click to print this page?",
+    ] {
+        let (r, shown) = say(&mut t, text, true);
+        t.check("no place is invented", r.is_err() && shown.is_empty());
     }
     t.finish();
 }

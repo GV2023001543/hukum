@@ -6,6 +6,16 @@ Hukum is not signed yet, so Windows may show "Windows protected your PC". If you
 
 After the installation Hukum downloads its local AI by itself (3.1 GB on most PCs, less with little memory, more with a large graphics card). If you had Hukum before, only what is new is downloaded.
 
+**New in 0.4.0**
+- Hukum remembers. "Remember that my manager is Priya", "my browser is Edge", "when I say art setup, open Notepad and Paint". A new answer replaces the old one.
+- It learns from corrections: "no, I meant Edge". If you open the bar after speaking, the words that it heard stand there to correct.
+- A task that worked twice, or that you approved with "that's right", is done the same way next time. Every button is looked up and checked again.
+- Settings has a new section, Memory & Learning: see, search, change and delete everything, or turn it off.
+- It shows you where to click. Ask "where is the Save button?" or "where do I click to turn on dark mode?" and a ring marks the place. Nothing is clicked.
+- "Scroll to the end of the page" goes to the end, "put the words see you on Friday into this document" types exactly that, and a plan that leaves out a page you named goes on to it.
+- "Open Wikipedia" brings the browser to the front, if Windows left it behind another window.
+- All memories stay on this PC, locked for your Windows account. Passwords, keys and card numbers are never remembered.
+
 **New in 0.3.7**
 - No more "Hukum paused. Continue?" after its own action. If a step closes the window, Hukum goes on or finishes. If another window comes to the front, it goes back to its own. It still asks if you use the mouse or keyboard meanwhile.
 
@@ -38,5 +48,6 @@ After the installation Hukum downloads its local AI by itself (3.1 GB on most PC
 **Good to know**
 - The local AI is small, and its answers can be wrong. The [test report](https://github.com/GV2023001543/hukum/blob/main/tests/report-2027-01-01.md) shows what works and what does not.
 - It was tested on one PC, and "Hukum" itself only with computer voices.
+- Showing where to click is new. If Hukum is only guessing the place, it says so. The last changes of 0.4.0 went through a part of the screen tests, not all of them.
 - Passwords, payments and terminals stay blocked.
 - `SHA256.txt` has the checksum of the installer.

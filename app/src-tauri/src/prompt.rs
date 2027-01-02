@@ -172,6 +172,9 @@ impl Prompt for AppPrompt {
             Status::Meant(english) => ("step", format!("\u{201c}{}\u{201d}", plain(english))),
             Status::Looking(place) => return frame::look_at(&self.app, *place),
             Status::Pointing(place) => return frame::show(&self.app, Mark::Point, *place),
+            Status::Showing { window, place } => {
+                return frame::point_out(&self.app, *window, *place);
+            }
         };
         stage::tell(
             &self.app,

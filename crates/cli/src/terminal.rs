@@ -127,7 +127,7 @@ impl Prompt for TerminalPrompt {
             }
             Status::Step(what) => println!("  -> {}", plain(what)),
             Status::Looking(_) => println!("  Taking a picture of the screen..."),
-            Status::Pointing(_) => {}
+            Status::Pointing(_) | Status::Showing { .. } => {}
             Status::Meant(english) => println!("  In English: {}", plain(english)),
         }
     }

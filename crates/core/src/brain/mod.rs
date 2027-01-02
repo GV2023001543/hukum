@@ -105,6 +105,9 @@ pub struct Talk {
     pub before: Vec<(String, String)>,
     /// More than one or two sentences are fine.
     pub long: bool,
+    /// What the user told Hukum earlier and what can help here. Only the AI on
+    /// this computer gets it.
+    pub known: Vec<String>,
 }
 
 /// A question about the screen, and what can be seen there.

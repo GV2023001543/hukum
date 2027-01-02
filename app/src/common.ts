@@ -31,6 +31,22 @@ export function make(tag: string, text = "", className = ""): HTMLElement {
 export const words = (error: unknown): string =>
   typeof error === "string" ? error : "Something went wrong. Try again.";
 
+/** Run a command and say how it went, next to its button. */
+export async function attempt(place: string, waiting: string, done: string, job: () => Promise<unknown>): Promise<boolean> {
+  const result = find(place);
+  result.className = "result";
+  result.textContent = waiting;
+  try {
+    await job();
+    result.textContent = done;
+    return true;
+  } catch (error) {
+    result.className = "result bad";
+    result.textContent = words(error);
+    return false;
+  }
+}
+
 /** What Hukum is doing now. */
 export interface Phase { kind: "idle" | "listening" | "recognizing" | "working" | "speaking"; text: string }
 

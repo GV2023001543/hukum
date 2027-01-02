@@ -146,6 +146,7 @@ Name matching:
 | type <text> | Never into password fields |
 | press <keys> | Allowed key combinations only |
 | scroll up / down | Target window |
+| scroll to the top / bottom | At once if the app can do that, otherwise with the wheel |
 | volume up / down / mute | Media keys |
 | minimize / maximize / close window | Target window only |
 | search <words> | Encoded search in the default browser |
@@ -333,6 +334,8 @@ User takeover:
   anything is sent, and a damaged settings file turns Private Mode on.
 - Show an icon whenever data is sent.
 - By default, never save screenshots, typed text or full commands.
+- Since version 0.4 Hukum may remember what section 22, "Memory and learning",
+  lists. The user can see, change and delete it, and turn it off.
 - History saves time, level used, action types, count and result.
 - Logs and diagnostic exports leave out keys, typed text and screenshots.
 - No usage tracking.
@@ -617,6 +620,93 @@ Asked for by the user on 1 January 2027. It replaces "no live video" of section
 - Only the last picture is kept, in memory. Nothing is saved, logged or sent.
   Blocked windows, such as terminals, are not watched, and "Look at the screen"
   in Settings turns this off too.
+
+### Showing where something is
+Asked for by the user on 2 January 2027, after Skydive by OpenAI, which can
+circle where to click. Code: `agent/guide.rs`, `frame.rs`.
+- "Where is the Save button?", "point to ...", "show me where ... is", "where do
+  I click to ..." and "how do I ... here" get a ring around the place and one
+  short sentence. Nothing is clicked, so nothing has to be approved.
+- First the names that Windows knows, then the words in the picture, then the
+  model that sees on this PC, and a service only if the user allows one. What a
+  model found is told as a guess: "I think it is ...". If something with another
+  name is at that place, it does not count: the small model likes to choose
+  something for everything.
+- Pictures with open menus can show other windows, so they stay on this PC.
+- A question that may be about something else, such as "where do I change the
+  language", only counts if something in the window really has that name.
+  "Where is Paris" is an ordinary question.
+- What is not there is not invented. If it is further up or down, Hukum says so.
+- The ring disappears after 8 seconds, with the next request, or when the
+  window moves, closes or loses the front.
+- Terminals and other blocked windows are not looked at for this either.
+
+### Memory and learning
+Asked for by the user on 1 January 2027. It replaces "not in v1: model training"
+of section 1 and "never save full commands" of section 15 only as far as this
+section says. Code: `memory/` in the core, `agent/learned.rs`, and the section
+"Memory & Learning" in Settings.
+
+What was there before, and stays: the last 3 questions in memory (`Turn`), the
+history without words (`history.rs`, SQLite), the settings file, the local
+models (Qwen3.5 thinks, Qwen3-ASR hears, Holo3.1 looks), and the checks of
+sections 10 and 14. Nothing of it is replaced, and no model is changed.
+
+Phases, each with its own tests:
+1. Store and short-term memory. `memory.db` (SQLite), locked with the Windows
+   account. Facts, preferences, names and words that the user tells. "Open it",
+   "do that again" and "continue".
+2. Earlier tasks and corrections. What was asked and how it went, without typed
+   text. "No, I meant Edge" is done and learned.
+3. Workflows. "Open my development environment": Hukum asks once what belongs to
+   it. Steps are saved as commands in words, and checked again each time.
+4. Learning in the background. Repeated apps become a suggestion, old guesses
+   fade, double entries are joined. Only while the PC has time for it.
+5. Settings: see, search, change and delete everything.
+6. Model adaptation, optional and off: approved examples, a check of the PC, a
+   comparison with the original, versions and the way back.
+
+Problems found before coding, and what was decided:
+- The example opens PowerShell, but terminals are blocked (section 14). Safety
+  comes first: the workflow opens the other apps and says what was left out.
+- Telugu and Hindi are put off, but mixed commands should get better. Hukum
+  learns such a sentence from the user's own correction, also for other apps.
+  The built-in Telugu and Hindi stay off.
+- Telling Qwen3-ASR the expected words made it worse (58 % to 52 % right). So
+  learned words correct its text afterwards. The speech model does not change.
+- After a restart nothing goes on by itself (section 13). "Continue" still
+  works for some hours, because then the user asks for it.
+
+Rules:
+- Everything stays on this PC. No memory is ever part of a request to a service.
+- Passwords, keys, codes and card numbers are refused, also if the user asks.
+  Health, money, official numbers, contact details and beliefs need a click.
+- Only the user's own words, names of apps and Hukum's own results are learned.
+  Never text from the screen, a web page or a model's answer. One exception: the
+  names of the buttons that Hukum pressed in a task that worked.
+- Steps that worked twice in the same way are tried first the next time. If the
+  end could not be checked, they wait until the user says "that's right". Every
+  step is looked up again in the open window and checked. No place on the screen
+  and no picture is ever saved. If a step does not fit any more, the model looks
+  again and the old way is not used until it worked again.
+- Earlier requests are kept for 90 days, without typed text. After 14 days equal
+  ones become one.
+- A fact that Hukum finds in a question is only a suggestion until the user says
+  yes.
+- If the user opens the bar after speaking, the words that were heard stand there.
+  A corrected word is learned if the request then works.
+- The local AI gets what was remembered, if it fits the request. Then no service
+  goes on with that request.
+- No embeddings and no vector database: similar words find the memory among at
+  most some hundreds, without another model in memory.
+- Hukum does not train. It writes the approved examples into a file, compares a
+  finished adapter with the original, and can always go back. The script is in
+  `adaptation/` and was not run yet: the graphics card here has 4 GB, and the 2B
+  model needs 6. Unsloth advises against QLoRA for Qwen3.5.
+- A memory is information. It cannot change a setting, a permission or a risk.
+- What the user says replaces what Hukum noticed. A newer memory about the same
+  thing replaces the older one.
+- If the memory does not work, everything else still does.
 
 ### Telugu and Hindi (later)
 Asked for by the user on 31 December 2026, and put off on 1 January 2027: first

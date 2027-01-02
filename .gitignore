@@ -7,3 +7,4 @@ app/src-tauri/gen/
 
 app/src-tauri/engine/
 app/src-tauri/voice/
+.playwright-mcp/

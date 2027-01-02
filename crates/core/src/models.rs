@@ -506,7 +506,7 @@ fn part_of(path: &Path) -> PathBuf {
     path.with_extension("part")
 }
 
-fn hash_file(path: &Path) -> String {
+pub(crate) fn hash_file(path: &Path) -> String {
     let mut hash = Sha256::new();
     let Ok(mut file) = std::fs::File::open(path) else {
         return String::new();

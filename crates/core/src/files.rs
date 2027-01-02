@@ -73,7 +73,8 @@ pub fn create_folder(path: &Path) -> Result<()> {
     })
 }
 
-/// Find one document by the name the user said.
+/// Find one document by the name the user said, or a folder with exactly this
+/// name if there is no such document.
 pub fn find(name: &str, place: Option<Folder>) -> Result<PathBuf> {
     let places = match place {
         Some(place) => vec![place],
@@ -98,7 +99,7 @@ fn find_in(name: &str, roots: &[PathBuf]) -> Result<PathBuf> {
     // "budget 2026" also finds "Budget_2026.xlsx".
     let simple = |text: &str| router::normalize(&text.replace(['_', '-'], " "));
     let wanted = simple(name);
-    let (mut exact, mut close) = (Vec::new(), Vec::new());
+    let (mut exact, mut close, mut folders) = (Vec::new(), Vec::new(), Vec::new());
     let (mut waiting, mut seen) = (Vec::new(), 0);
     waiting.extend(roots.iter().map(|root| (root.clone(), 0)));
     let end = Instant::now() + SEARCH_LIMIT;
@@ -117,6 +118,10 @@ fn find_in(name: &str, roots: &[PathBuf]) -> Result<PathBuf> {
             };
             if kind.is_dir() {
                 let skip = file.starts_with('.') || file == "node_modules" || file == "target";
+                // Windows gives names with such an ending a life of their own.
+                if !skip && !file.contains('{') && simple(&file) == wanted {
+                    folders.push(entry.path());
+                }
                 if depth + 1 < MAX_DEPTH && !skip {
                     waiting.push((entry.path(), depth + 1));
                 }
@@ -131,7 +136,11 @@ fn find_in(name: &str, roots: &[PathBuf]) -> Result<PathBuf> {
             }
         }
     }
-    let mut found = if exact.is_empty() { close } else { exact };
+    let mut found = match (exact.is_empty(), folders.len()) {
+        (false, _) => exact,
+        (true, 1) => folders,
+        (true, _) => close,
+    };
     match found.len() {
         0 => Err(Error::failed(format!(
             "I found no document called \"{name}\" in Downloads, Documents or on the Desktop."
@@ -215,6 +224,12 @@ mod tests {
         for name in ["notes.exe", r"..\notes.txt", "C:/x.txt"] {
             assert!(matches!(find(name), Err(Error::Refused(_))), "{name}");
         }
+        // A folder opens by its exact name, and only if no document has that name.
+        std::fs::create_dir_all(root.join("Holiday Plans")).unwrap();
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        assert!(find("holiday plans").unwrap().ends_with("Holiday Plans"));
+        assert!(find("holiday").is_err());
+        assert!(find("notes").unwrap().ends_with("notes.txt"));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

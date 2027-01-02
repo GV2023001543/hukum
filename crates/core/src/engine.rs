@@ -23,6 +23,7 @@ use windows::Win32::System::ProcessStatus::{
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
+use crate::adapt;
 use crate::brain::net::Net;
 use crate::keys::Key;
 use crate::log;
@@ -103,6 +104,8 @@ pub struct Status {
     /// Restarts after a crash since Hukum started.
     pub restarts: u32,
     pub pid: Option<u32>,
+    /// It works with an adapter of the user.
+    pub adapted: bool,
 }
 
 /// How well it can look at pictures.
@@ -143,6 +146,8 @@ impl Connection {
 
 /// The files to work with. A better model can arrive while another one works.
 pub type Pick = fn() -> Option<&'static Set>;
+/// The adapter for the model with this title, see adapt.rs.
+type Adapter = Box<dyn Fn(&str) -> Option<PathBuf> + Send>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Files {
@@ -265,17 +270,41 @@ pub struct Engine {
 impl Engine {
     /// `folder` holds the server program.
     pub fn start(folder: PathBuf, pick: Pick, warm_up: WarmUp) -> Self {
-        Self::start_with(folder, pick, warm_up, IDLE, power)
+        let adapter = Box::new(adapt::active);
+        Self::launch(folder, pick, warm_up, IDLE, power, (Work::Think, adapter))
+    }
+
+    /// Only to compare an adapter with the original model.
+    pub(crate) fn start_to_compare(folder: PathBuf, pick: Pick, adapter: Option<PathBuf>) -> Self {
+        let work = (
+            Work::Think,
+            Box::new(move |_: &str| adapter.clone()) as Adapter,
+        );
+        Self::launch(folder, pick, adapt::warm_up(), IDLE, power, work)
     }
 
     /// The engine for speech. `pick` gives a model that hears.
     pub fn start_hearing(folder: PathBuf, pick: Pick, warm_up: WarmUp) -> Self {
-        Self::launch(folder, pick, warm_up, IDLE, power, Work::Hear)
+        Self::launch(
+            folder,
+            pick,
+            warm_up,
+            IDLE,
+            power,
+            (Work::Hear, no_adapter()),
+        )
     }
 
     /// The engine for the screen. `pick` gives a model that sees.
     pub fn start_seeing(folder: PathBuf, pick: Pick, warm_up: WarmUp) -> Self {
-        Self::launch(folder, pick, warm_up, IDLE, power, Work::See)
+        Self::launch(
+            folder,
+            pick,
+            warm_up,
+            IDLE,
+            power,
+            (Work::See, no_adapter()),
+        )
     }
 
     /// Tests use another time and pretend to be on battery.
@@ -286,7 +315,14 @@ impl Engine {
         idle: Duration,
         power: fn() -> Power,
     ) -> Self {
-        Self::launch(folder, pick, warm_up, idle, power, Work::Think)
+        Self::launch(
+            folder,
+            pick,
+            warm_up,
+            idle,
+            power,
+            (Work::Think, no_adapter()),
+        )
     }
 
     fn launch(
@@ -295,7 +331,7 @@ impl Engine {
         warm_up: WarmUp,
         idle: Duration,
         power: fn() -> Power,
-        work: Work,
+        (work, adapter): (Work, Adapter),
     ) -> Self {
         let shared = Arc::new(Shared {
             work,
@@ -308,6 +344,7 @@ impl Engine {
                     memory: 0,
                     restarts: 0,
                     pid: None,
+                    adapted: false,
                 },
                 connection: None,
                 wanted: true,
@@ -332,6 +369,8 @@ impl Engine {
                     card_crashes: 0,
                     idle,
                     power,
+                    adapter,
+                    bad_adapter: false,
                 }
                 .run();
             })
@@ -470,6 +509,13 @@ struct Supervisor {
     card_crashes: usize,
     idle: Duration,
     power: fn() -> Power,
+    adapter: Adapter,
+    /// The model did not start with it, so the original one works alone.
+    bad_adapter: bool,
+}
+
+fn no_adapter() -> Adapter {
+    Box::new(|_| None)
 }
 
 enum End {
@@ -541,7 +587,11 @@ impl Supervisor {
             return Duration::from_secs(10);
         }
         match self.run_once(files, &place, saving, turn) {
-            End::Asked => Duration::ZERO,
+            End::Asked => {
+                // The user may have chosen another adapter.
+                self.bad_adapter = false;
+                Duration::ZERO
+            }
             End::Idle => {
                 self.shared.set(State::Resting);
                 Duration::ZERO
@@ -606,7 +656,9 @@ impl Supervisor {
     ) -> End {
         self.shared.set(State::Starting);
         self.shared.lock().needed = false;
-        let Some((mut child, connection)) = self.launch(files, place) else {
+        let adapter = (self.adapter)(files.set.ai.title).filter(|_| !self.bad_adapter);
+        let started = self.launch(files, place, adapter.as_deref());
+        let Some((mut child, connection)) = started else {
             return End::Crashed;
         };
         let on_card = place.card.is_some();
@@ -616,6 +668,7 @@ impl Supervisor {
             inner.status.sees = files.eyes;
             inner.status.on_graphics_card = on_card;
             inner.status.pid = Some(child.id());
+            inner.status.adapted = adapter.is_some();
         }
         let loaded = self.load(&mut child, &connection);
         drop(turn);
@@ -642,7 +695,10 @@ impl Supervisor {
         }
         let _ = child.kill();
         let _ = child.wait();
-        if matches!(end, End::Crashed) {
+        if matches!(end, End::Crashed) && adapter.is_some() {
+            log::engine("does not work with the adapter, going on without it");
+            self.bad_adapter = true;
+        } else if matches!(end, End::Crashed) {
             self.card_crashes += usize::from(on_card);
         }
         end
@@ -668,7 +724,12 @@ impl Supervisor {
         End::Crashed
     }
 
-    fn launch(&self, files: Files, place: &Place) -> Option<(Child, Connection)> {
+    fn launch(
+        &self,
+        files: Files,
+        place: &Place,
+        adapter: Option<&Path>,
+    ) -> Option<(Child, Connection)> {
         let secret = random_key()?;
         // Ask Windows for a free port.
         let port = std::net::TcpListener::bind(("127.0.0.1", 0))
@@ -704,6 +765,9 @@ impl Supervisor {
             Some(card) => command.args(["--device", card, "--gpu-layers", "99"]),
             None => command.args(["--device", "none"]),
         };
+        if let Some(adapter) = adapter {
+            command.arg("--lora").arg(adapter);
+        }
         if files.eyes {
             command.arg("--mmproj").arg(files.set.eyes.path().ok()?);
             if place.slow_eyes {
@@ -905,6 +969,12 @@ pub struct Power {
     pub on_battery: bool,
     /// The battery saver of Windows is on.
     pub saving: bool,
+}
+
+/// On battery, or Windows saves energy. Work that can wait should wait.
+pub fn saves_power() -> bool {
+    let power = power();
+    power.on_battery || power.saving
 }
 
 fn power() -> Power {

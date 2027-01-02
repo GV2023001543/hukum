@@ -156,7 +156,7 @@ const NEARLY: &[&str] = &[
 const NEARLY_ENDS: &[&str] = &[
     "whom", "him", "come", "um", "them", "on", "up", "who", "hm", "ham", "am", "in",
 ];
-const STARTS: &[&str] = &[
+pub(crate) const STARTS: &[&str] = &[
     "open",
     "close",
     "start",
@@ -207,6 +207,10 @@ const STARTS: &[&str] = &[
     "read",
     "send",
     "help",
+    "remember",
+    "forget",
+    "don't forget",
+    "when i say",
 ];
 
 /// Commands that are rare in ordinary talk. Questions are not.
@@ -948,6 +952,80 @@ fn scroll(text: &str) -> Option<Direction> {
     }
 }
 
+/// "Scroll all the way down to the end of this page".
+fn scroll_to_end(text: &str) -> Option<Direction> {
+    const AROUND: &[&str] = &[
+        "scroll", "go", "jump", "move", "back", "up", "down", "all", "way", "right", "to", "the",
+        "very", "of", "this", "page", "document", "list", "window", "website", "site", "file",
+    ];
+    let mut words: Vec<&str> = text.split(' ').collect();
+    let whole = ["page", "document", "list", "website", "site"];
+    let moves = words[0] == "scroll"
+        || (["go", "jump", "move"].contains(&words[0]) && words.iter().any(|w| whole.contains(w)));
+    let ends = ["end", "bottom", "top", "start", "beginning"];
+    let at = words.iter().position(|word| ends.contains(word))?;
+    let end = words.remove(at);
+    if !moves || !words.contains(&"to") || !words.iter().all(|word| AROUND.contains(word)) {
+        return None;
+    }
+    Some(match end {
+        "end" | "bottom" => Direction::Down,
+        _ => Direction::Up,
+    })
+}
+
+/// "Put the words see you on Friday into this document": the user says that
+/// it is a text, and where it ends.
+fn words_to_type(text: &str) -> Option<&str> {
+    let rest = after_any(text, &["put", "write", "type", "enter", "insert", "add"])?;
+    let rest = after_any(
+        rest,
+        &[
+            "the words",
+            "the word",
+            "the text",
+            "the sentence",
+            "the line",
+        ],
+    )?;
+    let rest = [
+        "document", "page", "note", "file", "text", "editor", "window",
+    ]
+    .iter()
+    .find_map(|place| before(rest, place))?;
+    let rest = ["this", "the", "my"].iter().find_map(|w| before(rest, w))?;
+    let rest = ["into", "in", "to", "on"]
+        .iter()
+        .find_map(|w| before(rest, w))?;
+    let words = rest.trim_matches(is_edge);
+    (!words.is_empty()).then_some(words)
+}
+
+/// "Look at the Storage page" and "go to the View tab": the name of a part of
+/// the open app.
+pub fn part_of_app(text: &str) -> Option<&str> {
+    let rest = after_any(
+        clean(text),
+        &[
+            "look at",
+            "go to",
+            "go into",
+            "open",
+            "show me",
+            "show",
+            "take me to",
+            "see",
+            "switch to",
+            "visit",
+        ],
+    )?;
+    let name = ["page", "tab", "section"]
+        .iter()
+        .find_map(|part| before(rest, part))?;
+    let name = no_article(name.trim());
+    (!name.is_empty() && name.split(' ').count() <= 4).then_some(name)
+}
+
 /// Fixed phrases without a name in them.
 fn fixed(text: &str) -> Option<Command> {
     let keys = |keys| parse_keys(keys).ok().map(Command::Press);
@@ -1073,6 +1151,12 @@ pub fn phrase(text: &str, app_exists: AppExists) -> Option<Command> {
     }
     if let Some(direction) = scroll(&words) {
         return Some(Command::Scroll(direction));
+    }
+    if let Some(direction) = scroll_to_end(&words) {
+        return Some(Command::ScrollToEnd(direction));
+    }
+    if let Some(words) = words_to_type(text) {
+        return Some(Command::Type(words.into()));
     }
     if run_project(text) {
         return Some(Command::RunProject);
@@ -1810,6 +1894,18 @@ fn after_reason(text: &str, app_exists: AppExists) -> Option<Command> {
     })
 }
 
+/// For commands that are about a thing with a name.
+fn verb_of(command: &Command) -> Option<&'static str> {
+    match command {
+        Command::OpenApp(_)
+        | Command::OpenFolder(_)
+        | Command::OpenSettings(_)
+        | Command::OpenUrl(_) => Some("open"),
+        Command::CloseApp(_) => Some("close"),
+        _ => None,
+    }
+}
+
 /// The commands the fixed rules are sure about.
 pub fn sure(text: &str, app_exists: AppExists) -> Option<Vec<Command>> {
     if let Some(command) = after_reason(text, app_exists) {
@@ -1824,12 +1920,25 @@ pub fn sure(text: &str, app_exists: AppExists) -> Option<Vec<Command>> {
     {
         return whole.map(|command| vec![command]);
     }
+    let one = |part: &str| {
+        let command = match known(part, app_exists)? {
+            Command::OpenApp(name) if !app_exists(&name) => {
+                // An unknown name in the middle is not a sure thing.
+                Command::OpenUrl(site(&name)?.1.to_string())
+            }
+            other => other,
+        };
+        Some(command)
+    };
+    // "Open Notepad and Chrome": the verb is for both.
+    let mut verb = None;
     let list = sequence(text, &mut |part| {
-        known(part, app_exists).filter(|c| match c {
-            // An unknown name in the middle is not a sure thing.
-            Command::OpenApp(name) => app_exists(name),
-            _ => true,
-        })
+        let found = one(part).or_else(|| {
+            let verb = verb.filter(|_| part.split_whitespace().count() <= 4)?;
+            one(&format!("{verb} {part}")).filter(|c| verb_of(c) == Some(verb))
+        });
+        verb = found.as_ref().and_then(verb_of);
+        found
     });
     if let Some(list) = list {
         // "search cats and dogs" has one command.
@@ -2362,9 +2471,9 @@ pub fn plan(
     }
 
     let several = has_second_verb(text);
-    let from_memory = is_question(text) && whole.label == "web_search" && !is_about_now(text);
+    let look_back = is_question(text) && whole.label == "web_search" && !is_about_now(text);
     if !several
-        && !from_memory
+        && !look_back
         && let Some(command) = labelled(&whole, text, app_exists)
         && !(is_question(text) && !matches!(command, Command::Search(_)))
     {
@@ -2778,6 +2887,22 @@ mod tests {
             ("turn the sound off", Command::Volume(Volume::Mute)),
             ("unmute", Command::Volume(Volume::Unmute)),
             ("scroll down a little", Command::Scroll(Direction::Down)),
+            (
+                "scroll down to the end of the page",
+                Command::ScrollToEnd(Direction::Down),
+            ),
+            (
+                "scroll to the bottom",
+                Command::ScrollToEnd(Direction::Down),
+            ),
+            (
+                "go back to the top of this page",
+                Command::ScrollToEnd(Direction::Up),
+            ),
+            (
+                "put the words see you on Friday into this document",
+                Command::Type("see you on Friday".into()),
+            ),
             ("go up the page", Command::Scroll(Direction::Up)),
             (
                 "minimize this window",
@@ -3171,8 +3296,43 @@ mod tests {
     }
 
     #[test]
+    fn one_verb_can_be_for_several_things() {
+        assert_eq!(
+            commands("open Notepad, Spotify and VS Code"),
+            [app("Notepad"), app("Spotify"), app("VS Code")]
+        );
+        assert_eq!(
+            commands("open Notepad and the downloads folder and mute"),
+            [
+                app("Notepad"),
+                Command::OpenFolder(Folder::Downloads),
+                Command::Volume(Volume::Mute)
+            ]
+        );
+        assert_eq!(
+            commands("close Notepad and Spotify"),
+            [
+                Command::CloseApp("Notepad".into()),
+                Command::CloseApp("Spotify".into())
+            ]
+        );
+        // A website that is no app.
+        assert_eq!(
+            commands("open Notepad and GitHub"),
+            [
+                app("Notepad"),
+                Command::OpenUrl(site("github").unwrap().1.into())
+            ]
+        );
+    }
+
+    #[test]
     fn real_work_is_never_a_sure_command() {
         for text in [
+            "open notepad and a new document",
+            "open notepad and blender",
+            "open notepad and write a poem about spotify",
+            "close notepad and the deal with ravi",
             "open excel, make a budget table for january and save it as budget.xlsx",
             "open wikipedia, find the population of france and write it in notepad",
             "who wrote romeo and juliet",
@@ -3282,5 +3442,27 @@ mod tests {
             alone("open notepad"),
             Plan::Commands { sure: true, .. }
         ));
+    }
+
+    /// Seen in a test: only these words are in the text, and nothing else is
+    /// taken for a text or for the end of a page.
+    #[test]
+    fn a_text_and_the_end_of_a_page_are_only_what_the_user_called_so() {
+        for text in [
+            "jump down to the end using the link",
+            "go to the top",
+            "scroll to the comments",
+            "put Chennai into the box for the city",
+            "write the text for a birthday card",
+            "add the word urgent to the title",
+        ] {
+            let found = phrase(text, &|_| false);
+            let typed = matches!(found, Some(Command::Type(_) | Command::ScrollToEnd(_)));
+            assert!(!typed, "{text}: {found:?}");
+        }
+        assert_eq!(part_of_app("look at the Storage page"), Some("Storage"));
+        assert_eq!(part_of_app("go to the View tab"), Some("View"));
+        assert_eq!(part_of_app("look at the cats"), None);
+        assert_eq!(part_of_app("open a new file"), None);
     }
 }

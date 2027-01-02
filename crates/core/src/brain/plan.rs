@@ -151,6 +151,19 @@ pub fn format() -> Value {
     })
 }
 
+/// Everything that the model reads before it plans this request. The training
+/// in adapt.rs uses the same, or it would teach something else.
+pub fn messages(request: &str) -> Vec<Value> {
+    let message = |role: &str, text: &str| json!({"role": role, "content": text});
+    let mut all = vec![message("system", SYSTEM)];
+    for (request, steps) in EXAMPLES {
+        all.push(message("user", request));
+        all.push(message("assistant", &example(steps)));
+    }
+    all.push(message("user", request));
+    all
+}
+
 /// How the model sees one of the examples.
 pub fn example(steps: &[(&str, &str)]) -> String {
     let steps: Vec<Value> = steps

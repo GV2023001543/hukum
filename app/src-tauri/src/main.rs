@@ -7,6 +7,7 @@ mod downloads;
 mod ears;
 mod frame;
 mod glass;
+mod memory;
 mod pages;
 mod parts;
 mod prompt;
@@ -21,6 +22,9 @@ use std::time::{Duration, Instant};
 use hukum_core::brain::local;
 use hukum_core::engine::Engine;
 use hukum_core::eyes::Eyes;
+use hukum_core::memory::Memories;
+use hukum_core::memory::learn::Learner;
+use hukum_core::memory::store::Store;
 use hukum_core::privacy::{Choices, Gate};
 use hukum_core::types::{Error, Result};
 use hukum_core::voice::{Mouth, better};
@@ -57,6 +61,11 @@ struct Hukum {
     sight: Arc<Engine>,
     /// Whether the local AI really works, not only whether it is here.
     parts: Parts,
+    /// What it remembers about the user.
+    memories: Memories,
+    learner: Learner,
+    /// Whether an adapter comparison is running now.
+    adapting: AtomicBool,
     waiting: Arc<Waiting>,
     worker: Worker,
     ears: Ears,
@@ -114,6 +123,8 @@ impl Hukum {
         self.gate.set_private_mode(new.private_mode);
         self.never_ask.store(new.never_ask, SeqCst);
         self.may_look.store(new.look, SeqCst);
+        self.memories.set(new.memory, new.learning);
+        self.memories.keep_examples(new.adapt);
         *choices = new;
         Ok(())
     }
@@ -121,6 +132,10 @@ impl Hukum {
     fn start(&self, job: Job) -> Reply<()> {
         if self.worker.busy.swap(true, SeqCst) {
             return Err("Hukum is still working. Press Esc to stop it first.".into());
+        }
+        if self.adapting.load(SeqCst) {
+            self.worker.busy.store(false, SeqCst);
+            return Err("Hukum is comparing a new version. Try again when it is done.".into());
         }
         self.worker.jobs.send(job).map_err(|_| {
             self.worker.busy.store(false, SeqCst);
@@ -168,6 +183,7 @@ fn heard(app: &AppHandle, rest: Option<&str>) {
         return calm(app, "");
     }
     log::voice("request heard");
+    frame::hide(app);
     stage::appear(app);
     stage::watch(app);
     // The few words that are no request, in any language.
@@ -209,6 +225,7 @@ fn heard(app: &AppHandle, rest: Option<&str>) {
             text: text.into(),
             target: stage::target(),
             by_voice: true,
+            heard: None,
         },
     };
     // A new request ends the old one.
@@ -272,7 +289,7 @@ fn asked(app: &AppHandle, question: &prompt::Shown) {
 
 /// Called by the worker at the end of a task.
 fn finished(app: &AppHandle, shown: worker::Shown, by_voice: bool) {
-    frame::hide(app);
+    frame::finish(app);
     app.state::<Hukum>().eyes.close();
     stage::appear(app);
     phase(app, "idle", "");
@@ -394,15 +411,21 @@ fn set_up(app: &AppHandle) -> tauri::Result<()> {
     let never_ask = Arc::new(AtomicBool::new(choices.never_ask));
     let may_look = Arc::new(AtomicBool::new(choices.look));
     let eyes = Eyes::new(Arc::clone(&may_look));
+    // Hukum works without it too, and Settings says why.
+    let memories = Store::default_path().map_or_else(Memories::none, |path| Memories::open(&path));
+    memories.set(choices.memory, choices.learning);
+    memories.keep_examples(choices.adapt);
+    let reader = memory::reader(&engine);
+    let learner = Learner::start(memories.clone(), reader);
     app.manage(Hukum {
         worker: worker::start(
             app.clone(),
             Arc::clone(&gate),
             [Arc::clone(&engine), Arc::clone(&sight)],
             Arc::clone(&waiting),
-            Arc::clone(&never_ask),
-            Arc::clone(&may_look),
+            [Arc::clone(&never_ask), Arc::clone(&may_look)],
             eyes.clone(),
+            (memories.clone(), learner.clone()),
         ),
         ears: Ears::new(),
         gate,
@@ -414,6 +437,9 @@ fn set_up(app: &AppHandle) -> tauri::Result<()> {
         hearing,
         sight,
         parts: Parts::default(),
+        memories,
+        learner,
+        adapting: AtomicBool::new(false),
         waiting,
         mouth,
         downloads,
@@ -506,6 +532,16 @@ fn main() {
             pages::history,
             pages::history_delete,
             pages::history_clear,
+            memory::memory,
+            memory::memories,
+            memory::set_memory,
+            memory::memory_edit,
+            memory::memory_delete,
+            memory::memory_answer,
+            memory::memory_clear,
+            memory::adapt_prepare,
+            memory::adapt_try,
+            memory::adapt_use,
             stage::shape,
             stage::behind,
             stage::pull,

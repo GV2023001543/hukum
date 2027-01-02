@@ -9,6 +9,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 
 use super::goal::{Brains, NO_CLOUD};
 use super::here::Here;
+use super::learned::Heard;
 use super::{Agent, OPEN_LIMIT, SETTLE_LIMIT};
 use crate::apps::{self, App};
 use crate::brain::{Brain, Talk};
@@ -19,6 +20,7 @@ use crate::history::{Level, Summary};
 use crate::input;
 use crate::intent::{self, Plan};
 use crate::log;
+use crate::memory::working::Left;
 use crate::prompt::{Question, Status};
 use crate::router;
 use crate::safety::{self, Verdict};
@@ -44,40 +46,48 @@ pub(super) type Consult<'a, T> =
     dyn FnMut(&mut dyn Brain, &mut dyn FnMut(Status)) -> Result<T> + 'a;
 
 impl Agent {
-    /// Do what the user said or wrote (PRD section 7).
-    pub fn handle(
+    /// From the words to what is done. `handle` is around it.
+    pub(super) fn understand(
         &mut self,
         text: &str,
         target: Option<WindowId>,
         mut brains: Brains,
     ) -> Result<Outcome> {
-        let target = target.or_else(window::foreground);
-        self.summary = Summary::default();
-        self.said = None;
-        let mut text = intent::clean(text);
-        let english;
-        if !tongue::OFFERED && Tongue::of_most(text).is_some() {
+        let (list, memories) = (self.apps()?, self.memories.clone());
+        let exists = |name: &str| memories.is_app(name, &list);
+        let mut text = intent::clean(text).to_string();
+        // What the user taught can be in any language.
+        let mut heard = self.own_words(&text, &list);
+        let taught = heard.is_some();
+        if let Some(Heard::Text(new)) = &heard {
+            text = intent::clean(new).to_string();
+            heard = None;
+        }
+        if !taught && !tongue::OFFERED && Tongue::of_most(&text).is_some() {
             return Err(Error::failed(
                 "Hukum understands only English for now. Please say it in English.",
             ));
         }
-        if let Some(language) = Tongue::of(text).filter(|_| tongue::OFFERED) {
-            match self.in_english(text, language, &mut brains)? {
-                Some(found) => english = found,
+        if let Some(language) = Tongue::of(&text).filter(|_| tongue::OFFERED && !taught) {
+            match self.in_english(&text, language, &mut brains)? {
+                Some(english) => text = intent::clean(&english).to_string(),
                 None => {
                     // An AI service understands the user's own words.
                     brains.local = None;
-                    return if tongue::asks(text) {
-                        self.answer(text, brains, true)
+                    return if tongue::asks(&text) {
+                        self.answer(&text, brains, true)
                     } else {
-                        self.with_brains(text, target, brains, false)
+                        self.with_brains(&text, target, brains, false)
                     };
                 }
             }
-            text = intent::clean(&english);
         }
-        // "Ask the cloud AI why the sky is blue": the user wants it.
-        if let Some((named, rest)) = intent::for_cloud(text) {
+        // "Ask the cloud AI why the sky is blue": the user wants it. Then
+        // nothing that is remembered gets into it.
+        let named =
+            intent::for_cloud(&text).map(|(id, rest)| (id, intent::clean(rest).to_string()));
+        let for_service = named.is_some() && !taught;
+        if let Some((named, rest)) = named.filter(|_| for_service) {
             let ready = brains.cloud.as_mut().map(|brain| match named {
                 Some(id) => brain.use_only(id).and_then(|()| brain.ready()),
                 None => brain.ready(),
@@ -87,21 +97,37 @@ impl Agent {
                 Some(Err(error)) => return Err(error),
                 None => return Err(Error::failed(NO_CLOUD)),
             }
-            text = intent::clean(rest);
+            text = rest;
         }
         if text.is_empty() {
             return Err(Error::failed("tell me what to do, such as: open notepad."));
         }
-        if let Some(command) = target.and_then(|id| Self::said_to_app(text, id)) {
+        if heard.is_none()
+            && let Some(command) = target.and_then(|id| Self::said_to_app(&text, id))
+        {
             return self.run(&command, target);
         }
-        let list = apps::known()?;
-        let exists = |name: &str| apps::choose(name, &list).is_ok();
-        let heard;
-        if self.by_voice {
-            heard = intent::app_names(text);
-            text = intent::clean(intent::without_others(&heard, &exists));
+        if self.by_voice && !taught {
+            let words = intent::app_names(&text);
+            text = intent::clean(intent::without_others(&words, &exists)).to_string();
         }
+        if heard.is_none() && !for_service {
+            heard = self.look_back(&text, &list)?;
+        }
+        match heard {
+            None => {}
+            Some(Heard::Text(new)) => text = intent::clean(&new).to_string(),
+            Some(Heard::Over(outcome)) => return Ok(outcome),
+            Some(Heard::Flow(flow)) => return self.run_flow(&flow, target, &list),
+            Some(Heard::Rest(left)) => return self.go_on(left, target, brains),
+            Some(Heard::Commands(commands)) => {
+                return match &commands[..] {
+                    [one] => self.run(one, target),
+                    all => self.run_list(all, target, None),
+                };
+            }
+        }
+        let text = text.as_str();
         // What the rules refuse never reaches a model.
         let exact = router::route(text);
         if let Err(Error::Refused(why)) = &exact
@@ -109,6 +135,14 @@ impl Agent {
             && intent::steps_here(text).is_none()
         {
             return Err(Error::Refused(why.clone()));
+        }
+        // The user told the answer once.
+        if !for_service && let Some(answer) = self.known_answer(text) {
+            return self.reply(text, |_| Ok(answer));
+        }
+        // "Where is the Save button?" The user wants to see it, not a click.
+        if let Some(outcome) = self.guide(text, target, &mut brains)? {
+            return Ok(outcome);
         }
         if brains.any_ready()
             && let Some((first, _)) = context::search_first(text, &exists)
@@ -236,7 +270,7 @@ impl Agent {
         language: Tongue,
         brains: &mut Brains,
     ) -> Result<Option<String>> {
-        let list = apps::known()?;
+        let list = self.apps()?;
         let names: Vec<&str> = list.iter().map(|app| app.name.as_str()).collect();
         if let Some(english) = tongue::english(text, &names) {
             return Ok(Some(english));
@@ -306,6 +340,9 @@ impl Agent {
         let mut target = target;
         let mut done: Vec<String> = Vec::new();
         let mut unsure = false;
+        // For "continue".
+        let mut missed: Vec<Command> = Vec::new();
+        self.now.rest = None;
         for (at, command) in commands.iter().enumerate() {
             if at > 0 {
                 self.plan_again()?;
@@ -316,19 +353,34 @@ impl Agent {
             if commands.len() > 1 {
                 self.prompt.tell(&Status::Step(spoken(command)));
             }
-            let outcome = self.dispatch(command, target).map_err(|error| {
-                if done.is_empty() {
-                    return error;
+            let outcome = match self.dispatch(command, target) {
+                Ok(outcome) => outcome,
+                // The apps of a workflow do not need each other.
+                Err(Error::Failed(why) | Error::Refused(why))
+                    if self.now.patient && commands.len() > 1 =>
+                {
+                    done.push(format!("I could not {}: {why}", spoken(command)));
+                    missed.push(command.clone());
+                    unsure = true;
+                    continue;
                 }
-                // Say what is already done, so that nobody does it again.
-                let so_far = format!("{} Then it stopped: ", done.join(" "));
-                match error {
-                    Error::Failed(why) => Error::Failed(so_far + &why),
-                    Error::Refused(why) => Error::Refused(so_far + &why),
-                    Error::Paused(why) => Error::Paused(so_far + &why),
-                    other => other,
+                Err(error) => {
+                    if commands.len() > 1 {
+                        self.keep_rest(&commands[at..], &done);
+                    }
+                    if done.is_empty() {
+                        return Err(error);
+                    }
+                    // Say what is already done, so that nobody does it again.
+                    let so_far = format!("{} Then it stopped: ", done.join(" "));
+                    return Err(match error {
+                        Error::Failed(why) => Error::Failed(so_far + &why),
+                        Error::Refused(why) => Error::Refused(so_far + &why),
+                        Error::Paused(why) => Error::Paused(so_far + &why),
+                        other => other,
+                    });
                 }
-            })?;
+            };
             match outcome {
                 Outcome::Done(text) | Outcome::Answer(text) if commands.len() > 1 => {
                     done.push(text);
@@ -353,11 +405,26 @@ impl Agent {
             }
         }
         let text = done.join(" ");
+        if !missed.is_empty() {
+            self.keep_rest(&missed, &[]);
+            if missed.len() == commands.len() {
+                return Err(Error::Failed(text));
+            }
+        }
         Ok(if unsure {
             Outcome::Unconfirmed(text)
         } else {
             Outcome::Done(text)
         })
+    }
+
+    fn keep_rest(&mut self, commands: &[Command], done: &[String]) {
+        self.now.rest = Some(Left {
+            said: self.now.said.clone(),
+            commands: commands.to_vec(),
+            done: done.to_vec(),
+            private: false,
+        });
     }
 
     /// After opening an app to type in it: wait for its text box, and do not
@@ -426,9 +493,16 @@ impl Agent {
     fn ask_brains(&mut self, text: &str, brains: Brains, long: bool) -> Result<String> {
         let mut cloud = brains.cloud.filter(|brain| brain.ready().is_ok());
         let mut local = brains.local;
-        let said = self.said.clone();
+        // A service only learns what the user said now, and not what was
+        // remembered for it.
+        let said = self.said.clone().or_else(|| self.now.own.clone());
+        let facts = match &local {
+            Some(brain) if brain.ready().is_ok() && !brain.who().cloud => self.facts_for(text),
+            _ => Vec::new(),
+        };
         let mut problem = None;
-        for level in order(brains.cloud_first) {
+        // Only the AI on this computer knows these facts.
+        for level in order(brains.cloud_first && facts.is_empty()) {
             let brain = match level {
                 Level::Cloud => cloud.as_deref_mut(),
                 _ => local.as_deref_mut(),
@@ -450,6 +524,7 @@ impl Agent {
                     question: own.map_or(text, String::as_str).to_string(),
                     before: known.map(|(_, q, a)| (q.clone(), a.clone())).collect(),
                     long,
+                    known: if of_cloud { Vec::new() } else { facts.clone() },
                 };
                 brain.answer(&talk, tell)
             });
@@ -517,13 +592,34 @@ impl Agent {
         self.talk.clear();
         self.watched = Default::default();
         self.recent = None;
+        self.working.forget();
+        self.saved.clear();
+        self.made.clear();
+        self.offered = None;
+        self.keep_pending();
+    }
+
+    /// "Write that down": the last question and its answer. Only for the AI on
+    /// this computer.
+    pub(super) fn meant_before(&self, text: &str) -> Vec<(String, String)> {
+        const IT: &[&str] = &["it", "that", "this", "them", "answer"];
+        let means = |word: &str| IT.contains(&intent::plain(word).as_str());
+        let last = self.talk.last().filter(|_| text.split(' ').any(means));
+        let last = last.map(|turn| (turn.question.clone(), turn.answer.clone()));
+        last.into_iter().collect()
     }
 
     // ----- Apps and windows -----
 
     pub(super) fn find_app(&mut self, name: &str) -> Result<App> {
-        let list = apps::known()?;
-        apps::choose(name, &list).cloned().inspect_err(|error| {
+        let list = self.apps()?;
+        let found = self.memories.app(name, &list).cloned();
+        if let (Ok(app), Some(own)) = (&found, self.memories.meaning(name))
+            && apps::choose(&own.text, &list).is_ok_and(|own| own.name == app.name)
+        {
+            self.now.used.push(own.id);
+        }
+        found.inspect_err(|error| {
             // A model may know which app the user means.
             self.name_unknown = matches!(error, Error::Failed(_));
         })

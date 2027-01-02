@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-memories"
+description = "Enables the memories command without any pre-configured scope."
+commands.allow = ["memories"]
+
+[[permission]]
+identifier = "deny-memories"
+description = "Denies the memories command without any pre-configured scope."
+commands.deny = ["memories"]

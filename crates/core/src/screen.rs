@@ -12,8 +12,8 @@ use uiautomation::patterns::{
     UISelectionItemPattern, UISelectionPattern, UITextPattern, UITogglePattern, UIValuePattern,
 };
 use uiautomation::types::{
-    ExpandCollapseState, PropertyConditionFlags, ScrollAmount, TextPatternRangeEndpoint, TextUnit,
-    TreeScope, UIProperty,
+    ExpandCollapseState, Point, PropertyConditionFlags, ScrollAmount, TextPatternRangeEndpoint,
+    TextUnit, TreeScope, UIProperty,
 };
 use uiautomation::{UIAutomation, UIElement};
 use windows::Win32::Foundation::HWND;
@@ -36,6 +36,8 @@ pub const READ_LIMIT: Duration = Duration::from_millis(1500);
 /// Extra time for the last call to return before the thread is abandoned.
 const GRACE: Duration = Duration::from_millis(150);
 const ACT_LIMIT: Duration = Duration::from_secs(3);
+/// UI Automation's word for "do not move this way".
+const SAME: f64 = -1.0;
 const MAX_CONTROLS: usize = 5000;
 const MAX_TEXT: i32 = 200_000;
 /// Enough of a page to answer a question about it.
@@ -192,6 +194,17 @@ impl Screen {
         Ok(notes.unwrap_or_default().trim().to_string())
     }
 
+    /// What this window or one of its menus has on top at this point. `None`:
+    /// nothing is known, or something else is there, such as Hukum's own bar.
+    pub fn on_top(&mut self, target: WindowId, x: i32, y: i32) -> Result<Option<Control>> {
+        if !window::is_at_point(target, x, y) {
+            return Ok(None);
+        }
+        Ok(self
+            .run(READ_LIMIT, move |worker| worker.on_top(x, y).ok())?
+            .flatten())
+    }
+
     pub fn click(&mut self, control: &Control, window: &WindowInfo) -> Result<Clicked> {
         let control = control.clone();
         // Invoking a file in File Explorer would open it, and that could run
@@ -280,6 +293,21 @@ impl Screen {
         direction: Direction,
         over: Option<&Control>,
     ) -> Result<Scrolled> {
+        self.scroll_by(snapshot, direction, over, false)
+    }
+
+    /// To the top or the bottom of the biggest part that can scroll.
+    pub fn scroll_to_end(&mut self, snapshot: &Snapshot, direction: Direction) -> Result<Scrolled> {
+        self.scroll_by(snapshot, direction, None, true)
+    }
+
+    fn scroll_by(
+        &mut self,
+        snapshot: &Snapshot,
+        direction: Direction,
+        over: Option<&Control>,
+        to_end: bool,
+    ) -> Result<Scrolled> {
         let mut areas: Vec<&Control> = snapshot
             .controls
             .iter()
@@ -297,7 +325,9 @@ impl Screen {
             areas.reverse();
         }
         let ids: Vec<ControlId> = areas.iter().map(|c| c.id).collect();
-        let result = self.run(ACT_LIMIT, move |worker| worker.scroll(&ids, direction))?;
+        let result = self.run(ACT_LIMIT, move |worker| {
+            worker.scroll(&ids, direction, to_end)
+        })?;
         // No answer in time: it may still happen, so do not repeat it.
         Ok(result.unwrap_or(Scrolled::Sent))
     }
@@ -506,6 +536,17 @@ impl Worker {
             }
         }
         Ok(complete)
+    }
+
+    fn on_top(&self, x: i32, y: i32) -> UiaResult<Control> {
+        let element = self
+            .automation
+            .element_from_point_build_cache(Point::new(x, y), &self.cache()?)?;
+        let id = ControlId {
+            snapshot: self.snapshot,
+            index: usize::MAX,
+        };
+        Ok(to_control(&element, id, None))
     }
 
     fn find(&mut self, id: u64, target: WindowId, what: Wanted) -> UiaResult<Vec<Control>> {
@@ -893,7 +934,7 @@ impl Worker {
         })
     }
 
-    fn scroll(&self, ids: &[ControlId], direction: Direction) -> Scrolled {
+    fn scroll(&self, ids: &[ControlId], direction: Direction, to_end: bool) -> Scrolled {
         for id in ids.iter().filter(|id| id.snapshot == self.snapshot) {
             let Some(element) = self.elements.get(id.index) else {
                 continue;
@@ -914,7 +955,12 @@ impl Worker {
             if at_end {
                 return Scrolled::AtEnd;
             }
-            if pattern.scroll(ScrollAmount::NoAmount, amount).is_err() {
+            let sent = match (to_end, direction) {
+                (false, _) => pattern.scroll(ScrollAmount::NoAmount, amount),
+                (true, Direction::Up) => pattern.set_scroll_percent(SAME, 0.0),
+                (true, Direction::Down) => pattern.set_scroll_percent(SAME, 100.0),
+            };
+            if sent.is_err() {
                 continue;
             }
             // Smooth scrolling takes a moment to report a new position.

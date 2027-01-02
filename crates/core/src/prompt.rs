@@ -52,6 +52,8 @@ pub enum Status {
     Looking(Bounds),
     /// The next click goes here. Words cannot say where that is.
     Pointing(Bounds),
+    /// What the user asked for is here in this window. Nothing is clicked.
+    Showing { window: WindowId, place: Bounds },
     /// The AI service is busy. Trying again after this long.
     Waiting(Duration),
     /// The next action.

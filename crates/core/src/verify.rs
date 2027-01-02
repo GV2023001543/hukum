@@ -199,9 +199,6 @@ pub fn left_out(goal: &str, did: &[String], title: &str) -> Option<String> {
         .chain([title])
         .flat_map(words)
         .collect();
-    let alike = |a: &str, b: &str| {
-        a == b || (a.len().min(b.len()) >= 4 && (a.starts_with(b) || b.starts_with(a)))
-    };
     parts(goal).into_iter().find(|part| {
         let all = words(part);
         let has_number = all.iter().any(|w| w.chars().any(|c| c.is_ascii_digit()));
@@ -221,8 +218,23 @@ pub fn left_out(goal: &str, did: &[String], title: &str) -> Option<String> {
         !names.is_empty()
             && !names
                 .iter()
-                .any(|name| known.iter().any(|k| alike(name, k)))
+                .any(|name| known.iter().any(|k| same_word(name, k)))
     })
+}
+
+/// Do these two name the same thing? "Stop the music" and "Stop music" do.
+pub fn is_alike(request: &str, name: &str) -> bool {
+    let (request, name) = (words(request), words(name));
+    let says = |word: &&String| word.chars().count() > 1 && !COMMON.contains(&word.as_str());
+    request
+        .iter()
+        .filter(says)
+        .any(|a| name.iter().filter(says).any(|b| same_word(a, b)))
+}
+
+/// "Setting" and "settings".
+fn same_word(a: &str, b: &str) -> bool {
+    a == b || (a.len().min(b.len()) >= 4 && (a.starts_with(b) || b.starts_with(a)))
 }
 
 /// A browser shows the address in the title until the page has a name.

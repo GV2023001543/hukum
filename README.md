@@ -100,12 +100,17 @@ them too, first use the Remove and Delete buttons in Settings.
 | "Hukum, search for running shoes" | It searches in the open website if that has a search (YouTube, Amazon, Wikipedia ...), or in the app that Hukum just opened. Otherwise on Google |
 | "Hukum, search the web for running shoes" | It always uses Google |
 | "Hukum, what is on this screen?" | It looks at the screen and tells you |
+| "Hukum, where is the Save button?", "where do I click to turn on dark mode?" | It marks the place on the screen with a ring and says where it is. It clicks nothing |
 | "Hukum, click the red circle" | It also finds what has no name, and shows you the place before it clicks |
 | Long questions, tasks with several steps | The AI on your PC tries. If it cannot do it, the service you chose goes on, if you chose one |
 | "Hukum, ask the cloud AI why the sky is blue" | The service you chose |
 | "Hukum, ask Gemini why the sky is blue" | Google Gemini, if you set it up. Never another one instead |
 | "Hukum, show me the mouse settings" | It opens that page of Windows Settings |
 | "Multiply 6 by 7", while Calculator is open | It types the sum and reads the result |
+| "Hukum, remember that my manager is Priya", later "who is my manager" | It remembers, and answers from that |
+| "Hukum, when I say work setup, open VS Code and Chrome", later "start my work setup" | It opens both |
+| "Hukum, no, I meant Edge" | It opens Edge, and learns from it |
+| "Hukum, do that again", "continue", "what did I do yesterday" | It knows the last tasks |
 | "Hukum, stop" | Stops the task. Esc does too |
 
 - Typing works too. "Hukum" is not needed there.
@@ -211,6 +216,29 @@ use the quick one.
 | 180 commands for Hukum, computer voices, British and Indian | 63 % | 84 % |
 | 300 requests by real people, with the name put before them | 39 % | 52 % |
 
+## Memory and learning
+
+Hukum gets to know you. In Settings, under **Memory & Learning**, you can see,
+search, change and delete everything it knows, or turn all of it off.
+
+- **What you tell it:** facts, your names for apps, and workflows. "Forget my
+  manager" deletes one, "forget everything" deletes all, after a question.
+- **What you correct:** say "no, I meant Edge", or click the text in the bar after
+  speaking and correct the word there. Corrections change how Hukum reads
+  the text. They do not change the speech model.
+- **What it notices:** the apps you use often, and the steps that worked. If you
+  often open the same apps together, it offers to make a workflow of them.
+  Nothing else about you is kept without your yes.
+
+Everything is in one file on this PC, `%LOCALAPPDATA%\Hukum\memory.db`, locked
+for your Windows account. Another user of the PC has an own, separate one. No AI
+service gets any of it. Passwords, codes, keys and card numbers are refused,
+also if you ask. Workflows never open terminals such as PowerShell. Each step
+is looked up and checked again, never replayed from old places on the screen.
+
+Training a model with your approved tasks is a separate, optional thing for PCs
+with a larger graphics card. See [adaptation](adaptation/README.md).
+
 ## AI services
 
 The local AI comes first. Another service only helps when the local one could
@@ -282,6 +310,8 @@ before text, buttons or web pages that you did not name in your command.
 
 The log is in `%LOCALAPPDATA%\Hukum\logs\hukum.log`. It holds times, action
 types and results, never your text, commands, window titles or file names.
+`memory.db` beside it holds what Hukum remembers, see
+[Memory and learning](#memory-and-learning).
 
 Exit codes: 0 done, 1 failed, 2 not confirmed, 3 refused, 4 paused,
 5 stopped, 6 name not clear.

@@ -26,7 +26,7 @@ pub enum Level {
 }
 
 impl Level {
-    fn word(self) -> &'static str {
+    pub(crate) fn word(self) -> &'static str {
         match self {
             Self::BuiltIn => "Built-in",
             Self::Local => "Local AI",

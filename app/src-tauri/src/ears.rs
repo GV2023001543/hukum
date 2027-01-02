@@ -354,7 +354,10 @@ fn recognize(app: &AppHandle, sounds: &Receiver<Sound>, valid: &AtomicU64, order
         }
         let length = next.sound.len();
         let apps = apps::known().unwrap_or_default();
-        let names: Vec<&str> = apps.iter().map(|app| app.name.as_str()).collect();
+        // The user's own names count as much as the names of the apps.
+        let own = app.state::<Hukum>().memories.own_names();
+        let names = apps.iter().map(|app| app.name.as_str());
+        let names: Vec<&str> = names.chain(own.iter().map(String::as_str)).collect();
         // The user said nothing more since then.
         let same = |ready: &(u64, usize, Said)| ready.0 == next.request && ready.1 == length;
         let text = match ready.take_if(|ready| same(ready)) {

@@ -70,6 +70,34 @@
         <p class="result" id="choose-result" role="status"></p>
         <div id="services"></div>
       </section>
+      <section id="memory-section">
+        <h2>Memory &amp; Learning</h2>
+        <label class="toggle">Remember things about me <input type="checkbox" id="memory" role="switch" /></label>
+        <p class="soft">Hukum remembers what you tell it, such as “when I say work setup, open Word and Chrome”. Everything stays on this PC, locked for your Windows account. No AI service gets it. Passwords, codes and keys are never saved.</p>
+        <label class="toggle">Learn from what I do and correct <input type="checkbox" id="learning" role="switch" /></label>
+        <p class="soft">Hukum notices which apps you use, and keeps your requests of the last 90 days with their results, without typed text. It asks before it keeps something else about you.</p>
+        <p id="memory-status" role="status"></p>
+        <div id="suggestions"></div>
+        <div class="row" id="memory-find"><input type="search" id="memory-search" placeholder="Search memories" aria-label="Search memories" /></div>
+        <p class="result" id="memory-result" role="status"></p>
+        <div id="memories"></div>
+        <div class="row gap"><button id="memory-clear">Delete all memories</button><span class="soft" id="memory-usage"></span></div>
+        <div class="consent" id="memory-sure" hidden>
+          <p>Hukum forgets everything about you: facts, names, workflows, habits and earlier tasks. This cannot be undone.</p>
+          <div class="row"><button id="memory-sure-yes">Delete all memories</button><button class="main" id="memory-sure-no">Keep them</button></div>
+        </div>
+        <details class="options" id="adapt">
+          <summary>Model adaptation (optional)</summary>
+          <div>
+            <p class="soft">Remembering works without this. Here you can train a small addition to the AI on this PC, with tasks that you approved by saying “that’s right”. The original model never changes.</p>
+            <label class="toggle">Collect approved tasks for training <input type="checkbox" id="adapt-on" role="switch" /></label>
+            <p class="soft" id="adapt-text"></p>
+            <div class="row" id="adapt-buttons"><button id="adapt-prepare">Write the training file</button><button id="adapt-try">Compare the new version</button></div>
+            <div id="adapt-versions"></div>
+            <p class="result" id="adapt-result" role="status"></p>
+          </div>
+        </details>
+      </section>
       <section>
         <h2>Hotkey</h2>
         <p class="soft">Opens Hukum from any app, ready for typing. Click the box and press the keys you want.</p>
@@ -81,7 +109,7 @@
       </section>
       <section>
         <h2>History</h2>
-        <p class="soft">Hukum keeps the time, the kinds of actions and the result. It never keeps your commands or typed text.</p>
+        <p class="soft">Hukum keeps the time, the kinds of actions and the result. Your commands and typed text are not in it. What Hukum remembers about your requests is under Memory &amp; Learning.</p>
         <div class="row"><button id="history-clear">Delete all history</button></div>
         <p class="result" id="history-result" role="status"></p>
         <table id="history" hidden>

@@ -3,8 +3,10 @@
 //! mouse goes through them, and they are never part of a picture.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering::SeqCst};
+use std::time::{Duration, Instant};
 
-use hukum_core::types::Bounds;
+use hukum_core::types::{Bounds, WindowId};
 use hukum_core::window;
 use tauri::{AppHandle, Manager};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
@@ -37,11 +39,19 @@ pub enum Mark {
 }
 
 thread_local!(static WINDOWS: RefCell<[Option<HWND>; 2]> = const { RefCell::new([None; 2]) });
+/// Every mark has its own number, so that an old one never hides a new one.
+static TURN: AtomicU64 = AtomicU64::new(0);
+/// The window with the place that the user asked for.
+static SHOWN_IN: AtomicIsize = AtomicIsize::new(0);
+const MARK_STAYS: Duration = Duration::from_secs(8);
 
 /// Stays until the next one, or until `hide`.
 pub fn show(app: &AppHandle, mark: Mark, place: Bounds) {
     if place.is_empty() {
         return;
+    }
+    if matches!(mark, Mark::Point) {
+        TURN.fetch_add(1, SeqCst);
     }
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -59,15 +69,58 @@ pub fn show(app: &AppHandle, mark: Mark, place: Bounds) {
     });
 }
 
-/// Hukum does not look any more.
-pub fn hide(app: &AppHandle) {
-    let _ = app.run_on_main_thread(|| {
+/// What the user asked for is here. The mark stays for a while after the task,
+/// so that they can find the place with their own mouse.
+pub fn point_out(app: &AppHandle, window: WindowId, place: Bounds) {
+    show(app, Mark::Point, place);
+    SHOWN_IN.store(window, SeqCst);
+}
+
+/// The task is over.
+pub fn finish(app: &AppHandle) {
+    let target = SHOWN_IN.swap(0, SeqCst);
+    if target == 0 {
+        return hide(app);
+    }
+    hide_mark(app, Mark::Look, None);
+    let turn = TURN.load(SeqCst);
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let (start, at) = (Instant::now(), window::visible_bounds(target));
+        // In a window that moved or closed, the mark would be in a wrong place.
+        let is_right = || {
+            let front = window::foreground();
+            window::is_open(target)
+                && window::visible_bounds(target) == at
+                && (window::in_front(target) || front.is_none_or(window::is_ours))
+        };
+        while start.elapsed() < MARK_STAYS && TURN.load(SeqCst) == turn && is_right() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        hide_mark(&app, Mark::Point, Some(turn));
+    });
+}
+
+/// `turn`: only if there is no newer mark.
+fn hide_mark(app: &AppHandle, mark: Mark, turn: Option<u64>) {
+    let _ = app.run_on_main_thread(move || {
+        if turn.is_some_and(|turn| TURN.load(SeqCst) != turn) {
+            return;
+        }
         WINDOWS.with_borrow(|windows| {
-            for window in windows.iter().flatten() {
-                let _ = unsafe { ShowWindow(*window, SW_HIDE) };
+            if let Some(window) = windows[mark as usize] {
+                let _ = unsafe { ShowWindow(window, SW_HIDE) };
             }
         });
     });
+}
+
+/// Hukum does not look any more.
+pub fn hide(app: &AppHandle) {
+    TURN.fetch_add(1, SeqCst);
+    SHOWN_IN.store(0, SeqCst);
+    hide_mark(app, Mark::Look, None);
+    hide_mark(app, Mark::Point, None);
 }
 
 extern "system" fn answer(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {

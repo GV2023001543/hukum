@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering::SeqCst;
 
 use super::assist::is_unsure;
+use super::learned::ways::Way;
 use super::see::{Spot, changed};
 use super::{Agent, RESUME_LIMIT};
 use crate::apps;
@@ -19,6 +20,8 @@ use crate::history::{Level, Summary};
 use crate::input;
 use crate::intent::{self, Scope};
 use crate::log;
+use crate::memory::working::Left;
+use crate::memory::{learn, steps};
 use crate::ocr::{self, Line};
 use crate::prompt::{Question, Request, Status};
 use crate::router;
@@ -55,6 +58,9 @@ const LOADING: Duration = Duration::from_secs(8);
 const BEFORE_TYPING: u32 = 4;
 const MAX_KEYBOARD_TEXT: usize = 500;
 
+/// For a model that goes on with a task.
+pub(super) const LOOK_FIRST: &str =
+    "A part of this may be done already. Look at the window before the next action.";
 const TAKEN_OVER: &str = "you used the mouse or keyboard. The last action may already be done.";
 pub(super) const NO_CLOUD: &str = "This needs another AI service, and none is ready. Set one up in \
     Settings under AI services, or use one simple command, such as: open notepad.";
@@ -135,6 +141,9 @@ struct Goal {
     late: u32,
     /// How often in a row Hukum went back to its window by itself.
     returned: u32,
+    /// The steps that worked, for the next time. `None`: they cannot be
+    /// repeated, because of a text that was typed, for example.
+    way: Option<Vec<Planned>>,
 }
 
 impl Goal {
@@ -240,6 +249,18 @@ impl Agent {
         if cloud_ready.is_err() {
             cloud = None;
         }
+        // What is remembered stays on this computer. If only a service can do
+        // it, it gets the user's own words.
+        let mut text = text;
+        let own_words = self.now.own.clone();
+        let hidden = own_words.is_some() || self.now.private;
+        if hidden && local.is_some() {
+            cloud = None;
+        } else if hidden {
+            text = own_words.as_deref().unwrap_or(text);
+            self.unknown = None;
+            self.before = self.before.take().map(|_| LOOK_FIRST.into());
+        }
         log::command("goal");
         let own = self.prompt.window();
         let home = target
@@ -272,6 +293,7 @@ impl Agent {
             again: 0,
             late: 0,
             returned: 0,
+            way: Some(Vec::new()),
         };
         if let Some(home) = &goal.home
             && self.may_look.load(SeqCst)
@@ -283,13 +305,35 @@ impl Agent {
             goal.did.push(before.clone());
             goal.history.push(before);
             goal.done = 1;
+            goal.way = None;
         }
+        let app = goal.home.as_ref().map(|home| home.info.exe.clone());
+        let may_repeat = goal.way.is_some() && goal.unknown.is_none() && !one_step;
+        let known = may_repeat
+            .then(|| self.known_way(&goal.text, app.as_deref()))
+            .flatten();
+        // It could not do this the last times, so the user does not wait for
+        // it again.
+        let is_hard = cloud.is_some()
+            && !brains.cloud_first
+            && learn::before(&self.memories, &self.now.said).is_too_hard();
+        if is_hard {
+            log::memory("the local AI could not do this before, so a service begins");
+        }
+        let cloud_first = brains.cloud_first || is_hard;
         self.orders = Some(goal.text.clone());
         self.summary = Summary::default();
         let result = self.task(|agent| {
-            if brains.cloud_first
-                && let Some(brain) = cloud.as_deref_mut()
-            {
+            if let Some(way) = known.as_ref().filter(|_| goal.done == 0) {
+                let brain = match (local.as_deref_mut(), cloud.as_deref_mut()) {
+                    (Some(brain), _) | (None, Some(brain)) => brain,
+                    (None, None) => return Err(Error::failed(NO_CLOUD)),
+                };
+                if let Some(outcome) = agent.by_way(&mut goal, brain, way)? {
+                    return Ok(outcome);
+                }
+            }
+            if cloud_first && let Some(brain) = cloud.as_deref_mut() {
                 agent.summary.level = Level::Cloud;
                 let result = agent.work_on(&mut goal, brain, None);
                 let no_answer = agent.unanswered && matches!(result, Err(Error::Failed(_)));
@@ -330,10 +374,12 @@ impl Agent {
                     Err(Error::Refused(_)) => agent.declined,
                     _ => true,
                 };
-                if give_up {
+                // Something that was remembered is in the text on the screen.
+                if give_up || agent.now.private {
                     return result;
                 }
                 log::network("local AI gave up, cloud AI goes on");
+                agent.now.handed_over = true;
                 goal.hand_over();
                 goal.single = false;
                 agent.summary.level = Level::Cloud;
@@ -349,8 +395,26 @@ impl Agent {
         });
         self.eyes.close();
         self.orders = None;
-        if let Ok(outcome) = &result {
-            self.summary.result = log::outcome(outcome);
+        let proven = match result {
+            Ok(Outcome::Done(_)) => Some(true),
+            Ok(Outcome::Unconfirmed(_)) => Some(false),
+            _ => None,
+        };
+        if let (Some(proven), Some(steps)) = (proven, goal.way.take()) {
+            self.keep_way(&goal.text, app.as_deref(), &steps, proven);
+        }
+        match &result {
+            Ok(outcome) => self.summary.result = log::outcome(outcome),
+            // For "continue".
+            Err(_) if goal.done > 0 => {
+                self.now.rest = Some(Left {
+                    said: self.now.said.clone(),
+                    commands: Vec::new(),
+                    done: goal.history,
+                    private: hidden || self.now.private,
+                });
+            }
+            Err(_) => {}
         }
         result
     }
@@ -442,7 +506,8 @@ impl Agent {
     /// The model plans everything at once, and Rust does it. `None`: it did
     /// not go as planned. The goal remembers what was done.
     fn by_plan(&mut self, goal: &mut Goal, brain: &mut dyn Brain) -> Result<Option<Outcome>> {
-        let list = apps::known()?;
+        let list = self.apps()?;
+        let memories = self.memories.clone();
         if let Some(steps) = intent::steps_here(&goal.text) {
             let whole = goal.text.clone();
             let result = self.step_by_step(goal, brain, &steps);
@@ -451,6 +516,8 @@ impl Agent {
             return result;
         }
         // "Open Notepad", then "write a poem": the poem belongs there.
+        // The title of any other window is not given: the small model tried to
+        // open it, and 12 of 24 plans got worse.
         let front = goal.home.as_ref().map(|home| home.info.id);
         let place = self
             .just_opened(front)
@@ -465,9 +532,7 @@ impl Agent {
             Err(Error::Failed(_)) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let mut steps = plan::tidy(&goal.text, planned, &|name| {
-            apps::choose(name, &list).is_ok()
-        });
+        let mut steps = plan::tidy(&goal.text, planned, &|name| memories.is_app(name, &list));
         // The model does not know what is open. It likes to start Word for a
         // form that is right there.
         let names = plan::doubtful_start(&goal.text, &steps);
@@ -504,9 +569,35 @@ impl Agent {
             // The user named the file and the folder, and Rust made the path.
             *orders += &format!("\n{path}");
         }
+        self.carry_plan(goal, brain, &steps)
+    }
+
+    /// The steps that worked the last time. Every name is looked up again in
+    /// the window as it is now. `None`: something is different, and a model
+    /// goes on.
+    fn by_way(
+        &mut self,
+        goal: &mut Goal,
+        brain: &mut dyn Brain,
+        way: &Way,
+    ) -> Result<Option<Outcome>> {
+        let outcome = self.carry_plan(goal, brain, &way.steps)?;
+        if outcome.is_none() {
+            self.way_is_old(way);
+            goal.single = false;
+        }
+        Ok(outcome)
+    }
+
+    fn carry_plan(
+        &mut self,
+        goal: &mut Goal,
+        brain: &mut dyn Brain,
+        steps: &[Planned],
+    ) -> Result<Option<Outcome>> {
         let mut sure = true;
         let mut opened = false;
-        for planned in &steps {
+        for planned in steps {
             if let Planned::Look(question) = planned {
                 return self.read_answer(goal, brain, question);
             }
@@ -523,6 +614,14 @@ impl Agent {
             }
             sure &= goal.last.as_ref().is_none_or(|(_, confirmed)| *confirmed);
             opened = matches!(planned, Planned::Open(_));
+        }
+        // Seen in a test: "go into System and look at the Storage page" got a
+        // plan that ended with System.
+        if let Some(part) = self.left_out(goal)
+            && let Some(name) = intent::part_of_app(&part)
+            && !self.do_planned(goal, brain, &Planned::Click(name.into()), false)?
+        {
+            return Ok(None);
         }
         let mut look = self.look(goal)?;
         let outcome = self.finish(goal, &mut look, "", false)?;
@@ -544,14 +643,16 @@ impl Agent {
         steps: &[String],
     ) -> Result<Option<Outcome>> {
         let (mut done, mut sure) = (Vec::new(), true);
+        // The user said every step, so there is nothing to learn.
+        goal.way = None;
         for step in steps {
             self.plan_again()?;
             goal.text.clone_from(step);
             goal.single = true;
             (goal.failures, goal.warned, goal.last) = (0, false, None);
             (goal.look, goal.unknown) = (false, None);
-            let list = apps::known()?;
-            let exists = |name: &str| apps::choose(name, &list).is_ok();
+            let (list, memories) = (self.apps()?, self.memories.clone());
+            let exists = |name: &str| memories.is_app(name, &list);
             let here = goal.home.as_ref().map(|home| home.info.id);
             let exact = intent::sure(step, &exists).filter(|list| {
                 let simple = |c: &Command| {
@@ -561,6 +662,7 @@ impl Agent {
                             | Command::Type(_)
                             | Command::Press(_)
                             | Command::Scroll(_)
+                            | Command::ScrollToEnd(_)
                     )
                 };
                 list.len() == 1 && simple(&list[0])
@@ -612,6 +714,8 @@ impl Agent {
         brain: &mut dyn Brain,
         question: &str,
     ) -> Result<Option<Outcome>> {
+        // The answer is not in the steps.
+        goal.way = None;
         let window = goal.home.as_ref().map(|home| home.info.id);
         // Settings draws its values a moment after the page, so look twice.
         for _ in 0..2 {
@@ -620,11 +724,30 @@ impl Agent {
             };
             self.eyes.open(id);
             self.eyes.wait_until_calm()?;
+            // If the question names one box, Windows knows the answer exactly.
+            let set = self.set_to(id)?;
+            let mut asked = set
+                .iter()
+                .filter(|(name, _)| verify::is_alike(question, name));
+            if let (Some((name, value)), None) = (asked.next(), asked.next()) {
+                goal.finished = true;
+                return Ok(Some(Outcome::Done(format!(
+                    "{}: {}",
+                    plain(name),
+                    plain(value)
+                ))));
+            }
             let (mut sight, _) = self.sight(question, Scope::Window, window)?;
             if let (Some(shot), None) = (&sight.shot, &sight.page) {
                 let rows = ocr::rows(&ocr::read(shot));
                 if !rows.is_empty() {
                     sight.text += &format!("\n\nNext to each other:\n{}", rows.join("\n"));
+                }
+            }
+            if !brain.who().cloud && sight.page.is_none() {
+                let set: Vec<String> = set.iter().map(|(n, v)| format!("{n}: {v}")).collect();
+                if !set.is_empty() {
+                    sight.text += &format!("\n\nSet to:\n{}", set.join("\n"));
                 }
             }
             let given = [
@@ -653,6 +776,29 @@ impl Agent {
         Ok(None)
     }
 
+    /// What Windows itself says about the boxes here, such as "Scale" and
+    /// "125%".
+    fn set_to(&mut self, id: WindowId) -> Result<Vec<(String, String)>> {
+        const MOST: usize = 30;
+        let snapshot = self.screen.read(id)?;
+        let boxes: Vec<&Control> = snapshot
+            .controls
+            .iter()
+            .filter(|c| c.visible && !c.is_password && !c.name.trim().is_empty())
+            .filter(|c| matches!(c.kind.as_str(), "ComboBox" | "Edit" | "Slider"))
+            .take(MOST)
+            .collect();
+        let values = self.screen.values(boxes.iter().map(|c| c.id).collect())?;
+        Ok(boxes
+            .iter()
+            .filter_map(|c| {
+                let value = values.get(&c.id)?.trim();
+                let short = !value.is_empty() && value.chars().count() <= 100;
+                short.then(|| (c.name.trim().to_string(), value.to_string()))
+            })
+            .collect())
+    }
+
     /// One step of the plan. False: the model has to look at the screen.
     fn do_planned(
         &mut self,
@@ -670,7 +816,7 @@ impl Agent {
         let mut look = self.look(goal)?;
         // "Open Personalization" in Settings is no app.
         let here = match planned {
-            Planned::Open(what) if apps::choose(what, &apps::known()?).is_err() => {
+            Planned::Open(what) if self.memories.app(what, &self.apps()?).is_err() => {
                 let names: Vec<&str> = look.view.controls.iter().map(|c| c.name.as_str()).collect();
                 matches!(router::match_name(what, &names), router::Match::One(_))
                     .then(|| Planned::Click(what.clone()))
@@ -682,14 +828,19 @@ impl Agent {
             Planned::Open(what) => json!({"action": "open", "text": what}),
             Planned::Type(text) => json!({"action": "type", "text": text}),
             Planned::Write(what) => {
+                let facts = match brain.who().cloud {
+                    true => Vec::new(),
+                    false => self.facts_for(&goal.text),
+                };
                 let talk = Talk {
                     question: format!(
                         "Write this for me: {what}. The whole request was: {}. Answer with \
                          nothing but the finished text, without a title or markdown.",
                         goal.text
                     ),
-                    before: Vec::new(),
+                    before: self.meant_before(&goal.text),
                     long: true,
+                    known: facts,
                 };
                 json!({"action": "type", "text": brain.answer(&talk, &mut |_| {})?})
             }
@@ -1009,6 +1160,14 @@ impl Agent {
                 if confirmed {
                     goal.failures = 0;
                 }
+                if step != Step::Wait
+                    && let Some(way) = &mut goal.way
+                {
+                    match repeatable(&step, look).filter(|_| confirmed) {
+                        Some(step) => way.push(step),
+                        None => goal.way = None,
+                    }
+                }
                 let mut did = name_of(&what, &text, &look.view.title);
                 if let (Step::Type { into: Some(id), .. }, Some(snapshot)) = (&step, &look.snapshot)
                     && let Some(field) = snapshot.controls.get(id.index)
@@ -1030,6 +1189,7 @@ impl Agent {
             Err(error) => {
                 if acted {
                     goal.last = Some((what.clone(), false));
+                    goal.way = None;
                 }
                 // The window closed before or because of this step.
                 let gone = |t: &WindowInfo| !window::is_open(t.id);
@@ -1424,7 +1584,7 @@ impl Agent {
             }
             Command::OpenApp(name) => {
                 // The model can choose again. No need to bother the user.
-                if let Err(Error::Paused(why)) = apps::choose(name, &apps::known()?) {
+                if let Err(Error::Paused(why)) = self.memories.app(name, &self.apps()?) {
                     return Err(Error::Failed(why));
                 }
             }
@@ -1715,7 +1875,7 @@ fn name_of(what: &str, text: &str, title: &str) -> String {
 }
 
 /// From 0 to 1000 in the picture.
-fn place_in(region: &Bounds, bounds: &Bounds) -> (i32, i32, i32, i32) {
+pub(super) fn place_in(region: &Bounds, bounds: &Bounds) -> (i32, i32, i32, i32) {
     let part = |at: i32, start: i32, end: i32| (at - start) * 1000 / (end - start).max(1);
     let x = |at| part(at, region.left, region.right);
     let y = |at| part(at, region.top, region.bottom);
@@ -1798,6 +1958,25 @@ fn kind(step: &Step) -> &'static str {
         Step::AskUser(_) => "question",
         Step::Done(_) => "done",
     }
+}
+
+/// The step by name, if it can be done again in another window.
+fn repeatable(step: &Step, look: &Look) -> Option<Planned> {
+    let name = match step {
+        Step::Click(id) => {
+            let controls = &look.snapshot.as_ref()?.controls;
+            plain(controls.get(id.index)?.name.trim())
+        }
+        Step::ClickWord(word) => plain(look.line(*word)?.text.trim()),
+        Step::Press(keys) => return Some(Planned::Press(keys.label.clone())),
+        Step::Open(Command::Search(words)) => return Some(Planned::Search(words.clone())),
+        Step::Open(command) => {
+            let words = steps::words(command)?;
+            return Some(Planned::Open(steps::opens(&words)?.to_string()));
+        }
+        _ => return None,
+    };
+    (!name.is_empty()).then_some(Planned::Click(name))
 }
 
 /// For the user, the model and noticing repeats.

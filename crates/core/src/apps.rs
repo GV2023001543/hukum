@@ -6,10 +6,11 @@ use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FOLDERID_AppsFolder, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
-    FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos, IEnumShellItems, IShellItem, IShellItem2,
-    KF_FLAG_DEFAULT, SHGetKnownFolderItem, SHGetKnownFolderPath, SIGDN_NORMALDISPLAY,
-    SIGDN_PARENTRELATIVEPARSING, ShellExecuteW,
+    ASSOCF_NONE, ASSOCSTR_APPID, ASSOCSTR_FRIENDLYAPPNAME, AssocQueryStringW, BHID_EnumItems,
+    FOLDERID_AppsFolder, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music,
+    FOLDERID_Pictures, FOLDERID_Videos, IEnumShellItems, IShellItem, IShellItem2, KF_FLAG_DEFAULT,
+    SHGetKnownFolderItem, SHGetKnownFolderPath, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+    ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, Interface, PWSTR, w};
@@ -141,6 +142,50 @@ fn is_near(query: &str, name: &str) -> bool {
     name.starts_with(query)
         || format!(" {name} ").contains(&format!(" {query} "))
         || strsim::normalized_damerau_levenshtein(query, name) >= 0.75
+}
+
+/// The apps that [`choose`] would ask about: "Chrome" can be two of them.
+pub fn near<'a>(query: &str, apps: &'a [App]) -> Vec<&'a App> {
+    let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
+    let Match::Many(list) = router::match_name(&plain_name(query), &names) else {
+        return Vec::new();
+    };
+    let plain = router::normalize(&plain_name(query));
+    list.iter()
+        .map(|&i| &apps[i])
+        .filter(|app| !app.is_blocked() && !app.is_uninstaller())
+        .filter(|app| is_near(&plain, &router::normalize(&app.name)))
+        .collect()
+}
+
+/// The app that Windows starts for a link, a mail or a song. `role` is one of
+/// the names in teach.rs.
+pub fn default_for<'a>(role: &str, apps: &'a [App]) -> Option<&'a App> {
+    let what = match role {
+        "browser" => w!("https"),
+        "mail app" => w!("mailto"),
+        "music app" => w!(".mp3"),
+        "video player" => w!(".mp4"),
+        "pdf reader" => w!(".pdf"),
+        "word processor" => w!(".docx"),
+        "spreadsheet app" => w!(".xlsx"),
+        _ => return None,
+    };
+    let ask = |part| {
+        let mut text = [0u16; 512];
+        let mut len = text.len() as u32;
+        let to = Some(PWSTR(text.as_mut_ptr()));
+        unsafe { AssocQueryStringW(ASSOCF_NONE, part, what, None, to, &mut len) }
+            .ok()
+            .ok()?;
+        let end = text.iter().position(|&c| c == 0).unwrap_or(text.len());
+        Some(String::from_utf16_lossy(&text[..end])).filter(|text| !text.is_empty())
+    };
+    let by_id =
+        ask(ASSOCSTR_APPID).and_then(|id| apps.iter().find(|app| app.id.eq_ignore_ascii_case(&id)));
+    by_id
+        .or_else(|| choose(&ask(ASSOCSTR_FRIENDLYAPPNAME)?, apps).ok())
+        .filter(|app| !app.is_blocked())
 }
 
 /// Choose one app by name, or explain why not.
@@ -382,7 +427,11 @@ pub fn launch_folder(folder: Folder) -> Result<String> {
 /// Only for a path that `files::find` returned.
 pub fn launch_document(path: &std::path::Path) -> Result<()> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    if !path.is_file() || !crate::files::is_document(&name) {
+    let fits = match path.is_dir() {
+        true => !name.contains('{'),
+        false => path.is_file() && crate::files::is_document(&name),
+    };
+    if !fits {
         return Err(Error::refused("only documents can be opened by name."));
     }
     launch(path.to_string_lossy().into_owned())

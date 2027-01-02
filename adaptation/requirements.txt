@@ -1,0 +1,7 @@
+# Install PyTorch for your graphics card first: https://pytorch.org/get-started/locally/
+trl==1.21.0
+peft==0.22.0
+transformers==5.27.1
+# For convert_lora_to_gguf.py of llama.cpp
+gguf
+sentencepiece

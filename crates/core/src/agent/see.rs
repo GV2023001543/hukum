@@ -152,7 +152,8 @@ impl Agent {
         if !same_window(target.id) {
             return Err(changed());
         }
-        let under = at_place(&before, x, y);
+        let top = self.screen.on_top(target.id, x, y)?;
+        let under = with_top(at_place(&before, x, y), top.as_ref());
         let near: Vec<&str> = ocr::near(lines, x, y)
             .iter()
             .map(|line| line.text.as_str())
@@ -192,7 +193,9 @@ impl Agent {
                 list.iter().map(|c| (c.name.clone(), c.bounds)).collect()
             };
             let fresh = self.screen.read(target.id)?;
-            if names(&at_place(&fresh, x, y)) != names(&under) {
+            let fresh_top = self.screen.on_top(target.id, x, y)?;
+            let fresh_under = with_top(at_place(&fresh, x, y), fresh_top.as_ref());
+            if names(&fresh_under) != names(&under) {
                 return Err(stale());
             }
             before = fresh;
@@ -269,7 +272,7 @@ impl Agent {
                         sight.text = words(shot);
                     }
                     // And it answers in the language of the user.
-                    if let Some(said) = &agent.said {
+                    if let Some(said) = agent.said.as_ref().or(agent.now.own.as_ref()) {
                         sight.question = said.clone();
                     }
                 }
@@ -351,6 +354,22 @@ impl Agent {
 fn words(shot: &Shot) -> String {
     let lines: Vec<String> = ocr::read(shot).into_iter().map(|l| l.text).collect();
     lines.join("\n")
+}
+
+/// A menu can cover the controls of its window, and Windows knows what is on
+/// top. Something to click comes last, because that is what gets the click.
+fn with_top<'a>(mut under: Vec<&'a Control>, top: Option<&'a Control>) -> Vec<&'a Control> {
+    let Some(top) = top.filter(|top| !top.name.trim().is_empty()) else {
+        return under;
+    };
+    let same = |c: &&Control| c.name == top.name && c.kind == top.kind && c.bounds == top.bounds;
+    if !under.iter().any(same) {
+        under.push(top);
+        if !top.is_clickable() {
+            under.sort_by_key(|c| std::cmp::Reverse(c.bounds.area()));
+        }
+    }
+    under
 }
 
 /// Visible controls at this pixel, outermost first.
@@ -468,5 +487,25 @@ mod tests {
         let found = at_place(&page, 15, 15);
         let names: Vec<&str> = found.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["outer", "inner"]);
+    }
+
+    #[test]
+    fn what_is_on_top_gets_the_click() {
+        let page = snapshot("Canvas", "", &[("Background", place(0, 0, 100, 100))]);
+        let mut popup = control(usize::MAX, "MenuItem", "Delete");
+        popup.bounds = place(10, 10, 40, 30);
+        let merged = with_top(at_place(&page, 20, 20), Some(&popup));
+        assert_eq!(
+            merged.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["Background", "Delete"]
+        );
+        // A page is on top too, but the button in it gets the click.
+        let mut text = control(usize::MAX, "Text", "Page");
+        text.bounds = place(0, 0, 200, 200);
+        let merged = with_top(at_place(&page, 20, 20), Some(&text));
+        assert_eq!(merged.last().unwrap().name, "Background");
+        // What is known already is not added again.
+        let same = with_top(at_place(&page, 20, 20), Some(&page.controls[0]));
+        assert_eq!(same.len(), 1);
     }
 }

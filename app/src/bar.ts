@@ -130,7 +130,13 @@ function show({ kind, text }: Phase): void {
 }
 
 let heard = "";
+/** What the speech model wrote last. The user can correct it. */
+let misheard = "";
+let forget = 0;
 listen<string>("said", (text) => {
+  misheard = text;
+  clearTimeout(forget);
+  forget = setTimeout(() => (misheard = ""), LONG);
   heard = `“${text}”`;
   tell(heard);
 });
@@ -246,7 +252,9 @@ find("pill").addEventListener("submit", (e) => {
   if (go.dataset.does === "send") {
     const text = input.value.trim();
     heard = `“${text}”`;
-    return void send("run", { text });
+    const before = misheard !== "" && text !== misheard ? misheard : null;
+    misheard = "";
+    return void send("run", { text, heard: before });
   }
   // Enter in the empty line does not mean "speak".
   if (document.activeElement === input) return;
@@ -291,7 +299,15 @@ function pressOrPull(element: HTMLElement, press: () => void): void {
 }
 function open(): void {
   setSmall(false);
-  if (phase === "idle") write(true);
+  if (phase === "idle") {
+    write(true);
+    // Just after speaking: ready to correct, and typing replaces all of it.
+    if (misheard && !input.value) {
+      input.value = misheard;
+      input.select();
+      showButton();
+    }
+  }
   leaveLater(12000);
 }
 pressOrPull(find("orb"), open);

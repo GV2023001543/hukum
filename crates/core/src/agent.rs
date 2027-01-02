@@ -4,7 +4,9 @@
 
 mod assist;
 mod goal;
+mod guide;
 mod here;
+mod learned;
 mod see;
 pub use goal::Brains;
 
@@ -23,6 +25,9 @@ use crate::input::{self, Moment};
 use crate::intent;
 use crate::limits::Budget;
 use crate::log;
+use crate::memory::Memories;
+use crate::memory::learn::Learner;
+use crate::memory::working::Working;
 use crate::prompt::{APPROVAL_LIMIT, NobodyToAsk, Prompt, Question, Request};
 use crate::router::{self, Match};
 use crate::safety::{self, Cleared, Risk, Verdict};
@@ -51,6 +56,8 @@ const ALREADY_THERE: Duration = Duration::from_millis(250);
 const LOOK_AGAIN_LIMIT: Duration = Duration::from_millis(700);
 /// Starting an app is slower than clicking.
 const OPEN_LIMIT: Duration = Duration::from_secs(10);
+/// Three lines each, for apps that do not know where their page ends.
+const MOST_WHEEL_TURNS: u32 = 40;
 
 const BROWSERS: &[&str] = &[
     "chrome.exe",
@@ -122,6 +129,26 @@ pub struct Agent {
     recent: Option<(WindowId, Instant)>,
     /// What the user watched last. Only in memory.
     watched: here::Watched,
+    /// What Hukum remembers about its user. At first nothing.
+    pub memories: Memories,
+    /// Gets a note about each request, and learns from it in the background.
+    pub learner: Learner,
+    /// What the speech model wrote, if the user changed it by hand for this
+    /// request.
+    pub heard: Option<String>,
+    /// The requests before this one. Only in memory.
+    working: Working,
+    /// What is special about this request.
+    now: learned::Now,
+    /// What was remembered last, for "forget that".
+    saved: Vec<i64>,
+    /// What was learned from the last request.
+    made: Vec<i64>,
+    /// A suggestion that the user saw with the last answer.
+    offered: Option<i64>,
+    last_was_answer: bool,
+    #[cfg(test)]
+    stand_in: Option<learned::testing::StandIn>,
 }
 
 /// A resume question may stay open longer than an approval.
@@ -164,6 +191,17 @@ impl Agent {
             talk: Vec::new(),
             recent: None,
             watched: here::Watched::default(),
+            memories: Memories::none(),
+            learner: Learner::none(),
+            working: Working::default(),
+            now: learned::Now::default(),
+            saved: Vec::new(),
+            made: Vec::new(),
+            heard: None,
+            offered: None,
+            last_was_answer: false,
+            #[cfg(test)]
+            stand_in: None,
         })
     }
 
@@ -475,7 +513,15 @@ impl Agent {
     }
 
     fn dispatch(&mut self, command: &Command, target: Option<WindowId>) -> Result<Outcome> {
+        let closes = match command {
+            Command::Window(WindowChange::Close) => self.app_of(target),
+            _ => None,
+        };
         let outcome = self.carry(command, target)?;
+        if let Outcome::Done(_) | Outcome::Unconfirmed(_) = outcome {
+            self.now.ran.push(command.clone());
+            self.now.closed = closes;
+        }
         if matches!(
             command,
             Command::OpenApp(_)
@@ -490,6 +536,10 @@ impl Agent {
     }
 
     fn carry(&mut self, command: &Command, target: Option<WindowId>) -> Result<Outcome> {
+        #[cfg(test)]
+        if self.stand_in.is_some() {
+            return self.pretend(command);
+        }
         match command {
             Command::OpenApp(name) => self.open_app(name),
             Command::OpenFolder(folder) => {
@@ -530,6 +580,10 @@ impl Agent {
             Command::Scroll(direction) => {
                 let target = self.target(target)?;
                 self.scroll(&target, *direction, None)
+            }
+            Command::ScrollToEnd(direction) => {
+                let target = self.target(target)?;
+                self.scroll_to_end(&target, *direction)
             }
             Command::Window(change) => {
                 let target = self.target(target)?;
@@ -1053,6 +1107,38 @@ impl Agent {
         })
     }
 
+    /// At once if the app can do that, and with the wheel if not.
+    fn scroll_to_end(&mut self, target: &WindowInfo, direction: Direction) -> Result<Outcome> {
+        let end = match direction {
+            Direction::Up => "top",
+            Direction::Down => "bottom",
+        };
+        let before = self.screen.read(target.id)?;
+        self.confirm_target(target)?;
+        self.begin_low_risk()?;
+        let result = self.screen.scroll_to_end(&before, direction)?;
+        self.mark_sent()?;
+        match result {
+            Scrolled::Moved => return Ok(Outcome::Done(format!("Scrolled to the {end}."))),
+            Scrolled::AtEnd => return Ok(Outcome::Done(format!("Already at the {end}."))),
+            Scrolled::Sent | Scrolled::NeedsWheel => {}
+        }
+        let (x, y) = window::bounds(target.id).center();
+        for _ in 0..MOST_WHEEL_TURNS {
+            self.confirm_target(target)?;
+            let Some(_way) = window::way_to(target.id, x, y) else {
+                return Err(Error::failed(
+                    "another window covers the middle of this one.",
+                ));
+            };
+            input::wheel_at(x, y, direction)?;
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        Ok(Outcome::Unconfirmed(format!(
+            "I scrolled far towards the {end}, but this app does not say where the end is."
+        )))
+    }
+
     fn change_window(&mut self, target: &WindowInfo, change: WindowChange) -> Result<Outcome> {
         // The desktop and taskbar are windows too. Closing the desktop would
         // open the Windows shut-down box.
@@ -1183,19 +1269,24 @@ impl Agent {
         })
     }
 
-    /// The new page is seen as a browser in front with a new title.
+    /// The new page is seen as a browser with a new title. Windows may leave it
+    /// behind the other windows, then it is brought to the front.
     fn await_browser(&mut self, url: &str) -> Result<Outcome> {
         let old: Vec<(WindowId, String)> = window::list()
             .into_iter()
             .map(|id| (id, window::title(id)))
             .collect();
+        let is_new = |id: WindowId| {
+            window::describe(id).is_ok_and(|w| {
+                BROWSERS.contains(&w.exe.as_str()) && !old.contains(&(w.id, w.title))
+            })
+        };
         let opened = stop::wait_for(OPEN_LIMIT, || {
-            Ok(window::foreground()
-                .and_then(|id| window::describe(id).ok())
-                .filter(|w| {
-                    BROWSERS.contains(&w.exe.as_str()) && !old.contains(&(w.id, w.title.clone()))
-                })
-                .map(|_| ()))
+            if window::foreground().is_some_and(is_new) {
+                return Ok(Some(()));
+            }
+            let behind = window::list().into_iter().find(|&id| is_new(id));
+            Ok(behind.and_then(|id| window::activate(id).ok()))
         })?;
         Ok(match opened {
             Some(()) => Outcome::Done("Your browser opened a page.".into()),

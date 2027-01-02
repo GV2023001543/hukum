@@ -1,4 +1,5 @@
-import { find, invoke, listen, make, words } from "./common.js";
+import { attempt, find, invoke, listen, make } from "./common.js";
+import { showMemory } from "./memory.js";
 import { showModels, type Local } from "./models.js";
 import { openService, showServices } from "./services.js";
 
@@ -12,27 +13,11 @@ const neverAsk = find<HTMLInputElement>("never-ask");
 const look = find<HTMLInputElement>("look");
 const hotkey = find<HTMLInputElement>("hotkey");
 
-/** Run a command and say how it went, next to its button. */
-async function attempt(place: string, waiting: string, done: string, job: () => Promise<unknown>): Promise<boolean> {
-  const result = find(place);
-  result.className = "result";
-  result.textContent = waiting;
-  try {
-    await job();
-    result.textContent = done;
-    return true;
-  } catch (error) {
-    result.className = "result bad";
-    result.textContent = words(error);
-    return false;
-  }
-}
-
 async function refresh(): Promise<void> {
   const now = await invoke<Settings>("settings");
   hotkey.value = now.hotkey;
   showNow(now);
-  await Promise.all([showServices(), showHistory()]);
+  await Promise.all([showServices(), showMemory(), showHistory()]);
 }
 
 /** Reading the settings also takes the note, so it must be shown each time. */
@@ -98,6 +83,7 @@ find("consent-no").addEventListener("click", () => {
 listen("changed", () => {
   void invoke<Settings>("settings").then(showNow);
   void showServices();
+  void showMemory();
 });
 
 // ----- Permissions -----
@@ -149,7 +135,7 @@ async function showLocal(): Promise<void> {
 }
 find("local-test").addEventListener("click", () => void invoke("test_parts"));
 find("local-again").addEventListener("click", () => void invoke("local_retry").then(showLocal));
-setInterval(() => void showLocal(), 2000);
+setInterval(() => void showLocal().catch(() => undefined), 2000);
 
 // ----- History -----
 async function showHistory(): Promise<void> {

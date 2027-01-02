@@ -14,6 +14,8 @@ use hukum_core::commands::{Command, parse};
 use hukum_core::engine::Engine;
 use hukum_core::eyes::Eyes;
 use hukum_core::history::{History, Level};
+use hukum_core::memory::Memories;
+use hukum_core::memory::learn::Learner;
 use hukum_core::privacy::{Choices, Gate};
 use hukum_core::prompt::Who;
 use hukum_core::types::{Control, Snapshot, WindowId, plain};
@@ -28,6 +30,8 @@ pub enum Job {
         text: String,
         target: Option<WindowId>,
         by_voice: bool,
+        /// What was heard, if the user corrected it in the bar.
+        heard: Option<String>,
     },
     /// A number from the last list.
     Pick { number: usize, by_voice: bool },
@@ -77,9 +81,9 @@ pub fn start(
     gate: Arc<Gate>,
     [engine, sight]: [Arc<Engine>; 2],
     waiting: Arc<Waiting>,
-    never_ask: Arc<AtomicBool>,
-    may_look: Arc<AtomicBool>,
+    [never_ask, may_look]: [Arc<AtomicBool>; 2],
     eyes: Eyes,
+    (memories, learner): (Memories, Learner),
 ) -> Worker {
     let (jobs, inbox) = mpsc::channel::<Job>();
     let busy = Arc::new(AtomicBool::new(false));
@@ -97,6 +101,8 @@ pub fn start(
                 agent.never_ask = Arc::clone(&never_ask);
                 agent.may_look = Arc::clone(&may_look);
                 agent.eyes = eyes.clone();
+                agent.memories = memories.clone();
+                agent.learner = learner.clone();
                 Ok(agent)
             };
             let mut agent: Result<Agent> = new_agent();
@@ -143,6 +149,8 @@ pub fn start(
                     }
                     _ => {}
                 }
+                // The mark of the last answer is old now.
+                crate::frame::hide(&app);
                 let mut level = Level::BuiltIn;
                 let mut by = None;
                 let mut broken = false;
@@ -230,7 +238,15 @@ fn work(
 ) -> Result<Outcome> {
     let _task = stop::begin_task()?;
     let (text, target) = match job {
-        Job::Run { text, target, .. } => (text, target),
+        Job::Run {
+            text,
+            target,
+            heard,
+            ..
+        } => {
+            agent.heard = heard;
+            (text, target)
+        }
         Job::Pick { number, .. } => return pick(agent, number, list),
         Job::Test(..) | Job::Models(..) | Job::TestKey(..) | Job::Forget => {
             return Err(Error::failed("that is not a task."));

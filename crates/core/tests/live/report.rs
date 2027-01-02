@@ -83,6 +83,7 @@ impl Prompt for Careful {
             Status::Waiting(time) => json!({"waiting": time.as_millis() as u64}),
             Status::Looking(_) => json!({"looking": true}),
             Status::Pointing(_) => json!({"pointing": true}),
+            Status::Showing { .. } => json!({"showing": true}),
             Status::Meant(text) => json!({"meant": text}),
         };
         self.0.note("status", what);

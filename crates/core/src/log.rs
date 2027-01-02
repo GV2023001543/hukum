@@ -99,6 +99,11 @@ pub fn voice(what: &'static str) {
     tracing::info!(target: TARGET, what, "voice");
 }
 
+/// What the memory did. Never what is in it.
+pub fn memory(what: &'static str) {
+    tracing::info!(target: TARGET, what, "memory");
+}
+
 pub fn answer(what: &'static str) {
     tracing::info!(target: TARGET, what, "question");
 }
